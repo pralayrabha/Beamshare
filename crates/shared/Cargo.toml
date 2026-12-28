@@ -1,0 +1,10 @@
+[package]
+name = "shared"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared data models, constants, path normalization, and error types for the offline Android-to-Windows wireless file explorer"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

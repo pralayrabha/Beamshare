@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/beamshare-core",
     "crates/beamshare-cli",
+    "crates/shared",
+    "crates/android_server",
+    "crates/windows_client",
 ]
 exclude = [
     "src-tauri",

@@ -12,3 +12,8 @@ src-tauri/gen/
 *.exe
 .beamshare-partial/
 .DS_Store
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/app/src/main/jniLibs/
+android-app/local.properties

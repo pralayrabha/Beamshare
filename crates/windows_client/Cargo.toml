@@ -1,0 +1,20 @@
+[package]
+name = "windows_client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust desktop wireless file explorer client (eframe/egui + mDNS + streaming HTTP)"
+
+[dependencies]
+chrono = "0.4"
+dirs = "6"
+eframe = "0.31"
+egui = "0.31"
+futures-util = "0.3"
+mdns-sd = "0.13"
+open = "5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+rfd = "0.15"
+shared = { path = "../shared" }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }

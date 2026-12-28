@@ -1,0 +1,183 @@
+pub mod mdns;
+pub mod path_guard;
+pub mod server;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+use mdns_sd::ServiceDaemon;
+use shared::FileExplorerError;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info};
+
+use crate::mdns::register_mdns;
+use crate::server::{build_router, ServerState};
+
+struct RunningServer {
+    shutdown: CancellationToken,
+    mdns: Option<ServiceDaemon>,
+    thread: Option<JoinHandle<()>>,
+}
+
+static SERVER_HANDLE: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
+
+fn server_slot() -> &'static Mutex<Option<RunningServer>> {
+    SERVER_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+/// Starts the Tokio multi-threaded Axum HTTP file explorer server and mDNS broadcaster.
+pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), FileExplorerError> {
+    let trimmed_pin = pin.trim().to_string();
+    if trimmed_pin.len() < 4 {
+        return Err(FileExplorerError::BadRequest(
+            "Authentication PIN must be at least 4 characters".into(),
+        ));
+    }
+
+    let canonical_root = std::fs::canonicalize(&root_path)
+        .map_err(|e| FileExplorerError::InvalidPath(format!("Invalid root path '{root_path}': {e}")))?;
+    if !canonical_root.is_dir() {
+        return Err(FileExplorerError::InvalidPath(
+            "Root path is not a directory".into(),
+        ));
+    }
+
+    // Stop any previous server cleanly before binding the port again.
+    stop_server();
+
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let shutdown = CancellationToken::new();
+    let shutdown_task = shutdown.clone();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .build()
+        .map_err(|e| FileExplorerError::Server(format!("Failed to build Tokio runtime: {e}")))?;
+
+    let state = ServerState {
+        canonical_root: Arc::new(canonical_root),
+        pin: Arc::new(trimmed_pin),
+    };
+    let router = build_router(state);
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
+    let thread = std::thread::Builder::new()
+        .name("rustphonelink-server".into())
+        .spawn(move || {
+            rt.block_on(async move {
+                let listener = match TcpListener::bind(bind_addr).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("Bind {bind_addr} failed: {e}")));
+                        return;
+                    }
+                };
+                let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                info!("Android file explorer listening on 0.0.0.0:{bound_port}");
+                let _ = ready_tx.send(Ok(bound_port));
+
+                let serve_res = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        shutdown_task.cancelled().await;
+                    })
+                    .await;
+                if let Err(e) = serve_res {
+                    error!("Axum server stopped with error: {e}");
+                }
+            });
+        })
+        .map_err(|e| FileExplorerError::Server(format!("Failed to spawn server thread: {e}")))?;
+
+    let bound_port = match ready_rx.recv() {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            return Err(FileExplorerError::Io(e));
+        }
+        Err(_) => {
+            let _ = thread.join();
+            return Err(FileExplorerError::Server("Server thread exited before binding".into()));
+        }
+    };
+
+    let device_name = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "Android-Phone".to_string());
+    let mdns = register_mdns(&device_name, bound_port);
+
+    if let Ok(mut guard) = server_slot().lock() {
+        *guard = Some(RunningServer {
+            shutdown,
+            mdns,
+            thread: Some(thread),
+        });
+    }
+    Ok(())
+}
+
+/// Gracefully stops the running Tokio/Axum server and unregisters mDNS advertisement.
+pub fn stop_server() {
+    let taken = server_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(mut srv) = taken {
+        srv.shutdown.cancel();
+        if let Some(daemon) = srv.mdns.take() {
+            let _ = daemon.shutdown();
+        }
+        if let Some(handle) = srv.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// JNI export: `RustServerBridge.startServer(rootPath: String, pin: String, port: Int): Boolean`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_startServer<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    root_path: JString<'local>,
+    pin: JString<'local>,
+    port: jint,
+) -> jboolean {
+    let root: String = match env.get_string(&root_path) {
+        Ok(s) => s.into(),
+        Err(_) => return JNI_FALSE,
+    };
+    let pin_str: String = match env.get_string(&pin) {
+        Ok(s) => s.into(),
+        Err(_) => return JNI_FALSE,
+    };
+    let port_u16 = match u16::try_from(port) {
+        Ok(p) if p > 0 => p,
+        _ => return JNI_FALSE,
+    };
+
+    match start_server(root, pin_str, port_u16) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            error!("JNI startServer failed: {e}");
+            JNI_FALSE
+        }
+    }
+}
+
+/// JNI export: `RustServerBridge.stopServer()`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_stopServer<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    stop_server();
+}
+
+/// Convenience helper for integration tests to inspect canonical root path.
+pub fn canonicalize_root(path: &PathBuf) -> Result<PathBuf, FileExplorerError> {
+    std::fs::canonicalize(path)
+        .map_err(|e| FileExplorerError::InvalidPath(format!("Invalid root: {e}")))
+}

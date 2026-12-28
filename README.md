@@ -150,3 +150,34 @@ You can verify real TLS peer-to-peer transfers using either the Tauri app or the
    ```
 
 4. On Receiver, type `y` and press Enter to accept (or `n` to reject). Both sides display live transfer progress and confirm SHA-256 verification on completion.
+
+---
+
+## Wireless File Explorer (Phone Link-Style Offline Mode)
+
+Alongside Beamshare's quick Send/Receive workflow, the workspace includes an offline local-network Android-to-Windows file explorer built primarily in Rust (no internet, no cloud):
+
+- **`crates/shared`** — `FileEntry` (`name`, `path`, `is_dir`, `size`, `modified_timestamp`), `ApiErrorBody`, `FileExplorerError`, constants (`_rustphonelink._tcp.local.`, port `8080`, `X-Auth-Pin`), and path sanitization helpers.
+- **`crates/android_server`** (`cdylib` + `rlib`) — Tokio + Axum HTTP server (`0.0.0.0:8080`) with constant-time `X-Auth-Pin` auth middleware on `/api/*`, canonicalized path traversal & symlink escape blocking inside `/storage/emulated/0`, mDNS broadcasting (`_rustphonelink._tcp.local.`), and JNI exports (`startServer`, `stopServer`):
+  - `GET /api/files?path=<rel_path>` — directory listing as JSON `Vec<FileEntry>`
+  - `GET /api/download?path=<rel_path>` — streaming via `tower_http::services::ServeFile` (automatic HTTP Range support for video scrubbing)
+  - `POST /api/upload?path=<rel_path>` — streaming multipart uploads straight to disk (zero whole-file RAM buffering, atomic rename)
+  - `DELETE /api/delete?path=<rel_path>` — deletes a file or empty directory (`409 Conflict` for non-empty dirs)
+- **`android-app/`** — minimal Kotlin + Jetpack Compose wrapper requesting `MANAGE_EXTERNAL_STORAGE`, running a Foreground Service with a persistent notification (`System.loadLibrary("android_server")`), holding a Wi-Fi `MulticastLock` for mDNS, and showing the phone's IP, port, and generated 6-digit PIN.
+- **`crates/windows_client`** — native `eframe`/`egui` desktop GUI with automatic mDNS discovery (`_rustphonelink._tcp.local.`), manual IP fallback, 6-digit PIN login prompt, interactive folder breadcrumbs, file list (name, size, modified date), double-click download & open, drag-and-drop streaming upload from Windows Explorer, and delete confirmation dialog.
+
+### Build Commands (Wireless File Explorer)
+
+```bash
+# Run shared & android_server security/HTTP integration tests
+cargo test -p shared -p android_server
+
+# Build native Windows/Linux desktop client (eframe/egui)
+cargo build --release -p windows_client
+
+# Cross-compile libandroid_server.so for Android via cargo-ndk & build APK
+rustup target add aarch64-linux-android
+cargo install cargo-ndk
+cargo ndk -t arm64-v8a -o android-app/app/src/main/jniLibs build --release -p android_server
+cd android-app && gradle assembleDebug
+```

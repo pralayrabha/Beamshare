@@ -1,0 +1,29 @@
+[package]
+name = "android_server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust cdylib HTTP + mDNS file explorer server for Android (compiled via cargo-ndk)"
+
+[lib]
+name = "android_server"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+if-addrs = "0.13"
+jni = "0.21"
+mdns-sd = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shared = { path = "../shared" }
+subtle = "2.6"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+tempfile = "3"
