@@ -214,7 +214,7 @@ export function MainScreen({
             No completed transfers yet. Finished files will show up here.
           </p>
         ) : (
-          <div className={`mt-4 space-y-2 ${isDesktop ? "max-h-[420px] overflow-y-auto pr-1" : ""}`}>
+          <div className="mt-4 space-y-2">
             {recentHistory.map((item) => {
               const isSent = item.direction === "send";
               return (
@@ -222,7 +222,7 @@ export function MainScreen({
                   key={item.id}
                   type="button"
                   onClick={onOpenHistory}
-                  className="flex w-full items-start gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 text-left transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
+                  className="flex w-full items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 text-left transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
                 >
                   <div
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
@@ -237,24 +237,13 @@ export function MainScreen({
                       <ArrowDownLeft className="h-4 w-4" />
                     )}
                   </div>
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <p className={`${isDesktop ? "break-all" : "truncate"} text-sm font-semibold text-slate-900 dark:text-white`}>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                       {item.file_name}
                     </p>
-                    {isDesktop ? (
-                      <>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          {isSent ? "Sent to" : "Received from"} {item.peer_name}
-                        </p>
-                        <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                          {formatBytes(item.size)}
-                        </p>
-                      </>
-                    ) : (
-                      <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                        {isSent ? "Sent to" : "Received from"} {item.peer_name} · {formatBytes(item.size)}
-                      </p>
-                    )}
+                    <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                      {isSent ? "Sent to" : "Received from"} {item.peer_name} · {formatBytes(item.size)}
+                    </p>
                   </div>
                 </button>
               );
