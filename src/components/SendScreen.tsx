@@ -14,7 +14,7 @@ import {
   X,
   AlertCircle,
 } from "lucide-react";
-import { formatBytes, formatEta, formatSpeed } from "../api/beamshare";
+import { formatBytes, formatEta, formatSpeed, isAndroidRuntime } from "../api/beamshare";
 import type { DiscoveredDevice, SelectedFile, TransferSnapshot } from "../types";
 
 type SendStep =
@@ -165,14 +165,16 @@ export function SendScreen({
                 <Plus className="h-4 w-4" />
                 Add Files
               </button>
-              <button
-                type="button"
-                onClick={onPickFolder}
-                className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-              >
-                <FolderPlus className="h-4 w-4" />
-                Folder
-              </button>
+              {!isAndroidRuntime() && (
+                <button
+                  type="button"
+                  onClick={onPickFolder}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <FolderPlus className="h-4 w-4" />
+                  Folder
+                </button>
+              )}
             </div>
           </div>
 

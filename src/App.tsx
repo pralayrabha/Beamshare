@@ -59,7 +59,7 @@ export function App() {
       setToasts((prev) => [{ id, title, body, level }, ...prev].slice(0, 3));
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4000);
+      }, level === "error" ? 9000 : 4000);
     },
     []
   );

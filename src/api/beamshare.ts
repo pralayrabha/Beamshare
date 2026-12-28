@@ -71,6 +71,10 @@ export async function addManualDevice(
   return invoke<DiscoveredDevice>("add_manual_device", { ip, port, name: name || null });
 }
 
+export function isAndroidRuntime(): boolean {
+  return typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
+}
+
 export async function pickFiles(directory = false): Promise<SelectedFile[]> {
   if (!isTauriRuntime()) {
     return new Promise((resolve) => {
@@ -104,20 +108,40 @@ export async function pickFiles(directory = false): Promise<SelectedFile[]> {
     });
   }
 
-  const picked = await open({
-    multiple: !directory,
-    directory,
-  });
+  const useDirectory = directory && !isAndroidRuntime();
+  let picked: string | string[] | null;
+  try {
+    picked = await open({
+      multiple: !useDirectory,
+      directory: useDirectory,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/cancel/i.test(msg)) {
+      return [];
+    }
+    throw e;
+  }
+
   if (!picked) return [];
-  const paths = Array.isArray(picked) ? picked : [picked];
+  const rawList = Array.isArray(picked) ? picked : [picked];
+  const paths = rawList
+    .map((p) => (typeof p === "string" ? p : (p as { path?: string })?.path || ""))
+    .filter((p) => p.length > 0);
   if (paths.length === 0) return [];
   return invoke<SelectedFile[]>("inspect_files", { paths });
 }
 
 export async function pickDownloadFolder(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const picked = await open({ directory: true, multiple: false });
-  return typeof picked === "string" ? picked : null;
+  try {
+    const picked = await open({ directory: true, multiple: false });
+    return typeof picked === "string" ? picked : null;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/cancel/i.test(msg)) return null;
+    throw e;
+  }
 }
 
 export async function sendFiles(

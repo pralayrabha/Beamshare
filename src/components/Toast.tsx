@@ -21,7 +21,9 @@ export function ToastStack({
         const icon =
           t.level === "success" ? (
             <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-500" />
-          ) : t.level === "error" || t.level === "warning" ? (
+          ) : t.level === "error" ? (
+            <AlertCircle className="h-5 w-5 shrink-0 text-rose-500" />
+          ) : t.level === "warning" ? (
             <AlertCircle className="h-5 w-5 shrink-0 text-amber-500" />
           ) : (
             <Info className="h-5 w-5 shrink-0 text-blue-500" />
