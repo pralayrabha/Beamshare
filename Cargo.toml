@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/beamdrop-core",
-    "crates/beamdrop-cli",
-    "crates/beamdrop-android",
+    "crates/beamshare-core",
+    "crates/beamshare-cli",
+]
+exclude = [
+    "src-tauri",
 ]
 
 [workspace.package]

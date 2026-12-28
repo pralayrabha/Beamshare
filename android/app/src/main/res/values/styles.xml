@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="Theme.BeamDrop" parent="Theme.AppCompat.Light.NoActionBar">
-        <item name="colorPrimary">#0E6BA8</item>
-        <item name="colorPrimaryDark">#0A5586</item>
-        <item name="colorAccent">#0E6BA8</item>
-        <item name="android:windowBackground">#F3F5F8</item>
-    </style>
-</resources>

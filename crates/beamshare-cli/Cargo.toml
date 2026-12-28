@@ -1,0 +1,18 @@
+[package]
+name = "beamshare-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI for Beamshare P2P wireless file transfers"
+
+[[bin]]
+name = "beamshare"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+beamshare-core = { path = "../beamshare-core" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "io-std"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }

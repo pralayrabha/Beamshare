@@ -1,80 +1,152 @@
-# BeamDrop
+# Beamshare
 
-**Offline mobile hotspot & Wi-Fi file transfer** built in pure Rust with a zero-install embedded web UI. Transfer single files, multiple files, or entire folder trees between **Android** and **Windows** with **no router and no internet required**.
+Beamshare is a cross-platform, peer-to-peer wireless file sharing application inspired by Google Quick Share. It transfers files directly over a local Wi-Fi network or mobile hotspot without internet access or third-party cloud storage.
 
-## Features
+## Architecture
 
-- **Pure Rust Core (`beamdrop-core`)** — zero OpenSSL or C dependencies, compiles cleanly for Windows, Android, and Linux.
-- **Zero-Install Local Web UI** — embedded directly inside the binary (zero CDNs, zero external fonts/scripts). Any phone or PC browser connected to the hotspot can send and download files immediately.
-- **QR Code & Manual IP Pairing** — crisp offline SVG QR code in the web UI + Unicode block-art QR code in the terminal. Detects mobile hotspot subnets automatically (`192.168.43.x`, `192.168.137.x`, `172.20.10.x`, `192.168.42.x`) and probes the hotspot gateway `.1` even when UDP broadcasts are blocked.
-- **One-Time 6-Digit PIN & Security Controls** — CSPRNG 6-digit PIN + 256-bit single-use QR pairing token, constant-time checks, brute-force lockout with automatic PIN rotation after 5 wrong attempts, optional manual host Approve/Reject banner, and strict loopback host-admin separation.
-- **Encrypted Peer-to-Peer Mode** — native TCP protocol (port `45892`) using ephemeral **X25519** key exchange → **HKDF-SHA256** bound to the 6-digit PIN → per-chunk **ChaCha20-Poly1305** AEAD encryption. The PIN is never transmitted over the network.
-- **Multi-File & Recursive Folder Transfer with Resume** — chunked transfer (1 MiB default) persisted in `.beamdrop-incoming/` so interrupted hotspot transfers skip already-received chunks automatically on retry.
-- **End-to-End SHA-256 Verification** — full-file and per-chunk SHA-256 validation (including a pure-JS streaming FIPS 180-4 SHA-256 helper so browsers verify digests even on plain `http://` hotspot IPs without `crypto.subtle`).
-- **Path Traversal Protection** — rejects `..`, absolute paths, symlinks escaping root, drive prefixes, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.). Colliding filenames automatically rename (`photo (1).jpg`).
+The networking and file-transfer engine lives in a reusable Rust library (`beamshare-core`) decoupled from the UI so Windows, Linux, Android (via Tauri 2), and the headless CLI share identical protocol, security, and transfer logic.
 
-## Quick Start (Windows / Linux)
-
-```bash
-# Run the server (opens host web UI + prints QR code & 6-digit PIN)
-cargo run --release --bin beamdrop
-
-# Optional flags
-beamdrop serve --dir D:\Received --name "Desk-PC" --require-approval --share C:\Docs\Report.pdf
+```text
+beamshare/
+├── crates/
+│   ├── beamshare-core/src/        # Reusable Rust networking & transfer engine
+│   │   ├── device_discovery.rs    # mDNS/DNS-SD (_beamshare._tcp.local.), UDP fallback, manual IP, BLE status
+│   │   ├── device_identity.rs     # Persistent device ID & self-signed TLS certificate identity
+│   │   ├── connection_manager.rs  # TLS 1.3 TCP server/client, approval handshake, cancel & progress
+│   │   ├── pairing_manager.rs     # Explicit receiver approval queue & 256-bit CSPRNG session tokens
+│   │   ├── file_picker.rs         # File/folder metadata, MIME labels, traversal-safe path sanitization
+│   │   ├── transfer_manager.rs    # Chunked resume bitmaps (.beamshare-partial/), cancel cleanup vs resume
+│   │   ├── transfer_protocol.rs   # Length-prefixed JSON control & binary chunk framing over TLS
+│   │   ├── encryption.rs          # rustls + tokio-rustls + rcgen TLS 1.3 with SHA-256 fingerprint pinning
+│   │   ├── file_verification.rs   # Streaming SHA-256 calculation & constant-time digest comparison
+│   │   ├── notification_manager.rs# Unified real-time event & notification broadcast bus
+│   │   ├── settings.rs            # Persistent app preferences (device name, download dir, theme, ports)
+│   │   └── lib.rs                 # BeamshareEngine facade
+│   └── beamshare-cli/             # Headless CLI for scripting & two-device testing
+├── src/                           # user_interface (React + TypeScript + Tailwind CSS v4)
+│   ├── api/beamshare.ts           # Typed Tauri 2 IPC & event bridge (with browser preview fallback)
+│   ├── components/
+│   │   ├── MainScreen.tsx         # Logo, Send/Receive actions, visibility toggle, nearby devices
+│   │   ├── SendScreen.tsx         # File review → discovery → waiting approval → live progress + Cancel
+│   │   ├── ReceiveScreen.tsx      # Visibility toggle → Accept/Reject prompt → live progress + Cancel
+│   │   ├── SettingsModal.tsx      # Device name, download folder, theme, TLS fingerprint & BLE info
+│   │   ├── Logo.tsx               # Beamshare emblem
+│   │   └── Toast.tsx              # Real-time status & cancellation notifications
+│   ├── types.ts                   # Shared TypeScript event & transfer types
+│   └── App.tsx                    # App shell, theme switcher, real-time event wiring
+├── src-tauri/                     # Tauri 2 desktop (Windows/Linux) & Android wrapper
+│   ├── src/lib.rs                 # Mobile/desktop entry point, Tauri commands & event forwarding
+│   ├── src/main.rs                # Desktop binary (hides console window on Windows release builds)
+│   ├── capabilities/default.json  # Core, dialog, and notification permissions
+│   ├── icons/                     # Generated PNG & ICO app icons
+│   └── tauri.conf.json            # Bundle, window, and CSP configuration
+└── .github/workflows/build.yml    # CI: Rust P2P tests, frontend build, Linux/Windows/Android builds
 ```
 
-1. Turn on **Mobile Hotspot** on your Android phone (mobile data can remain **OFF**) — or **Mobile Hotspot** in Windows Settings.
-2. Connect the other device to that hotspot Wi-Fi network.
-3. Scan the QR code (or visit the shown `http://192.168.x.x:45891/` URL) and enter the 6-digit PIN if not using the QR link.
-4. Drag & drop files or entire folders to transfer.
+## Workflows
 
-### Encrypted Peer-to-Peer CLI Send (`X25519 + ChaCha20-Poly1305`)
+**Sender**
+1. Click **Send Files** and pick one or more files or folders.
+2. Review selected file names, types, sizes, remove individual items, and check the total size.
+3. Click **Connect to Receiver** to discover nearby Beamshare devices (mDNS/DNS-SD + UDP hotspot broadcast fallback + optional manual IP entry).
+4. Select a receiver to send an encrypted connection request.
+5. Wait for explicit receiver acceptance (or press **Cancel (X)** at any stage).
+6. Watch real-time chunked transfer progress, speed, ETA, and SHA-256 verification.
 
+**Receiver**
+1. Click **Receive Files** and enable **Device visibility**.
+2. Review incoming requests showing sender name, device IP, file count, file list, and total size.
+3. Click **Accept** or **Reject (X)**. Beamshare never auto-accepts files without receiver permission.
+4. Track live incoming transfer progress (with **Cancel** control) until saved and verified in your download folder.
+
+**Cancellation vs. Interruption**
+- **Explicit Cancel / Reject:** immediately stops transmission, notifies the peer, and deletes incomplete `.beamshare-partial/` temporary files.
+- **Unexpected network drop:** notifies the sender with an error and preserves partial `.part` + `.json` resume state so re-sending can resume verified chunks safely.
+
+## Security Model
+
+- **Encrypted transport:** Direct peer-to-peer TLS 1.3 via `rustls` / `tokio-rustls` (`ring` backend).
+- **Certificate fingerprint pinning:** Discovered devices advertise their SHA-256 TLS certificate fingerprint; outbound connections verify it in constant time via `subtle`.
+- **Mandatory receiver consent:** Inbound TCP connections are silently dropped when visibility is off, and accepted connections block on a pending user approval queue until explicitly accepted.
+- **Session authentication:** Accepted transfers receive a 256-bit CSPRNG session token checked in constant time on protocol messages.
+- **Integrity & path safety:** Files are hashed incrementally with SHA-256 and verified on completion. Incoming paths reject traversal (`..`), drive letters, control characters, and reserved Windows names; collisions auto-rename safely.
+- **No cloud uploads:** All traffic stays on the direct local link (default TCP `47700`, UDP discovery fallback `47701`).
+
+> **Note on Bluetooth Low Energy (BLE):** `device_discovery::ble_discovery_status()` currently reports BLE as unavailable until platform-native WinRT/BlueZ/Android Bluetooth bridges are wired in. Discovery uses mDNS/DNS-SD (`_beamshare._tcp.local.`), UDP local-broadcast fallback (for offline hotspots blocking multicast), and manual IP:port entry.
+
+## Dependencies
+
+- **Rust core (`beamshare-core`):** `tokio`, `tokio-util`, `rustls`, `tokio-rustls`, `rcgen`, `mdns-sd`, `if-addrs`, `sha2`, `subtle`, `rand`, `zeroize`, `serde`, `serde_json`, `mime_guess`, `dirs`, `hex`, `uuid`, `thiserror`, `tracing`.
+- **CLI (`beamshare-cli`):** `clap`, `anyhow`, `tracing-subscriber`, `tokio`, `uuid`.
+- **Desktop/Android shell (`src-tauri`):** `tauri` v2, `tauri-plugin-dialog`, `tauri-plugin-notification`.
+- **Frontend UI:** `react`, `react-dom`, `lucide-react`, `tailwindcss` v4 (`@tailwindcss/vite`), `typescript`, `vite`, `@tauri-apps/api`, `@tauri-apps/cli`.
+
+## Build & Installation Commands
+
+### Prerequisites
+- Rust stable toolchain (`rustup`)
+- Node.js 20+ and `npm`
+
+### 1. Run Core Rust Tests & Build CLI (Any OS)
 ```bash
-# Discover nearby devices on the hotspot
-beamdrop discover
-
-# Send files or entire folders encrypted with the receiver's 6-digit PIN
-beamdrop send 192.168.43.1:45892 ./Photos ./notes.pdf --pin 482910
+cargo test --workspace
+cargo build --release --bin beamshare
 ```
 
-## Windows Packaging & Firewall
+### 2. Frontend Setup & Production Build
+```bash
+npm install
+npm run build
+```
 
+### 3. Linux Desktop App (`.AppImage` / `.deb`)
+Install Tauri system libraries (Ubuntu/Debian):
+```bash
+sudo apt-get update
+sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev
+```
+Build:
+```bash
+npx tauri build
+```
+Outputs are created under `src-tauri/target/release/bundle/`.
+
+### 4. Windows Desktop App (`.exe` / `.msi`)
+Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++) and [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) (preinstalled on Windows 10/11). Then run:
 ```powershell
-# Build single portable windows\dist\beamdrop.exe
-.\windows\build-windows.ps1
-
-# If Windows Firewall blocks hotspot phones, run as Administrator:
-.\windows\firewall-allow.ps1
+npm install
+npx tauri build
 ```
+The release executable uses `windows_subsystem = "windows"` so it launches cleanly with no terminal popup. Installers appear under `src-tauri\target\release\bundle\`.
 
-## Android App Wrapper (`android/` + `crates/beamdrop-android`)
-
-Includes a Kotlin wrapper with:
-- **`BeamDropService.kt`** — Foreground Service keeping Rust hotspot transfers alive when the screen locks.
-- **`HotspotHelper.kt`** — Uses Android's offline `LocalOnlyHotspot` API (with a fallback button to open Mobile Hotspot settings).
-- **`MainActivity.kt`** — Embedded WebView with multi-file picker loading the local BeamDrop host UI.
-
-Build with `cargo-ndk` + Gradle (requires Android NDK; see `.github/workflows/build.yml` for the automated CI build):
-
+### 5. Android APK (`.apk`)
+Install Android Studio / SDK (`platforms;android-35`, `build-tools;35.0.0`, `ndk;27.2.12479018`), Java 17, and set `ANDROID_HOME` / `NDK_HOME`. Then run:
 ```bash
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o android/app/src/main/jniLibs build --release -p beamdrop-android
-cd android && ./gradlew assembleDebug
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+npm install
+npx tauri android init --ci
+npx tauri android build --debug --apk --target aarch64
 ```
+The APK is written under `src-tauri/gen/android/app/build/outputs/apk/`.
 
-## Security Model Note
+## Testing Transfers Between Two Devices
 
-- **Peer-to-Peer (`beamdrop send` / Host UI "Encrypted Send")**: Full end-to-end **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** encryption authenticated by the 6-digit PIN.
-- **Zero-Install Browser Mode**: Served over HTTP on the local hotspot IP so mobile and desktop browsers connect with zero certificate warnings. It relies on the hotspot's WPA2/WPA3 Wi-Fi encryption plus BeamDrop's brute-force-locked one-time PIN / 256-bit QR token, `HttpOnly; SameSite=Strict` sessions, host-admin loopback isolation, and end-to-end SHA-256 verification.
+You can verify real TLS peer-to-peer transfers using either the Tauri app or the headless CLI on two devices connected to the same Wi-Fi network or mobile hotspot:
 
-## Ports
+1. **On Receiver device:**
+   ```bash
+   ./target/release/beamshare receive --name "Phone" --dir ./received
+   ```
+   Note the printed IP, port (`47700`), and TLS fingerprint prefix.
 
-| Port | Protocol | Purpose |
-|------|----------|---------|
-| `45890` | UDP | Local hotspot / LAN peer discovery beacons |
-| `45891` | TCP | HTTP zero-install web UI, chunked transfers, SSE events |
-| `45892` | TCP | End-to-end encrypted native peer transfer (`X25519 + ChaCha20-Poly1305`) |
+2. **On Sender device (optional discovery check):**
+   ```bash
+   ./target/release/beamshare discover --timeout 4
+   ```
 
-## License
+3. **On Sender device (send files):**
+   ```bash
+   ./target/release/beamshare send 192.168.43.1:47700 ./photo.jpg ./notes.pdf --fingerprint <PREFIX>
+   ```
 
-MIT OR Apache-2.0
+4. On Receiver, type `y` and press Enter to accept (or `n` to reject). Both sides display live transfer progress and confirm SHA-256 verification on completion.
