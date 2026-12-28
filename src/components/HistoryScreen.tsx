@@ -198,79 +198,131 @@ export function HistoryScreen({
             No completed files match your filter.
           </div>
         ) : (
-          <div className={isAndroidRuntime() ? "space-y-2.5" : "grid gap-3 lg:grid-cols-2"}>
+          <div className="max-h-[65vh] space-y-2.5 overflow-y-auto pr-1">
             {filtered.map((item) => {
               const isSent = item.direction === "send";
+              const isDesktop = !isAndroidRuntime();
               return (
                 <div
                   key={item.id}
-                  className="flex items-start gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/70"
+                  className={`flex gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/70 ${
+                    isDesktop ? "flex-col items-start" : "items-start"
+                  }`}
                 >
-                  <div
-                    className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                      isSent
-                        ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
-                        : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400"
-                    }`}
-                  >
-                    {isSent ? (
-                      <ArrowUpRight className="h-5 w-5" />
+                  <div className="flex w-full items-center gap-3">
+                    <div
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                        isSent
+                          ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
+                          : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400"
+                      }`}
+                    >
+                      {isSent ? (
+                        <ArrowUpRight className="h-5 w-5" />
+                      ) : (
+                        <ArrowDownLeft className="h-5 w-5" />
+                      )}
+                    </div>
+                    {isDesktop ? (
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <span
+                          className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                            isSent
+                              ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
+                              : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                          }`}
+                        >
+                          {isSent ? "Sent" : "Received"}
+                        </span>
+                        <p className="flex min-w-0 items-center gap-1.5 break-all text-sm font-semibold text-slate-900 dark:text-white">
+                          <FileIcon className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <span>{item.file_name}</span>
+                        </p>
+                      </div>
                     ) : (
-                      <ArrowDownLeft className="h-5 w-5" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="flex min-w-0 items-center gap-1.5 truncate text-sm font-semibold text-slate-900 dark:text-white">
+                            <FileIcon className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            <span className="truncate">{item.file_name}</span>
+                          </p>
+                          <span
+                            className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                              isSent
+                                ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
+                                : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                            }`}
+                          >
+                            {isSent ? "Sent" : "Received"}
+                          </span>
+                        </div>
+
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                          <span>
+                            {isSent ? "To" : "From"}{" "}
+                            <strong className="font-medium text-slate-700 dark:text-slate-200">
+                              {item.peer_name}
+                            </strong>
+                          </span>
+                          <span>·</span>
+                          <span className="font-mono">{formatBytes(item.size)}</span>
+                          {item.sha256_verified && (
+                            <>
+                              <span>·</span>
+                              <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                                <CheckCircle2 className="h-3 w-3" />
+                                SHA-256
+                              </span>
+                            </>
+                          )}
+                          {item.completed_at_ms > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>{formatDateTime(item.completed_at_ms)}</span>
+                            </>
+                          )}
+                        </div>
+
+                        {!isSent && item.saved_path && (
+                          <p
+                            className="mt-1 truncate font-mono text-[11px] text-slate-400 dark:text-slate-500"
+                            title={item.saved_path}
+                          >
+                            Saved: {item.saved_path}
+                          </p>
+                        )}
+                      </div>
                     )}
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="flex min-w-0 items-center gap-1.5 truncate text-sm font-semibold text-slate-900 dark:text-white">
-                        <FileIcon className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        <span className="truncate">{item.file_name}</span>
-                      </p>
-                      <span
-                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                          isSent
-                            ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
-                            : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
-                        }`}
-                      >
-                        {isSent ? "Sent" : "Received"}
-                      </span>
-                    </div>
 
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                      <span>
-                        {isSent ? "To" : "From"}{" "}
+                  {isDesktop && (
+                    <div className="w-full space-y-1 pl-13 text-xs text-slate-500 dark:text-slate-400">
+                      <p>
+                        {isSent ? "To: " : "From: "}
                         <strong className="font-medium text-slate-700 dark:text-slate-200">
                           {item.peer_name}
                         </strong>
-                      </span>
-                      <span>·</span>
-                      <span className="font-mono">{formatBytes(item.size)}</span>
+                      </p>
+                      <p className="font-mono text-slate-700 dark:text-slate-200">
+                        {formatBytes(item.size)}
+                      </p>
                       {item.sha256_verified && (
-                        <>
-                          <span>·</span>
-                          <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
-                            <CheckCircle2 className="h-3 w-3" />
-                            SHA-256
-                          </span>
-                        </>
+                        <p className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3 w-3" />
+                          SHA-256 verified
+                        </p>
                       )}
-                      {item.completed_at_ms > 0 && (
-                        <>
-                          <span>·</span>
-                          <span>{formatDateTime(item.completed_at_ms)}</span>
-                        </>
+                      {item.completed_at_ms > 0 && <p>{formatDateTime(item.completed_at_ms)}</p>}
+                      {!isSent && item.saved_path && (
+                        <p
+                          className="break-all font-mono text-[11px] text-slate-400 dark:text-slate-500"
+                          title={item.saved_path}
+                        >
+                          Saved: {item.saved_path}
+                        </p>
                       )}
                     </div>
-
-                    {!isSent && item.saved_path && (
-                      <p
-                        className="mt-1 truncate font-mono text-[11px] text-slate-400 dark:text-slate-500"
-                        title={item.saved_path}
-                      >
-                        Saved: {item.saved_path}
-                      </p>
-                    )}
-                  </div>
+                  )}
                 </div>
               );
             })}

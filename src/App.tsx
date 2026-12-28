@@ -418,7 +418,7 @@ export function App() {
               status={status}
               devices={devices}
               pendingCount={pendingRequests.length}
-              recentHistory={history.slice(0, 3)}
+              recentHistory={history.slice(0, isAndroid ? 3 : 20)}
               onOpenSend={() => navigate("send")}
               onOpenReceive={() => navigate("receive")}
               onOpenHistory={() => navigate("history")}
