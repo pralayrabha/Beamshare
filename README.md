@@ -14,11 +14,11 @@ Direct, always-up-to-date downloads (no GitHub sign-in required) are published a
 | **Beamshare** | Windows (Portable `.exe`) | [Beamshare-Windows-x64-Portable.exe](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Windows-x64-Portable.exe) |
 | **Beamshare** | Linux (AppImage) | [Beamshare-Linux-x64.AppImage](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Linux-x64.AppImage) |
 | **Beamshare** | Linux (`.deb`) | [Beamshare-Linux-x64.deb](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Linux-x64.deb) |
-| Standalone Explorer *(optional)* | Android (APK) | [RustPhoneLink-Android.apk](https://github.com/pralayrabha/Beamshare/releases/latest/download/RustPhoneLink-Android.apk) |
-| Standalone Explorer *(optional)* | Windows (`.exe`) | [RustPhoneLink-Windows-x64.exe](https://github.com/pralayrabha/Beamshare/releases/latest/download/RustPhoneLink-Windows-x64.exe) |
-| Standalone Explorer *(optional)* | Linux | [RustPhoneLink-Linux-x64](https://github.com/pralayrabha/Beamshare/releases/latest/download/RustPhoneLink-Linux-x64) |
+| **PhoneStream** *(optional)* | Android (APK) | [PhoneStream-Android.apk](https://github.com/pralayrabha/Beamshare/releases/latest/download/PhoneStream-Android.apk) |
+| **PhoneStream** *(optional)* | Windows (`.exe`) | [PhoneStream-Windows-x64.exe](https://github.com/pralayrabha/Beamshare/releases/latest/download/PhoneStream-Windows-x64.exe) |
+| **PhoneStream** *(optional)* | Linux | [PhoneStream-Linux-x64](https://github.com/pralayrabha/Beamshare/releases/latest/download/PhoneStream-Linux-x64) |
 
-> **Beamshare** already includes **Send/Receive Files**, **History**, and **Android File Access** (file browser + live video/audio/photo streaming in the 3-bar menu). Only install the optional Standalone Explorer if you want the tiny `egui` desktop client or Android's background Foreground Service.
+> **Beamshare** already includes **Send/Receive Files**, **History**, and **Android File Access** (file browser + live video/audio/photo streaming in the 3-bar menu). Only install **PhoneStream** if you want the tiny `egui` desktop client or Android's background Foreground Service.
 
 ## Architecture
 
@@ -171,18 +171,18 @@ You can verify real TLS peer-to-peer transfers using either the Tauri app or the
 
 ---
 
-## Wireless File Explorer (Phone Link-Style Offline Mode)
+## PhoneStream (Offline Wireless File Explorer)
 
-Alongside Beamshare's quick Send/Receive workflow, the workspace includes an offline local-network Android-to-Windows file explorer built primarily in Rust (no internet, no cloud):
+Alongside Beamshare's quick Send/Receive workflow, the workspace includes **PhoneStream**, an offline local-network Android-to-Windows file explorer built primarily in Rust (no internet, no cloud):
 
-- **`crates/shared`** — `FileEntry` (`name`, `path`, `is_dir`, `size`, `modified_timestamp`), `ApiErrorBody`, `FileExplorerError`, constants (`_rustphonelink._tcp.local.`, port `8080`, `X-Auth-Pin`), and path sanitization helpers.
-- **`crates/android_server`** (`cdylib` + `rlib`) — Tokio + Axum HTTP server (`0.0.0.0:8080`) with constant-time `X-Auth-Pin` auth middleware on `/api/*`, canonicalized path traversal & symlink escape blocking inside `/storage/emulated/0`, mDNS broadcasting (`_rustphonelink._tcp.local.`), and JNI exports (`startServer`, `stopServer`):
+- **`crates/shared`** — `FileEntry` (`name`, `path`, `is_dir`, `size`, `modified_timestamp`), `ApiErrorBody`, `FileExplorerError`, constants (`_phonestream._tcp.local.`, port `8080`, `X-Auth-Pin`), and path sanitization helpers.
+- **`crates/android_server`** (`cdylib` + `rlib`) — Tokio + Axum HTTP server (`0.0.0.0:8080`) with constant-time `X-Auth-Pin` auth middleware on `/api/*`, canonicalized path traversal & symlink escape blocking inside `/storage/emulated/0`, mDNS broadcasting (`_phonestream._tcp.local.`), and JNI exports (`startServer`, `stopServer`):
   - `GET /api/files?path=<rel_path>` — directory listing as JSON `Vec<FileEntry>`
   - `GET /api/download?path=<rel_path>` — streaming via `tower_http::services::ServeFile` (automatic HTTP Range support for video scrubbing)
   - `POST /api/upload?path=<rel_path>` — streaming multipart uploads straight to disk (zero whole-file RAM buffering, atomic rename)
   - `DELETE /api/delete?path=<rel_path>` — deletes a file or empty directory (`409 Conflict` for non-empty dirs)
 - **`android-app/`** — minimal Kotlin + Jetpack Compose wrapper requesting `MANAGE_EXTERNAL_STORAGE`, running a Foreground Service with a persistent notification (`System.loadLibrary("android_server")`), holding a Wi-Fi `MulticastLock` for mDNS, and showing the phone's IP, port, and generated 6-digit PIN.
-- **`crates/windows_client`** — native `eframe`/`egui` desktop GUI with automatic mDNS discovery (`_rustphonelink._tcp.local.`), manual IP fallback, 6-digit PIN login prompt, interactive folder breadcrumbs, file list (name, size, modified date), double-click download & open, drag-and-drop streaming upload from Windows Explorer, and delete confirmation dialog.
+- **`crates/windows_client`** — native `eframe`/`egui` desktop GUI with automatic mDNS discovery (`_phonestream._tcp.local.`), manual IP fallback, 6-digit PIN login prompt, interactive folder breadcrumbs, file list (name, size, modified date), double-click download & open, drag-and-drop streaming upload from Windows Explorer, and delete confirmation dialog.
 
 ### Build Commands (Wireless File Explorer)
 

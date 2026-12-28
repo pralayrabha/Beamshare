@@ -466,7 +466,7 @@ export function AndroidFileAccessScreen({
               <div>
                 <div className="mb-2.5 flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Nearby Phones (_rustphonelink._tcp)
+                    Nearby Phones (_phonestream._tcp)
                   </span>
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
                     <Radio className="h-3.5 w-3.5 animate-pulse" />

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "RustPhoneLink"
+rootProject.name = "PhoneStream"
 include(":app")

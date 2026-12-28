@@ -149,7 +149,7 @@ jobs:
           if-no-files-found: error
 
   build-explorer-desktop:
-    name: Wireless File Explorer Desktop (${{ matrix.os }})
+    name: PhoneStream Desktop (${{ matrix.os }})
     needs: [test-core]
     strategy:
       fail-fast: false
@@ -167,23 +167,23 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev libxrandr-dev libxi-dev libxcursor-dev libgtk-3-dev
       - name: Build windows_client (eframe/egui)
         run: cargo build --release -p windows_client --locked
-      - name: Upload Windows File Explorer binary
+      - name: Upload Windows PhoneStream binary
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: rustphonelink-windows-x64
+          name: phonestream-windows-x64
           path: target/release/windows_client.exe
           if-no-files-found: error
-      - name: Upload Linux File Explorer binary
+      - name: Upload Linux PhoneStream binary
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: rustphonelink-linux-x64
+          name: phonestream-linux-x64
           path: target/release/windows_client
           if-no-files-found: error
 
   build-explorer-android:
-    name: Wireless File Explorer Android APK (cargo-ndk)
+    name: PhoneStream Android APK (cargo-ndk)
     needs: [test-core]
     runs-on: ubuntu-latest
     steps:
@@ -221,10 +221,10 @@ jobs:
       - name: Build Android Compose APK
         working-directory: android-app
         run: gradle assembleDebug --no-daemon
-      - name: Upload Android Explorer APK
+      - name: Upload PhoneStream Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: rustphonelink-android-apk
+          name: phonestream-android-apk
           path: android-app/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
@@ -249,9 +249,9 @@ jobs:
           cp artifacts/beamshare-windows-x64/beamshare-app.exe release-assets/Beamshare-Windows-x64-Portable.exe
           cp "$(find artifacts/beamshare-linux-x64 -name '*.AppImage' | head -n 1)" release-assets/Beamshare-Linux-x64.AppImage
           cp "$(find artifacts/beamshare-linux-x64 -name '*.deb' | head -n 1)" release-assets/Beamshare-Linux-x64.deb
-          cp "$(find artifacts/rustphonelink-android-apk -name '*.apk' | head -n 1)" release-assets/RustPhoneLink-Android.apk
-          cp artifacts/rustphonelink-windows-x64/windows_client.exe release-assets/RustPhoneLink-Windows-x64.exe
-          cp artifacts/rustphonelink-linux-x64/windows_client release-assets/RustPhoneLink-Linux-x64
+          cp "$(find artifacts/phonestream-android-apk -name '*.apk' | head -n 1)" release-assets/PhoneStream-Android.apk
+          cp artifacts/phonestream-windows-x64/windows_client.exe release-assets/PhoneStream-Windows-x64.exe
+          cp artifacts/phonestream-linux-x64/windows_client release-assets/PhoneStream-Linux-x64
           ls -lh release-assets/
       - name: Create or update rolling 'latest' release
         env:
@@ -261,7 +261,7 @@ jobs:
         run: |
           SHORT_SHA="${SHA:0:7}"
           NOTES=$(cat <<EOF
-          Latest automated build of **Beamshare** and the optional **Standalone Explorer (RustPhoneLink)** from commit \`${SHORT_SHA}\`.
+          Latest automated build of **Beamshare** and the optional **PhoneStream** standalone explorer from commit \`${SHORT_SHA}\`.
 
           Direct download links never change and do not require signing in to GitHub.
 
@@ -273,10 +273,10 @@ jobs:
           - **Linux AppImage:** \`Beamshare-Linux-x64.AppImage\`
           - **Linux DEB:** \`Beamshare-Linux-x64.deb\`
 
-          ### Standalone Explorer (Optional — RustPhoneLink)
-          - **Android APK (Foreground Service):** \`RustPhoneLink-Android.apk\`
-          - **Windows Desktop:** \`RustPhoneLink-Windows-x64.exe\`
-          - **Linux Desktop:** \`RustPhoneLink-Linux-x64\`
+          ### PhoneStream (Optional Standalone Explorer)
+          - **Android APK (Foreground Service):** \`PhoneStream-Android.apk\`
+          - **Windows Desktop:** \`PhoneStream-Windows-x64.exe\`
+          - **Linux Desktop:** \`PhoneStream-Linux-x64\`
 
           > Android users: grant **All files access** in Android Settings to share \`/storage/emulated/0\` via **Android File Access**.
           EOF

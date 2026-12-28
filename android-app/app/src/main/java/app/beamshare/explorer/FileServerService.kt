@@ -29,7 +29,7 @@ data class ServerStatus(
  */
 class FileServerService : Service() {
     companion object {
-        const val CHANNEL_ID = "rustphonelink_server"
+        const val CHANNEL_ID = "phonestream_server"
         const val NOTIFICATION_ID = 4780
         const val ACTION_START = "app.beamshare.explorer.START"
         const val ACTION_STOP = "app.beamshare.explorer.STOP"
@@ -109,7 +109,7 @@ class FileServerService : Service() {
         try {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (multicastLock == null) {
-                multicastLock = wifi?.createMulticastLock("rustphonelink-mdns")?.apply {
+                multicastLock = wifi?.createMulticastLock("phonestream-mdns")?.apply {
                     setReferenceCounted(false)
                 }
             }
@@ -132,7 +132,7 @@ class FileServerService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Wireless File Explorer",
+                "PhoneStream",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Shows local IP, port, and pairing PIN while file sharing is active"
@@ -156,7 +156,7 @@ class FileServerService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("Wireless File Explorer Running")
+            .setContentTitle("PhoneStream Running")
             .setContentText("$ip:$port  •  PIN: $pin")
             .setOngoing(true)
             .setContentIntent(openIntent)

@@ -260,7 +260,7 @@ export async function getFileServerStatus(): Promise<FileServerStatus> {
       port: 8080,
       pin: "",
       root_path: "/storage/emulated/0",
-      service_type: "_rustphonelink._tcp.local.",
+      service_type: "_phonestream._tcp.local.",
     };
   }
   return invoke<FileServerStatus>("get_file_server_status");
@@ -278,7 +278,7 @@ export async function startFileServer(opts?: {
       port: opts?.port || 8080,
       pin: opts?.pin || "482910",
       root_path: opts?.rootPath || "/storage/emulated/0",
-      service_type: "_rustphonelink._tcp.local.",
+      service_type: "_phonestream._tcp.local.",
     };
   }
   return invoke<FileServerStatus>("start_file_server", {

@@ -172,7 +172,7 @@ private fun ExplorerScreen(
                 }
                 Column {
                     Text(
-                        text = "Beamshare Explorer",
+                        text = "PhoneStream",
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF0F172A)
@@ -279,7 +279,7 @@ private fun ExplorerScreen(
                         onCopy = { copyToClipboard(context, "PIN", pin) }
                     )
                     Text(
-                        text = "mDNS service: _rustphonelink._tcp.local. • Connect over the same Wi-Fi or mobile hotspot (no internet required).",
+                        text = "mDNS service: _phonestream._tcp.local. • Connect over the same Wi-Fi or mobile hotspot (no internet required).",
                         fontSize = 12.sp,
                         color = Color(0xFF64748B)
                     )

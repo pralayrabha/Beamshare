@@ -44,7 +44,7 @@ pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
     fallback
 }
 
-/// Broadcasts `_rustphonelink._tcp.local.` via mDNS/DNS-SD so the Windows desktop client discovers it automatically.
+/// Broadcasts `_phonestream._tcp.local.` via mDNS/DNS-SD so the Windows desktop client discovers it automatically.
 pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
     let daemon = match ServiceDaemon::new() {
         Ok(d) => d,

@@ -293,9 +293,9 @@ impl ExplorerApp {
 
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
-            ui.heading(RichText::new("Beamshare Wireless File Explorer").size(26.0).strong());
+            ui.heading(RichText::new("PhoneStream").size(26.0).strong());
             ui.label(
-                RichText::new("Offline Android → Windows Explorer • _rustphonelink._tcp.local.")
+                RichText::new("Offline Android → Windows Explorer • _phonestream._tcp.local.")
                     .color(Color32::GRAY),
             );
         });
@@ -310,7 +310,7 @@ impl ExplorerApp {
                 if phones.is_empty() {
                     ui.label(
                         RichText::new(
-                            "Searching for Android devices running Beamshare Explorer on this Wi-Fi or hotspot…",
+                            "Searching for Android devices running PhoneStream on this Wi-Fi or hotspot…",
                         )
                         .italics()
                         .color(Color32::GRAY),
@@ -666,14 +666,14 @@ fn format_timestamp(unix_secs: u64) -> String {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Beamshare Wireless File Explorer")
+            .with_title("PhoneStream")
             .with_inner_size([960.0, 640.0])
             .with_min_inner_size([620.0, 420.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
-        "Beamshare Wireless File Explorer",
+        "PhoneStream",
         options,
         Box::new(|cc| Ok(Box::new(ExplorerApp::new(cc)))),
     )
