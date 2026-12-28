@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "Beamshare",
-        "width": 940,
-        "height": 720,
-        "minWidth": 380,
-        "minHeight": 580,
+        "width": 1180,
+        "height": 760,
+        "minWidth": 820,
+        "minHeight": 600,
+        "center": true,
         "resizable": true,
         "fullscreen": false
       }

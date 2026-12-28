@@ -9,7 +9,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { formatBytes } from "../api/beamshare";
+import { formatBytes, isAndroidRuntime } from "../api/beamshare";
 import type { SharedHistoryItem } from "../types";
 
 type DirectionFilter = "all" | "send" | "receive";
@@ -198,7 +198,7 @@ export function HistoryScreen({
             No completed files match your filter.
           </div>
         ) : (
-          <div className="space-y-2.5">
+          <div className={isAndroidRuntime() ? "space-y-2.5" : "grid gap-3 lg:grid-cols-2"}>
             {filtered.map((item) => {
               const isSent = item.direction === "send";
               return (

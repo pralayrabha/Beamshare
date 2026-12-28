@@ -196,7 +196,7 @@ export function SendScreen({
             </button>
           ) : (
             <>
-              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+              <div className={`${isAndroidRuntime() ? "max-h-72" : "max-h-[56vh]"} space-y-2 overflow-y-auto pr-1`}>
                 {files.map((f) => (
                   <div
                     key={f.id}
@@ -279,7 +279,7 @@ export function SendScreen({
               Make sure the receiving device has Beamshare open with <strong>Visibility enabled</strong> on the same Wi-Fi or mobile hotspot.
             </p>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className={`grid gap-3 sm:grid-cols-2 ${isAndroidRuntime() ? "" : "lg:grid-cols-3"}`}>
               {devices.map((dev) => (
                 <button
                   key={dev.device_id}

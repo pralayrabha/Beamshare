@@ -1,5 +1,5 @@
 import { ArrowUpRight, ArrowDownLeft, Laptop, Smartphone, Monitor, Radio, EyeOff, ChevronRight, Clock } from "lucide-react";
-import { formatBytes } from "../api/beamshare";
+import { formatBytes, isAndroidRuntime } from "../api/beamshare";
 import type { DiscoveredDevice, EngineStatus, SharedHistoryItem } from "../types";
 
 function DeviceIcon({ platform, className = "h-5 w-5" }: { platform: string; className?: string }) {
@@ -32,8 +32,11 @@ export function MainScreen({
   onOpenHistory: () => void;
   onToggleVisibility: () => void;
 }) {
+  const isDesktop = !isAndroidRuntime();
+
   return (
-    <div className="space-y-6">
+    <div className={isDesktop ? "grid gap-5 lg:grid-cols-12 lg:items-start" : "space-y-6"}>
+      <div className={isDesktop ? "space-y-5 lg:col-span-7" : "space-y-6"}>
       {/* Primary Quick Share-style Send & Receive Action Cards */}
       <div className="grid gap-4 sm:grid-cols-2">
         <button
@@ -178,9 +181,10 @@ export function MainScreen({
           </div>
         )}
       </section>
+      </div>
 
       {/* Recent Shared History Preview */}
-      <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+      <section className={`rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 ${isDesktop ? "lg:col-span-5" : ""}`}>
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">

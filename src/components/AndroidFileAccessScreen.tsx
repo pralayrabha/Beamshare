@@ -485,7 +485,7 @@ export function AndroidFileAccessScreen({
                     </p>
                   </div>
                 ) : (
-                  <div className="grid gap-2.5 sm:grid-cols-2">
+                  <div className={`grid gap-2.5 sm:grid-cols-2 ${isAndroid ? "" : "lg:grid-cols-3"}`}>
                     {devices.map((dev) => {
                       const selected = host === dev.host && Number(port) === dev.port;
                       return (
@@ -748,7 +748,7 @@ export function AndroidFileAccessScreen({
                   {filterQuery ? "No matching items in this folder." : "This folder is empty."}
                 </div>
               ) : (
-                <div className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+                <div className={`${isAndroid ? "max-h-[420px]" : "max-h-[60vh]"} space-y-2 overflow-y-auto pr-1`}>
                   {visibleEntries.map((entry) => {
                     const mediaKind = getMediaKind(entry);
                     const isDownloading = downloadingPath === entry.path;

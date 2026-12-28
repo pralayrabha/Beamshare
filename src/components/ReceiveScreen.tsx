@@ -11,7 +11,7 @@ import {
   Smartphone,
   X,
 } from "lucide-react";
-import { formatBytes, formatEta, formatSpeed } from "../api/beamshare";
+import { formatBytes, formatEta, formatSpeed, isAndroidRuntime } from "../api/beamshare";
 import type { EngineStatus, IncomingRequestNotice, TransferSnapshot } from "../types";
 
 function SenderIcon({ platform }: { platform: string }) {
@@ -39,6 +39,7 @@ export function ReceiveScreen({
   onCancel: (transferId: string) => void;
   onBack: () => void;
 }) {
+  const isDesktop = !isAndroidRuntime();
   const pct =
     activeReceive && activeReceive.total_bytes > 0
       ? Math.min(100, Math.round((activeReceive.bytes_transferred / activeReceive.total_bytes) * 100))
@@ -60,6 +61,8 @@ export function ReceiveScreen({
         </span>
       </div>
 
+      <div className={isDesktop && recentReceives.length > 0 ? "grid gap-5 lg:grid-cols-12 lg:items-start" : "space-y-5"}>
+      <div className={isDesktop && recentReceives.length > 0 ? "space-y-5 lg:col-span-7" : "space-y-5"}>
       {/* Visibility Toggle Card */}
       <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -223,9 +226,11 @@ export function ReceiveScreen({
         </section>
       )}
 
+      </div>
+
       {/* Recent Received History */}
       {recentReceives.length > 0 && (
-        <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <section className={`rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 ${isDesktop ? "lg:col-span-5" : ""}`}>
           <h3 className="mb-3 text-sm font-bold text-slate-900 dark:text-white">Recent Received</h3>
           <div className="space-y-2">
             {recentReceives.slice(0, 6).map((tr) => (
@@ -252,6 +257,7 @@ export function ReceiveScreen({
           </div>
         </section>
       )}
+      </div>
     </div>
   );
 }

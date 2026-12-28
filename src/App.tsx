@@ -3,9 +3,11 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Clock,
+  EyeOff,
   FolderSearch,
   Home,
   Menu,
+  Radio,
   Settings as SettingsIcon,
   X,
 } from "lucide-react";
@@ -14,6 +16,7 @@ import {
   cancelTransfer,
   getFileServerStatus,
   getStatus,
+  isAndroidRuntime,
   isTauriRuntime,
   listDevices,
   listPendingRequests,
@@ -329,9 +332,25 @@ export function App() {
     (t) => t.direction === "receive" && t.state !== "transferring"
   );
 
+  const isAndroid = isAndroidRuntime();
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors dark:bg-slate-950 dark:text-white">
-      <div className="mx-auto max-w-2xl px-4 py-6 sm:px-6">
+      <div
+        className={
+          isAndroid
+            ? "mx-auto max-w-2xl px-4 pb-6"
+            : "mx-auto w-full max-w-[1440px] px-6 py-5 lg:px-8"
+        }
+        style={
+          isAndroid
+            ? {
+                paddingTop: "max(3.25rem, calc(env(safe-area-inset-top) + 1.25rem))",
+                paddingBottom: "max(1.5rem, calc(env(safe-area-inset-bottom) + 1rem))",
+              }
+            : undefined
+        }
+      >
         {/* Top App Bar */}
         <header className="mb-6 flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
@@ -352,7 +371,9 @@ export function App() {
               onClick={() => navigate("main")}
               className="flex min-w-0 items-center gap-3 text-left"
             >
-              <Logo size={40} />
+              <div className={isAndroid ? "translate-y-[1px]" : ""}>
+                <Logo size={isAndroid ? 42 : 40} />
+              </div>
               <div className="min-w-0">
                 <h1 className="truncate text-xl font-bold leading-tight tracking-tight text-slate-900 dark:text-white">
                   Beamshare
@@ -366,14 +387,28 @@ export function App() {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 shadow-xs transition hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-            aria-label="Open settings"
-          >
-            <SettingsIcon className="h-5 w-5" />
-          </button>
+          {!isAndroid && status && (
+            <button
+              type="button"
+              onClick={handleToggleVisibility}
+              className={`hidden items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition sm:inline-flex ${
+                status.visibility_enabled
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+              }`}
+              title="Toggle device visibility"
+            >
+              {status.visibility_enabled ? (
+                <Radio className="h-3.5 w-3.5" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {status.visibility_enabled ? "Visible" : "Hidden"}
+                {status.local_ips[0] ? ` · ${status.local_ips[0]}` : ""}
+              </span>
+            </button>
+          )}
         </header>
 
         {/* Active Screen */}
@@ -464,7 +499,17 @@ export function App() {
           className="fixed inset-0 z-50 flex bg-slate-900/45 backdrop-blur-xs"
           onClick={(e) => e.target === e.currentTarget && setMenuOpen(false)}
         >
-          <aside className="flex h-full w-72 max-w-[85vw] flex-col border-r border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+          <aside
+            className="flex h-full w-72 max-w-[85vw] flex-col border-r border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            style={
+              isAndroid
+                ? {
+                    paddingTop: "max(3.25rem, calc(env(safe-area-inset-top) + 1.25rem))",
+                    paddingBottom: "max(1.25rem, calc(env(safe-area-inset-bottom) + 1rem))",
+                  }
+                : undefined
+            }
+          >
             <div className="mb-6 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <Logo size={32} />
