@@ -15,10 +15,19 @@ pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
         }
         if let IfAddr::V4(v4) = iface.addr {
             let ip = v4.ip;
-            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
                 continue;
             }
             let name = iface.name.to_ascii_lowercase();
+            if [
+                "rmnet", "ccmni", "pdp", "ppp", "tun", "tap", "dummy", "veth", "docker", "br-",
+                "virbr",
+            ]
+            .iter()
+            .any(|p| name.contains(p))
+            {
+                continue;
+            }
             if name.starts_with("wlan")
                 || name.starts_with("ap")
                 || name.starts_with("swlan")
@@ -57,7 +66,13 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
 
     let host_label: String = instance_name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let host_name = format!("{host_label}.local.");
 
@@ -80,7 +95,10 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
         port,
         &props[..],
     ) {
-        Ok(info) => {
+        Ok(mut info) => {
+            if ip_str.is_empty() {
+                info = info.enable_addr_auto();
+            }
             if let Err(e) = daemon.register(info) {
                 warn!("Failed to register mDNS service {SERVICE_TYPE}: {e}");
             } else {

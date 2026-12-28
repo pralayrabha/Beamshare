@@ -62,7 +62,9 @@ impl ApiClient {
             .await
             .map_err(|e| format!("Failed to create download folder: {e}"))?;
 
-        let dest = dl_root.join(&entry.name);
+        let safe_name = shared::sanitize_upload_filename(&entry.name)
+            .map_err(|e| format!("Refused unsafe filename from server: {e}"))?;
+        let dest = dl_root.join(&safe_name);
         let resp = self
             .http
             .get(format!("{}/api/download", self.base_url))
@@ -81,14 +83,25 @@ impl ApiClient {
             .map_err(|e| format!("Failed to save file: {e}"))?;
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("Download stream error: {e}"))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Disk write error: {e}"))?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return Err(format!("Download stream error: {e}"));
+                }
+            };
+            if let Err(e) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(format!("Disk write error: {e}"));
+            }
         }
-        file.flush()
-            .await
-            .map_err(|e| format!("Disk flush error: {e}"))?;
+        if let Err(e) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err(format!("Disk flush error: {e}"));
+        }
         Ok(dest)
     }
 
@@ -110,7 +123,7 @@ impl ApiClient {
         let file = tokio::fs::File::open(local_path)
             .await
             .map_err(|e| format!("Cannot open '{filename}': {e}"))?;
-        let stream = ReaderStream::with_capacity(file, 256 * 1024);
+        let stream = ReaderStream::with_capacity(file, 1024 * 1024);
         let body = reqwest::Body::wrap_stream(stream);
         let part = Part::stream_with_length(body, meta.len()).file_name(filename.clone());
         let form = Form::new().part("file", part);

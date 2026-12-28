@@ -102,6 +102,9 @@ async fn list_files(
     let mut entries = Vec::new();
     while let Ok(Some(item)) = read_dir.next_entry().await {
         let name = item.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.ends_with(".uploading") {
+            continue;
+        }
         let entry_path = item.path();
         let Ok(meta) = item.metadata().await else {
             continue;

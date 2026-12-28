@@ -12,7 +12,17 @@ import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
+
+data class ServerStatus(
+    val running: Boolean = false,
+    val pin: String = "",
+    val port: Int = 8080,
+    val error: String? = null
+)
 
 /**
  * Foreground Service keeping the Rust Tokio/Axum HTTP + mDNS file explorer alive reliably.
@@ -26,17 +36,8 @@ class FileServerService : Service() {
         const val EXTRA_PIN = "pin"
         const val EXTRA_PORT = "port"
 
-        @Volatile
-        var isRunning: Boolean = false
-            private set
-
-        @Volatile
-        var activePin: String = ""
-            private set
-
-        @Volatile
-        var activePort: Int = 8080
-            private set
+        private val _status = MutableStateFlow(ServerStatus())
+        val status: StateFlow<ServerStatus> = _status.asStateFlow()
     }
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -57,22 +58,24 @@ class FileServerService : Service() {
 
         val pin = intent?.getStringExtra(EXTRA_PIN) ?: NetworkUtils.generatePin()
         val port = intent?.getIntExtra(EXTRA_PORT, 8080) ?: 8080
-        activePin = pin
-        activePort = port
 
         val ip = NetworkUtils.getLocalIpv4()
         startForeground(NOTIFICATION_ID, buildNotification(ip, port, pin))
+        _status.value = ServerStatus(running = false, pin = pin, port = port, error = null)
 
         acquireMulticastLock()
         val rootPath = Environment.getExternalStorageDirectory().absolutePath
 
         executor.execute {
-            val ok = try {
-                RustServerBridge.startServer(rootPath, pin, port)
-            } catch (_: UnsatisfiedLinkError) {
-                false
+            val (ok, err) = try {
+                val started = RustServerBridge.startServer(rootPath, pin, port)
+                if (started) true to null else false to "Could not start server on port $port (check permissions or port conflict)."
+            } catch (e: UnsatisfiedLinkError) {
+                false to "Native library failed to load: ${e.message}"
+            } catch (e: Throwable) {
+                false to "Server error: ${e.message}"
             }
-            isRunning = ok
+            _status.value = ServerStatus(running = ok, pin = pin, port = port, error = err)
             if (!ok) {
                 releaseMulticastLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -92,12 +95,13 @@ class FileServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun stopRustServer() {
-        isRunning = false
+        val current = _status.value
         try {
             RustServerBridge.stopServer()
         } catch (_: Throwable) {
             // Library may not have loaded yet.
         }
+        _status.value = current.copy(running = false)
         releaseMulticastLock()
     }
 

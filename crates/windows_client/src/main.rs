@@ -369,7 +369,9 @@ impl ExplorerApp {
                             if ui.button(if self.show_pin { "Hide" } else { "Show" }).clicked() {
                                 self.show_pin = !self.show_pin;
                             }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if (resp.has_focus() || resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
                                 self.connect(ctx);
                             }
                         });
@@ -408,6 +410,7 @@ impl ExplorerApp {
                     self.client = None;
                     self.entries.clear();
                     self.current_path.clear();
+                    self.pending_delete = None;
                     self.status_text = None;
                     return;
                 }

@@ -75,9 +75,12 @@ pub fn detect_local_ipv4_interfaces() -> Vec<LocalInterface> {
             continue;
         }
         let lower = iface.name.to_ascii_lowercase();
-        if ["docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "tun", "tap", "wsl"]
-            .iter()
-            .any(|p| lower.contains(p))
+        if [
+            "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "tun", "tap", "wsl", "rmnet",
+            "ccmni", "pdp", "ppp", "dummy",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
         {
             continue;
         }

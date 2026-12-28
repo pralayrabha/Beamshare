@@ -126,15 +126,21 @@ private fun ExplorerScreen(
     onStopServer: () -> Unit
 ) {
     val context = LocalContext.current
+    val serviceStatus by FileServerService.status.collectAsState()
     var localIp by remember { mutableStateOf(NetworkUtils.getLocalIpv4()) }
     var pin by remember {
         mutableStateOf(
-            if (FileServerService.activePin.isNotEmpty()) FileServerService.activePin
+            if (serviceStatus.pin.isNotEmpty()) serviceStatus.pin
             else NetworkUtils.generatePin()
         )
     }
-    var running by remember { mutableStateOf(FileServerService.isRunning) }
-    val port = 8080
+    LaunchedEffect(serviceStatus.pin) {
+        if (serviceStatus.pin.isNotEmpty()) {
+            pin = serviceStatus.pin
+        }
+    }
+    val running = serviceStatus.running
+    val port = serviceStatus.port
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -218,6 +224,22 @@ private fun ExplorerScreen(
                 }
             }
 
+            // Server startup error banner
+            serviceStatus.error?.let { errMsg ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2)),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = errMsg,
+                        modifier = Modifier.padding(14.dp),
+                        fontSize = 13.sp,
+                        color = Color(0xFF991B1B)
+                    )
+                }
+            }
+
             // Connection Details Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -274,10 +296,8 @@ private fun ExplorerScreen(
                         localIp = NetworkUtils.getLocalIpv4()
                         if (running) {
                             onStopServer()
-                            running = false
                         } else {
                             onStartServer(pin, port)
-                            running = true
                         }
                     },
                     enabled = hasAllFilesAccess || running,
@@ -298,9 +318,10 @@ private fun ExplorerScreen(
 
                 OutlinedButton(
                     onClick = {
-                        pin = NetworkUtils.generatePin()
+                        val nextPin = NetworkUtils.generatePin()
+                        pin = nextPin
                         if (running) {
-                            onStartServer(pin, port)
+                            onStartServer(nextPin, port)
                         }
                     },
                     shape = RoundedCornerShape(999.dp),

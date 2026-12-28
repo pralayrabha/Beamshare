@@ -109,7 +109,10 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
 
     let device_name = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "Android-Phone".to_string());
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(detect_android_model)
+        .unwrap_or_else(|| "Android-Phone".to_string());
     let mdns = register_mdns(&device_name, bound_port);
 
     if let Ok(mut guard) = server_slot().lock() {
@@ -180,4 +183,19 @@ pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_stopServer<'
 pub fn canonicalize_root(path: &PathBuf) -> Result<PathBuf, FileExplorerError> {
     std::fs::canonicalize(path)
         .map_err(|e| FileExplorerError::InvalidPath(format!("Invalid root: {e}")))
+}
+
+fn detect_android_model() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let out = std::process::Command::new("getprop")
+            .arg("ro.product.model")
+            .output()
+            .ok()?;
+        let model = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !model.is_empty() {
+            return Some(model);
+        }
+    }
+    None
 }
