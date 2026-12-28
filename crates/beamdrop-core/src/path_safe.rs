@@ -73,10 +73,10 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, BeamDropError> {
             )));
         }
 
-        // Also disallow hidden BeamDrop internal state folder collisions.
-        if segment_count == 0 && part == ".beamdrop-incoming" {
+        // Also disallow hidden BeamDrop internal state/outbox folder collisions.
+        if segment_count == 0 && (part == ".beamdrop-incoming" || part == ".beamdrop-outbox") {
             return Err(BeamDropError::InvalidPath(
-                "reserved BeamDrop state directory".into(),
+                "reserved BeamDrop internal directory".into(),
             ));
         }
 

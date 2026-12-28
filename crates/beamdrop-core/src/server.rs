@@ -12,10 +12,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use futures_util::stream::{self, Stream};
+use futures_util::stream;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt as _;
 
@@ -25,7 +25,8 @@ use crate::discovery::DiscoveryService;
 use crate::peer_protocol::{send_encrypted_to_peer, PeerSendOptions};
 use crate::qr::render_svg_qr;
 use crate::transfer::{
-    compute_file_sha256, InitFileRequest, TransferEvent, TransferManager, TransferStatus,
+    compute_file_sha256, InitFileRequest, TransferEvent, TransferManager, TransferPurpose,
+    TransferStatus,
 };
 use crate::{BeamDropError, NodeStatus};
 
@@ -42,6 +43,7 @@ pub struct AppState {
     pub pairing: Arc<PairingManager>,
     pub transfers: Arc<TransferManager>,
     pub discovery: Arc<DiscoveryService>,
+    pub shutdown_tx: broadcast::Sender<()>,
 }
 
 impl AppState {
@@ -52,6 +54,7 @@ impl AppState {
         pairing: Arc<PairingManager>,
         transfers: Arc<TransferManager>,
         discovery: Arc<DiscoveryService>,
+        shutdown_tx: broadcast::Sender<()>,
     ) -> Self {
         Self {
             config: RwLock::new(config),
@@ -60,6 +63,7 @@ impl AppState {
             pairing,
             transfers,
             discovery,
+            shutdown_tx,
         }
     }
 
@@ -70,6 +74,8 @@ impl AppState {
     pub async fn node_status(&self) -> NodeStatus {
         let cfg = self.config.read().await.clone();
         let interfaces = detect_network_interfaces();
+        let has_wifi_or_hotspot = interfaces.iter().any(|i| i.score >= 0);
+        let has_hotspot_active = interfaces.iter().any(|i| i.is_hotspot_likely);
         let primary_ip = interfaces.first().map(|i| i.ip.clone());
         let p_status = self.pairing.status().await;
         let host_token = self.pairing.host_token().await;
@@ -99,6 +105,8 @@ impl AppState {
             host_token,
             require_manual_approval: require_manual,
             auto_rotate_pin: p_status.auto_rotate_pin,
+            has_wifi_or_hotspot,
+            has_hotspot_active,
             interfaces,
             paired_device_count: p_status.paired_device_count,
         }
@@ -123,6 +131,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Host control & settings
         .route("/api/host/state", get(api_host_state))
         .route("/api/host/settings", post(api_host_settings))
+        .route("/api/host/shutdown", post(api_host_shutdown))
         // Discovery & peers
         .route("/api/peers", get(api_peers))
         .route("/api/peers/probe", post(api_peers_probe))
@@ -619,6 +628,22 @@ async fn api_host_settings(
     Json(serde_json::json!({ "ok": true, "status": status })).into_response()
 }
 
+async fn api_host_shutdown(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_host_admin(&state, &addr, &headers).await {
+        return r;
+    }
+    let tx = state.shutdown_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = tx.send(());
+    });
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 async fn api_peers(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -674,6 +699,7 @@ async fn api_list_transfers(
 #[derive(Deserialize)]
 struct InitTransferReq {
     chunk_size: Option<usize>,
+    purpose: Option<TransferPurpose>,
     files: Vec<InitFileRequest>,
 }
 
@@ -687,19 +713,31 @@ async fn api_init_transfer(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let requested_purpose = req.purpose.unwrap_or(TransferPurpose::Receive);
+    if requested_purpose == TransferPurpose::Share && !matches!(role, CallerRole::Host) {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "Only the host device can publish files to Shared Outbox.",
+        );
+    }
     let (peer_name, owner_token, force_active) = match role {
         CallerRole::Host => ("Local Host".to_string(), None, true),
         CallerRole::Remote { token, client_name } => (client_name, Some(token), false),
     };
     match state
         .transfers
-        .init_incoming_transfer(
+        .init_incoming_transfer_with_purpose(
             peer_name,
             addr.ip().to_string(),
-            "http-pin-session".to_string(),
+            if requested_purpose == TransferPurpose::Share {
+                "host-outbox".to_string()
+            } else {
+                "http-pin-session".to_string()
+            },
             owner_token,
             req.chunk_size,
             force_active,
+            requested_purpose,
             req.files,
         )
         .await
@@ -1102,8 +1140,11 @@ async fn api_events(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let role = require_host_or_paired(&state, &addr, &headers).await?;
+) -> Response {
+    let role = match require_host_or_paired(&state, &addr, &headers).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
 
     let (is_host, owner_tok) = match role {
         CallerRole::Host => (true, None),
@@ -1111,7 +1152,10 @@ async fn api_events(
     };
 
     let rx = state.transfers.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(move |item| {
+    let initial = stream::once(async {
+        Ok::<Event, Infallible>(Event::default().data(r#"{"type":"connected"}"#))
+    });
+    let live = BroadcastStream::new(rx).filter_map(move |item| {
         let Ok(ev) = item else {
             return None;
         };
@@ -1129,7 +1173,16 @@ async fn api_events(
         Some(Ok::<Event, Infallible>(Event::default().data(payload)))
     });
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    let mut resp = Sse::new(futures_util::StreamExt::chain(initial, live))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)).text("ping"))
+        .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
 }
 
 // Re-export helper for tests.

@@ -329,3 +329,66 @@ async fn http_pairing_host_boundary_qr_and_range_downloads_work() {
 
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn share_outbox_auto_publishes_and_computes_server_sha256_without_prehash() {
+    use beamdrop_core::TransferPurpose;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp);
+    let tm = Arc::new(beamdrop_core::TransferManager::new(
+        cfg.receive_dir.clone(),
+        64 * 1024,
+        false,
+    ));
+    let mut rx = tm.subscribe();
+
+    let payload = vec![42u8; 150_000];
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let init = tm
+        .init_incoming_transfer_with_purpose(
+            "Local Host".into(),
+            "127.0.0.1".into(),
+            "host-outbox".into(),
+            None,
+            Some(64 * 1024),
+            true,
+            TransferPurpose::Share,
+            vec![InitFileRequest {
+                id: Some("s0".into()),
+                rel_path: "big-video.bin".into(),
+                size: payload.len() as u64,
+                last_modified: Some(99),
+                expected_sha256: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    tm.write_chunk(&init.transfer_id, "s0", 0, &payload[..65536], None).await.unwrap();
+    tm.write_chunk(&init.transfer_id, "s0", 1, &payload[65536..131072], None).await.unwrap();
+    tm.write_chunk(&init.transfer_id, "s0", 2, &payload[131072..], None).await.unwrap();
+
+    let done = tm.finalize_file(&init.transfer_id, "s0", None).await.unwrap();
+    assert_eq!(done.verified_sha256.as_deref(), Some(expected_sha.as_str()));
+    assert!(!cfg.receive_dir.join("big-video.bin").exists(), "share outbox must not clutter receive_dir root");
+
+    let shared = tm.list_shared().await;
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].name, "big-video.bin");
+    assert_eq!(shared[0].sha256.as_deref(), Some(expected_sha.as_str()));
+    let outbox_file = shared[0].disk_path.clone();
+    assert!(outbox_file.exists());
+
+    let mut saw_shared_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, beamdrop_core::TransferEvent::SharedUpdated) {
+            saw_shared_event = true;
+        }
+    }
+    assert!(saw_shared_event, "expected SharedUpdated SSE event");
+
+    assert!(tm.remove_shared(&shared[0].id).await);
+    assert!(!outbox_file.exists(), "removing outbox item should clean up temp copy");
+}

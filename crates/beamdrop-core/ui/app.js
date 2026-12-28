@@ -3,24 +3,28 @@
 
   const ROLE = document.querySelector('meta[name="beamdrop-role"]')?.content || "remote";
   const IS_HOST = ROLE === "host";
+  const SMALL_FILE_HASH_LIMIT = 32 * 1024 * 1024; // 32 MiB — never block big files on plain HTTP JS hashing!
 
   let sessionToken = sessionStorage.getItem("beamdrop_token") || "";
   let hostStatus = null;
   let info = null;
   let eventSource = null;
+  let sseConnected = false;
+  let sseRetryTimer = null;
+  let syncTimer = null;
+  let lastSharedItems = [];
   let selectedQueue = []; // [{ file: File, relPath: string }]
   const activeUploadControllers = new Map(); // transfer_id -> { paused, cancelled }
+  let currentLiveCtrl = null;
+  let currentLiveTid = null;
   let pendingAlerts = [];
   let toastTimer = null;
   let currentDigest = "";
+  let lastQrKey = "";
 
   const $ = (id) => document.getElementById(id);
 
   // ---------- Utility ----------
-
-  function escapeText(v) {
-    return String(v ?? "");
-  }
 
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -56,6 +60,10 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
   }
 
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
   function authHeaders(extra = {}) {
     const h = { ...extra };
     if (!IS_HOST && sessionToken) {
@@ -69,6 +77,7 @@
       ...opts,
       headers: authHeaders(opts.headers || {}),
       credentials: "same-origin",
+      cache: "no-store",
     });
     if (res.status === 401 && !IS_HOST && !path.startsWith("/api/pairing/verify")) {
       sessionToken = "";
@@ -79,7 +88,7 @@
     return res;
   }
 
-  // ---------- Pure-JS Streaming FIPS 180-4 SHA-256 (works on plain http:// hotspot IPs!) ----------
+  // ---------- Pure-JS Streaming FIPS 180-4 SHA-256 (fast chunks & small files on plain HTTP) ----------
 
   const SHA256_K = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -165,7 +174,7 @@
 
     digestHex() {
       const bitLen = this.totalLen * 8n;
-      const padLen = ((55 - this.bufLen) % 64 + 64) % 64 + 1;
+      const padLen = (((55 - this.bufLen) % 64) + 64) % 64 + 1;
       const finalBuf = new Uint8Array(this.bufLen + padLen + 8);
       finalBuf.set(this.buf.subarray(0, this.bufLen), 0);
       finalBuf[this.bufLen] = 0x80;
@@ -179,27 +188,19 @@
     }
   }
 
-  function sha256HexBytes(u8) {
-    const h = new Sha256Hasher();
-    h.update(u8);
-    return h.digestHex();
-  }
-
-  async function computeFileSha256Hex(file) {
-    // Use native SubtleCrypto when on localhost/HTTPS (much faster for huge files).
-    if (window.crypto?.subtle && file.size <= 256 * 1024 * 1024) {
-      const buf = await file.arrayBuffer();
-      const digest = await window.crypto.subtle.digest("SHA-256", buf);
+  async function hashChunkIfFast(u8, totalFileSize) {
+    if (window.crypto?.subtle) {
+      const digest = await window.crypto.subtle.digest("SHA-256", u8);
       return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
     }
-    // Plain HTTP hotspot fallback: streaming pure-JS SHA-256 with constant memory.
-    const hasher = new Sha256Hasher();
-    const sliceSize = 1024 * 1024;
-    for (let off = 0; off < file.size; off += sliceSize) {
-      const ab = await file.slice(off, off + sliceSize).arrayBuffer();
-      hasher.update(new Uint8Array(ab));
+    if (totalFileSize <= SMALL_FILE_HASH_LIMIT) {
+      const h = new Sha256Hasher();
+      h.update(u8);
+      return h.digestHex();
     }
-    return hasher.digestHex();
+    // For huge files on plain HTTP hotspot IPs, stream raw at full Wi-Fi speed;
+    // the Rust server computes the authoritative SHA-256 on finalize!
+    return "";
   }
 
   // ---------- Boot & Pairing ----------
@@ -221,11 +222,9 @@
       return;
     }
 
-    // Check for one-time QR pairing parameter (?pair=...).
     const params = new URLSearchParams(window.location.search);
     const qrToken = params.get("pair");
     if (qrToken) {
-      // Strip sensitive token immediately from URL bar.
       window.history.replaceState({}, document.title, window.location.pathname);
       try {
         await verifyPairing({ qr_token: qrToken, client_name: guessClientName() });
@@ -238,7 +237,6 @@
       }
     }
 
-    // Check if existing session cookie/token is still valid.
     try {
       const stRes = await fetch("/api/pairing/status", { headers: authHeaders(), credentials: "same-origin" });
       const st = await stRes.json();
@@ -262,9 +260,11 @@
   }
 
   function showGate(errMsg = "") {
+    stopLiveSync();
     $("workspace").classList.add("hidden");
     $("pairing-gate").classList.remove("hidden");
     $("btn-open-settings").classList.add("hidden");
+    $("network-suggestion").classList.add("hidden");
     if (errMsg) {
       const e = $("pin-error");
       e.textContent = errMsg;
@@ -279,23 +279,48 @@
     $("workspace").classList.remove("hidden");
 
     if (IS_HOST) {
-      $("workspace-grid").classList.add("host-layout");
+      $("receive-grid").classList.add("host-layout");
       $("host-pair-card").classList.remove("hidden");
       $("btn-open-settings").classList.remove("hidden");
-      $("share-path-form").classList.remove("hidden");
+      $("host-outbox-card").classList.remove("hidden");
+      $("remote-shared-card").classList.add("hidden");
+      $("advanced-share-details").classList.remove("hidden");
+      $("send-heading").textContent = "Send Files & Folders";
+      $("send-subtitle").textContent = "Files you add appear LIVE in the connected device’s Receive tab — no reload needed.";
+      $("transfers-heading").textContent = "Incoming & Recent Transfers";
       await refreshHostState();
     } else {
-      $("workspace-grid").classList.remove("host-layout");
+      $("receive-grid").classList.remove("host-layout");
       $("host-pair-card").classList.add("hidden");
       $("btn-open-settings").classList.add("hidden");
-      $("share-path-form").classList.add("hidden");
+      $("host-outbox-card").classList.add("hidden");
+      $("remote-shared-card").classList.remove("hidden");
+      $("advanced-share-details").classList.add("hidden");
+      $("send-heading").textContent = `Send to ${info?.device_name || "Host"}`;
+      $("send-subtitle").textContent = "Uploads straight into the host’s Receive folder with live progress and resume.";
+      $("transfers-heading").textContent = "My Transfers";
       if (info?.primary_ip) {
         $("network-chip-text").textContent = `${info.primary_ip}:${info.http_port}`;
       }
+      $("network-suggestion").classList.add("hidden");
     }
 
-    await Promise.all([refreshTransfers(), refreshShared(), refreshPeers()]);
+    await refreshAllData();
     connectSSE();
+    startLiveSyncTimer();
+  }
+
+  function switchMode(mode) {
+    document.querySelectorAll(".mode-btn").forEach((b) => {
+      const active = b.dataset.mode === mode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll(".mode-pane").forEach((pane) => {
+      const active = pane.id === `pane-${mode}`;
+      pane.classList.toggle("hidden", !active);
+      pane.classList.toggle("active", active);
+    });
   }
 
   async function verifyPairing(payload) {
@@ -316,7 +341,7 @@
     return data;
   }
 
-  // ---------- Host State & QR ----------
+  // ---------- Host State, Smart Wi-Fi Suggestion & QR ----------
 
   async function refreshHostState() {
     if (!IS_HOST) return;
@@ -325,23 +350,60 @@
     const data = await res.json();
     hostStatus = data.status;
 
-    $("header-device-label").textContent = `${hostStatus.device_name} · ${hostStatus.platform} · Host`;
+    $("header-device-label").textContent = `${hostStatus.device_name} · ${hostStatus.platform}`;
     $("connect-url-text").textContent = hostStatus.connect_url;
     $("host-pin-value").textContent = `${hostStatus.pin.slice(0, 3)} – ${hostStatus.pin.slice(3)}`;
     $("paired-count-label").textContent = `${hostStatus.paired_device_count} paired`;
     $("pin-rotate-tag").textContent = hostStatus.auto_rotate_pin ? "Auto-rotates" : "Static until rotated";
     $("receive-dir-hint").textContent = `Saves to ${hostStatus.receive_dir}`;
 
-    if (hostStatus.primary_ip) {
+    const isWindows = hostStatus.platform === "windows";
+    const isAndroid = hostStatus.platform === "android";
+    const connected = !!hostStatus.has_wifi_or_hotspot;
+
+    if (connected && hostStatus.primary_ip) {
       const topIf = hostStatus.interfaces?.[0];
       $("network-chip-text").textContent = topIf
         ? `${topIf.ip} · ${topIf.label}`
         : hostStatus.primary_ip;
       $("network-dot").classList.remove("offline");
+      // Wi-Fi / Hotspot IS ON — hide suggestion completely!
+      $("network-suggestion").classList.add("hidden");
     } else {
-      $("network-chip-text").textContent = "Turn on Hotspot / Wi-Fi";
       $("network-dot").classList.add("offline");
+      $("network-chip-text").textContent = isWindows ? "Wi-Fi off" : "Hotspot / Wi-Fi off";
+      if (isWindows) {
+        $("suggestion-title").textContent = "Turn on Wi-Fi on Windows";
+        $("suggestion-desc").textContent = "Connect this PC to your phone’s hotspot or local Wi-Fi (no internet needed). This message hides automatically once Wi-Fi connects.";
+      } else if (isAndroid) {
+        $("suggestion-title").textContent = "Turn on Mobile Hotspot or Wi-Fi";
+        $("suggestion-desc").textContent = "Tap Start Offline Hotspot above (mobile data can stay OFF) so Windows can connect directly.";
+      } else {
+        $("suggestion-title").textContent = "Connect to a local Wi-Fi or hotspot";
+        $("suggestion-desc").textContent = "No active local network interface detected yet.";
+      }
+      $("network-suggestion").classList.remove("hidden");
     }
+
+    // Platform-specific concise setup guide
+    const stepsEl = $("guide-steps");
+    stepsEl.textContent = "";
+    const steps = isWindows
+      ? [
+          "Turn on Wi-Fi on this Windows PC and connect to your phone’s hotspot (mobile data can stay OFF).",
+          "Scan the QR code with your phone’s camera, or open the URL shown above in Chrome/Edge.",
+          "Use Send to push files live to the phone, or Receive to accept files from the phone.",
+        ]
+      : [
+          "Turn on Mobile Hotspot on Android (mobile data can stay OFF) and connect your Windows PC to it.",
+          "Open the URL shown above in Edge/Chrome on Windows, or scan the QR code.",
+          "Use Send to share files live to Windows, or Receive to accept files from Windows.",
+        ];
+    steps.forEach((txt) => {
+      const li = document.createElement("li");
+      li.textContent = txt;
+      stepsEl.appendChild(li);
+    });
 
     // Interfaces
     const ifContainer = $("iface-list");
@@ -357,45 +419,105 @@
       ifContainer.appendChild(row);
     });
 
-    // Settings inputs
-    $("setting-device-name").value = hostStatus.device_name;
-    $("setting-receive-dir").value = hostStatus.receive_dir;
-    $("setting-manual-approval").checked = !!hostStatus.require_manual_approval;
-    $("setting-auto-rotate").checked = !!hostStatus.auto_rotate_pin;
+    // Settings inputs (don't overwrite while modal is open!)
+    if ($("settings-modal").classList.contains("hidden")) {
+      $("setting-device-name").value = hostStatus.device_name;
+      $("setting-receive-dir").value = hostStatus.receive_dir;
+      $("setting-manual-approval").checked = !!hostStatus.require_manual_approval;
+      $("setting-auto-rotate").checked = !!hostStatus.auto_rotate_pin;
+    }
 
-    // Fetch QR SVG using host auth header, render safely via data URI.
-    const qrRes = await apiFetch("/api/qr");
-    if (qrRes.ok) {
-      const svg = await qrRes.text();
-      $("qr-image").src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-      $("qr-image").classList.remove("hidden");
-      $("qr-placeholder").classList.add("hidden");
+    // Only re-fetch QR SVG when URL or PIN changed.
+    const qrKey = `${hostStatus.pair_url}|${hostStatus.pin}`;
+    if (qrKey !== lastQrKey) {
+      const qrRes = await apiFetch("/api/qr");
+      if (qrRes.ok) {
+        const svg = await qrRes.text();
+        $("qr-image").src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        $("qr-image").classList.remove("hidden");
+        $("qr-placeholder").classList.add("hidden");
+        lastQrKey = qrKey;
+      }
     }
   }
 
-  // ---------- SSE Live Stream ----------
+  // ---------- Live SSE + Auto-Reconnect + Polling Fallback ----------
+
+  function setLivePill(online) {
+    const pill = $("live-pill");
+    pill.textContent = online ? "Live" : "Syncing";
+    pill.classList.toggle("syncing", !online);
+  }
 
   function connectSSE() {
-    if (eventSource) eventSource.close();
-    eventSource = new EventSource("/api/events");
-    eventSource.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.type === "transfer_updated") {
-          refreshTransfers();
-        } else if (msg.type === "peers_updated") {
-          refreshPeers();
-        } else if (msg.type === "shared_updated") {
-          refreshShared();
-        } else if (msg.type === "pairing_updated" && IS_HOST) {
-          refreshHostState();
-        } else if (msg.type === "pin_alert" && IS_HOST) {
-          pushSecurityAlert(msg.message);
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    clearTimeout(sseRetryTimer);
+    try {
+      eventSource = new EventSource("/api/events");
+      eventSource.onopen = () => {
+        sseConnected = true;
+        setLivePill(true);
+      };
+      eventSource.onmessage = (evt) => {
+        sseConnected = true;
+        setLivePill(true);
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === "transfer_updated") {
+            refreshTransfers();
+          } else if (msg.type === "peers_updated") {
+            refreshPeers();
+          } else if (msg.type === "shared_updated") {
+            refreshShared();
+          } else if (msg.type === "pairing_updated" && IS_HOST) {
+            refreshHostState();
+          } else if (msg.type === "pin_alert" && IS_HOST) {
+            pushSecurityAlert(msg.message);
+          } else if (msg.type === "connected") {
+            refreshAllData();
+          }
+        } catch {
+          // Ignore keepalive comments.
         }
-      } catch {
-        // Ignore keep-alive or malformed lines.
-      }
-    };
+      };
+      eventSource.onerror = () => {
+        sseConnected = false;
+        setLivePill(false);
+        if (eventSource) {
+          eventSource.close();
+          eventSource = null;
+        }
+        sseRetryTimer = setTimeout(connectSSE, 2500);
+      };
+    } catch {
+      sseConnected = false;
+      setLivePill(false);
+    }
+  }
+
+  function startLiveSyncTimer() {
+    clearInterval(syncTimer);
+    syncTimer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      refreshAllData();
+      if (IS_HOST) refreshHostState().catch(() => {});
+    }, 2500);
+  }
+
+  function stopLiveSync() {
+    clearInterval(syncTimer);
+    clearTimeout(sseRetryTimer);
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+  }
+
+  async function refreshAllData() {
+    await Promise.allSettled([refreshTransfers(), refreshShared(), refreshPeers()]);
   }
 
   function pushSecurityAlert(text) {
@@ -465,6 +587,8 @@
     if (IS_HOST) {
       const waiting = list.filter((t) => t.status === "pending_approval");
       renderAlerts(waiting);
+      const badgeCount = list.filter((t) => t.direction === "incoming" && (t.status === "active" || t.status === "pending_approval")).length;
+      updateReceiveBadge(badgeCount);
     }
 
     const container = $("transfers-list");
@@ -473,9 +597,9 @@
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const p = document.createElement("p");
-      p.textContent = "No transfers yet";
+      p.textContent = "Waiting for transfers";
       const sp = document.createElement("span");
-      sp.textContent = "Drop files or folders above, or download shared items to start transferring offline.";
+      sp.textContent = "Incoming and completed transfers will appear here live with SHA-256 checksums.";
       empty.append(p, sp);
       container.appendChild(empty);
       return;
@@ -491,8 +615,12 @@
       const left = document.createElement("div");
       const title = document.createElement("div");
       title.className = "transfer-title";
-      const dirLabel = tr.direction === "outgoing" ? "Sent to" : "From";
-      title.textContent = `${dirLabel} ${tr.peer_name} · ${tr.files.length} file${tr.files.length === 1 ? "" : "s"}`;
+      const dirLabel = tr.purpose === "share"
+        ? "Shared for download"
+        : tr.direction === "outgoing"
+          ? `Sent to ${tr.peer_name}`
+          : `Received from ${tr.peer_name}`;
+      title.textContent = `${dirLabel} · ${tr.files.length} file${tr.files.length === 1 ? "" : "s"}`;
 
       const pct = tr.total_bytes > 0 ? Math.min(100, Math.round((tr.bytes_transferred / tr.total_bytes) * 100)) : 100;
       const meta = document.createElement("div");
@@ -509,7 +637,7 @@
         parts.push(`Resumed ${formatBytes(tr.resumed_bytes)}`);
       }
       if (tr.transport === "e2e-x25519-chacha20poly1305") {
-        parts.push("E2E ChaCha20-Poly1305");
+        parts.push("E2E Encrypted");
       }
       meta.textContent = parts.join(" · ");
       left.append(title, meta);
@@ -528,7 +656,7 @@
 
       const filesWrap = document.createElement("div");
       filesWrap.className = "transfer-files";
-      tr.files.slice(0, 6).forEach((f) => {
+      tr.files.slice(0, 8).forEach((f) => {
         const frow = document.createElement("div");
         frow.className = "transfer-file-row";
         const fname = document.createElement("span");
@@ -536,12 +664,12 @@
         fname.textContent = f.saved_path || f.rel_path;
         frow.appendChild(fname);
 
-        if (f.sha256_verified && f.verified_sha256) {
+        if (f.verified_sha256) {
           const btnDigest = document.createElement("button");
           btnDigest.type = "button";
           btnDigest.className = "digest-btn";
-          btnDigest.textContent = "SHA-256 OK";
-          btnDigest.onclick = () => openDigestModal(f.saved_path || f.rel_path, f.verified_sha256);
+          btnDigest.textContent = f.sha256_verified ? "SHA-256 Verified" : "SHA-256";
+          btnDigest.onclick = () => openDigestModal(f.saved_path || f.rel_path, f.verified_sha256, f.sha256_verified);
           frow.appendChild(btnDigest);
         } else if (f.status === "failed" && f.error) {
           const errTag = document.createElement("span");
@@ -558,10 +686,10 @@
         }
         filesWrap.appendChild(frow);
       });
-      if (tr.files.length > 6) {
+      if (tr.files.length > 8) {
         const more = document.createElement("div");
         more.className = "meta-text";
-        more.textContent = `+ ${tr.files.length - 6} more file(s)`;
+        more.textContent = `+ ${tr.files.length - 8} more file(s)`;
         filesWrap.appendChild(more);
       }
 
@@ -575,7 +703,6 @@
         card.appendChild(errLine);
       }
 
-      // Pause / Resume / Cancel controls for active or paused transfers.
       if (tr.status === "active" || tr.status === "paused") {
         const acts = document.createElement("div");
         acts.className = "transfer-actions";
@@ -619,7 +746,17 @@
     });
   }
 
-  // ---------- Chunked Upload Engine w/ Resume & SHA-256 ----------
+  function updateReceiveBadge(count) {
+    const el = $("receive-badge");
+    if (count > 0) {
+      el.textContent = String(count);
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+    }
+  }
+
+  // ---------- Streaming Chunked Upload (Instant Start for Huge Files!) ----------
 
   function addFilesToQueue(items) {
     for (const item of items) {
@@ -659,34 +796,48 @@
     });
   }
 
+  function updateLiveUploadUI(name, doneBytes, totalBytes, speedBps, detail, paused) {
+    $("live-upload-box").classList.remove("hidden");
+    const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 100;
+    $("live-upload-name").textContent = name;
+    $("live-upload-stats").textContent = `${pct}% · ${formatSpeed(speedBps)}`;
+    $("live-upload-fill").style.width = `${pct}%`;
+    const eta = formatEta(totalBytes - doneBytes, speedBps);
+    $("live-upload-detail").textContent = detail || `${formatBytes(doneBytes)} / ${formatBytes(totalBytes)}${eta ? " · " + eta : ""}`;
+    $("btn-live-pause").textContent = paused ? "Resume" : "Pause";
+  }
+
   async function runChunkedUpload() {
     if (selectedQueue.length === 0) return;
     const btn = $("btn-start-upload");
     btn.disabled = true;
-    btn.textContent = "Preparing SHA-256…";
+    btn.textContent = "Starting…";
 
     const items = selectedQueue.slice();
-    try {
-      // Compute SHA-256 for each file first so resume matching & end-to-end verification work even over plain HTTP.
-      const manifest = [];
-      const digests = [];
-      for (let i = 0; i < items.length; i++) {
-        const sha = await computeFileSha256Hex(items[i].file);
-        digests.push(sha);
-        manifest.push({
-          id: `u${i}`,
-          rel_path: items[i].relPath,
-          size: items[i].file.size,
-          last_modified: items[i].file.lastModified || 0,
-          expected_sha256: sha,
-        });
-      }
+    const totalAllBytes = items.reduce((acc, q) => acc + q.file.size, 0);
+    const maxFileSize = items.reduce((acc, q) => Math.max(acc, q.file.size), 0);
+    // Use 2 MiB chunks for big files (>20 MiB) to maximize hotspot Wi-Fi throughput.
+    const desiredChunkSize = maxFileSize > 20 * 1024 * 1024 ? 2 * 1024 * 1024 : 1024 * 1024;
 
-      btn.textContent = "Uploading…";
+    try {
+      // NO full-file pre-hash blocking! Start immediately with size + last_modified resume key.
+      const manifest = items.map((item, i) => ({
+        id: `u${i}`,
+        rel_path: item.relPath,
+        size: item.file.size,
+        last_modified: item.file.lastModified || 0,
+        expected_sha256: null,
+      }));
+
+      const purpose = IS_HOST ? "share" : "receive";
       const initRes = await apiFetch("/api/transfers/init", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ files: manifest }),
+        body: JSON.stringify({
+          chunk_size: desiredChunkSize,
+          purpose,
+          files: manifest,
+        }),
       });
       const initData = await initRes.json();
       if (!initRes.ok) {
@@ -695,18 +846,24 @@
 
       const tid = initData.transfer_id;
       const ctrl = { paused: false, cancelled: false };
+      currentLiveCtrl = ctrl;
+      currentLiveTid = tid;
       activeUploadControllers.set(tid, ctrl);
       selectedQueue = [];
       renderQueue();
+      updateLiveUploadUI(items[0].relPath, 0, totalAllBytes, 0, "Starting upload…", false);
       await refreshTransfers();
 
-      // Wait if receiver requires manual approval.
       if (initData.status === "pending_approval") {
+        updateLiveUploadUI(items[0].relPath, 0, totalAllBytes, 0, "Waiting for receiver approval…", false);
         showToast("Waiting for receiver approval…");
         await waitUntilApproved(tid, ctrl);
       }
 
       const chunkSize = initData.chunk_size;
+      const startTime = performance.now();
+      let totalDone = 0;
+      let resumedBytes = 0;
       let resumedCount = 0;
 
       for (let i = 0; i < items.length; i++) {
@@ -715,43 +872,78 @@
         const already = new Set(fMeta.received_chunks || []);
         if (already.size > 0) resumedCount++;
 
+        const canFullHashInline =
+          fileObj.size <= SMALL_FILE_HASH_LIMIT &&
+          already.size === 0;
+        const fileHasher = canFullHashInline ? new Sha256Hasher() : null;
+
         for (let idx = 0; idx < fMeta.total_chunks; idx++) {
           if (ctrl.cancelled) throw new Error("Transfer cancelled");
           while (ctrl.paused) {
+            updateLiveUploadUI(fMeta.rel_path, totalDone, totalAllBytes, 0, "Paused", true);
             await sleep(250);
             if (ctrl.cancelled) throw new Error("Transfer cancelled");
           }
-          if (already.has(idx)) continue;
 
           const start = idx * chunkSize;
           const end = Math.min(start + chunkSize, fileObj.size);
+          const chunkLen = end - start;
+
+          if (already.has(idx)) {
+            resumedBytes += chunkLen;
+            totalDone += chunkLen;
+            updateLiveUploadUI(fMeta.rel_path, totalDone, totalAllBytes, 0, `Resumed from ${formatBytes(resumedBytes)}`, false);
+            continue;
+          }
+
           const chunkBuf = new Uint8Array(await fileObj.slice(start, end).arrayBuffer());
-          const chunkSha = sha256HexBytes(chunkBuf);
+          if (fileHasher) fileHasher.update(chunkBuf);
+          const chunkSha = await hashChunkIfFast(chunkBuf, fileObj.size);
 
           await uploadChunkWithRetry(tid, fMeta.file_id, idx, chunkBuf, chunkSha, ctrl);
+
+          totalDone += chunkLen;
+          const elapsedS = Math.max(0.1, (performance.now() - startTime) / 1000);
+          const bps = Math.max(0, totalDone - resumedBytes) / elapsedS;
+          updateLiveUploadUI(fMeta.rel_path, totalDone, totalAllBytes, bps, "", false);
         }
 
+        updateLiveUploadUI(fMeta.rel_path, totalDone, totalAllBytes, 0, "Finalizing & computing SHA-256 on server…", false);
+        const expectedSha = fileHasher ? fileHasher.digestHex() : null;
         const doneRes = await apiFetch(`/api/transfers/${tid}/files/${fMeta.file_id}/complete`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expected_sha256: digests[i] }),
+          body: JSON.stringify({ expected_sha256: expectedSha }),
         });
         const doneData = await doneRes.json().catch(() => ({}));
         if (!doneRes.ok) {
-          throw new Error(doneData.error || `Verification failed for ${fMeta.rel_path}`);
+          throw new Error(doneData.error || `Finalization failed for ${fMeta.rel_path}`);
         }
       }
 
       activeUploadControllers.delete(tid);
-      showToast(
-        resumedCount > 0
-          ? `Transfer complete (resumed ${resumedCount} file${resumedCount === 1 ? "" : "s"}, SHA-256 verified)`
-          : "Transfer complete — SHA-256 verified"
-      );
-      await refreshTransfers();
+      currentLiveCtrl = null;
+      currentLiveTid = null;
+      $("live-upload-box").classList.add("hidden");
+
+      if (IS_HOST) {
+        showToast(
+          `Ready! ${items.length} file${items.length === 1 ? "" : "s"} shared live for Receive`
+        );
+      } else {
+        showToast(
+          resumedCount > 0
+            ? `Sent! Resumed ${resumedCount} file${resumedCount === 1 ? "" : "s"} · SHA-256 done`
+            : `Sent ${items.length} file${items.length === 1 ? "" : "s"} · SHA-256 done`
+        );
+      }
+      await refreshAllData();
     } catch (err) {
+      $("live-upload-box").classList.add("hidden");
+      currentLiveCtrl = null;
+      currentLiveTid = null;
       showToast(err.message || "Transfer failed");
-      await refreshTransfers();
+      await refreshAllData();
     } finally {
       btn.disabled = false;
       btn.textContent = "Send Now";
@@ -784,17 +976,15 @@
         if (ctrl.cancelled) throw new Error("Transfer cancelled");
       }
       try {
+        const headers = { "Content-Type": "application/octet-stream" };
+        if (chunkSha) headers["X-Chunk-SHA256"] = chunkSha;
         const res = await apiFetch(`/api/transfers/${tid}/files/${fileId}/chunks/${chunkIdx}`, {
           method: "PUT",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Chunk-SHA256": chunkSha,
-          },
+          headers,
           body: bytes,
         });
         if (res.ok) return;
         if (res.status === 409) {
-          // Transfer paused or cancelled server-side.
           const d = await res.json().catch(() => ({}));
           if ((d.error || "").toLowerCase().includes("paused")) {
             ctrl.paused = true;
@@ -816,11 +1006,7 @@
       }
       await sleep(Math.min(4000, 350 * Math.pow(2, attempt)));
     }
-    throw new Error("Hotspot connection lost after retries. Re-drop the same files to resume.");
-  }
-
-  function sleep(ms) {
-    return new Promise((r) => setTimeout(r, ms));
+    throw new Error("Connection lost after retries. Re-drop the same files to resume.");
   }
 
   // ---------- Recursive Folder Drag & Drop ----------
@@ -862,25 +1048,36 @@
     return out;
   }
 
-  // ---------- Shared Downloads ----------
+  // ---------- Shared / Outbox (Live Send → Receive!) ----------
 
   async function refreshShared() {
     const res = await apiFetch("/api/shared");
     if (!res.ok) return;
     const data = await res.json();
     const items = data.items || [];
-    const wrap = $("shared-list");
-    wrap.textContent = "";
+    lastSharedItems = items;
 
+    if (IS_HOST) {
+      $("outbox-count-label").textContent = `${items.length} file${items.length === 1 ? "" : "s"}`;
+      renderSharedList($("outbox-list"), items, true);
+    } else {
+      updateReceiveBadge(items.length);
+      $("btn-download-all").classList.toggle("hidden", items.length < 2);
+      renderSharedList($("shared-list"), items, false);
+    }
+  }
+
+  function renderSharedList(wrap, items, hostOutbox) {
+    wrap.textContent = "";
     if (items.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const p = document.createElement("p");
-      p.textContent = "No shared files yet";
+      p.textContent = hostOutbox ? "Nothing shared yet" : "No files to receive yet";
       const sp = document.createElement("span");
-      sp.textContent = IS_HOST
-        ? "Enter a local file or folder path above to let connected hotspot devices download it."
-        : "Files shared by the host will appear here for one-tap download.";
+      sp.textContent = hostOutbox
+        ? "Drop files above to push them live to every connected device’s Receive tab."
+        : "Files sent from the other device will pop up here live with a Download button.";
       empty.append(p, sp);
       wrap.appendChild(empty);
       return;
@@ -904,13 +1101,13 @@
       const acts = document.createElement("div");
       acts.className = "row-actions";
       const dl = document.createElement("a");
-      dl.className = "btn btn-primary btn-sm";
-      dl.textContent = "Download";
+      dl.className = hostOutbox ? "btn btn-outline btn-sm" : "btn btn-primary btn-sm";
+      dl.textContent = hostOutbox ? "Save Copy" : "Download";
       dl.href = `/api/shared/${item.id}/download`;
       dl.download = item.name;
       acts.appendChild(dl);
 
-      if (IS_HOST) {
+      if (hostOutbox) {
         const rm = document.createElement("button");
         rm.type = "button";
         rm.className = "btn btn-ghost btn-sm";
@@ -927,23 +1124,31 @@
     });
   }
 
-  // ---------- Nearby Peers ----------
+  // ---------- Nearby Devices ----------
 
   async function refreshPeers() {
     const res = await apiFetch("/api/peers");
     if (!res.ok) return;
     const data = await res.json();
     const peers = data.peers || [];
+
+    const badge = $("devices-badge");
+    if (peers.length > 0) {
+      badge.textContent = String(peers.length);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+
     const wrap = $("peers-list");
     wrap.textContent = "";
-
     if (peers.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const p = document.createElement("p");
       p.textContent = "No other BeamDrop devices found yet";
       const sp = document.createElement("span");
-      sp.textContent = "Start BeamDrop on another device connected to the same hotspot, or probe its IP above.";
+      sp.textContent = "Open BeamDrop on another device connected to the same hotspot or Wi-Fi, or probe its IP above.";
       empty.append(p, sp);
       wrap.appendChild(empty);
       return;
@@ -990,30 +1195,49 @@
     });
   }
 
-  // ---------- Modals & Event Wiring ----------
+  // ---------- Modals & Events ----------
 
-  function openDigestModal(name, hex) {
+  function openDigestModal(name, hex, verified) {
     currentDigest = hex;
     $("digest-file-name").textContent = name;
     $("digest-hex").textContent = hex;
+    $("digest-status").textContent = verified ? "Verified end-to-end (client + server match)" : "Computed on server after transfer";
     $("digest-modal").classList.remove("hidden");
   }
 
   function bindUI() {
-    // Tabs
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
+    // Primary Send / Receive / Devices mode buttons
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const tab = btn.dataset.tab;
-        document.querySelectorAll(".tab-btn").forEach((b) => {
-          const active = b.dataset.tab === tab;
-          b.classList.toggle("active", active);
-          b.setAttribute("aria-selected", String(active));
-        });
-        document.querySelectorAll(".tab-pane").forEach((pane) => {
-          pane.classList.toggle("hidden", pane.id !== `pane-${tab}`);
-          pane.classList.toggle("active", pane.id === `pane-${tab}`);
-        });
+        switchMode(btn.dataset.mode);
+        if (btn.dataset.mode === "receive") refreshAllData();
       });
+    });
+
+    // Live upload Pause / Cancel controls
+    $("btn-live-pause").addEventListener("click", async () => {
+      if (!currentLiveCtrl || !currentLiveTid) return;
+      currentLiveCtrl.paused = !currentLiveCtrl.paused;
+      $("btn-live-pause").textContent = currentLiveCtrl.paused ? "Resume" : "Pause";
+      await apiFetch(`/api/transfers/${currentLiveTid}/${currentLiveCtrl.paused ? "pause" : "resume"}`, { method: "POST" });
+    });
+    $("btn-live-cancel").addEventListener("click", async () => {
+      if (!currentLiveCtrl || !currentLiveTid) return;
+      currentLiveCtrl.cancelled = true;
+      await apiFetch(`/api/transfers/${currentLiveTid}/cancel`, { method: "POST" });
+    });
+
+    // Download All (remote Receive tab)
+    $("btn-download-all").addEventListener("click", async () => {
+      for (const item of lastSharedItems) {
+        const a = document.createElement("a");
+        a.href = `/api/shared/${item.id}/download`;
+        a.download = item.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        await sleep(300);
+      }
     });
 
     // PIN inputs auto-advance / backspace / paste
@@ -1084,6 +1308,7 @@
         showToast(d.error || "Failed to rotate PIN");
         return;
       }
+      lastQrKey = "";
       await refreshHostState();
       showToast("Generated a new one-time PIN");
     });
@@ -1094,6 +1319,7 @@
         showToast(d.error || "Failed to revoke sessions");
         return;
       }
+      lastQrKey = "";
       await refreshHostState();
       showToast("All paired devices revoked");
     });
@@ -1139,7 +1365,7 @@
     });
     $("btn-start-upload").addEventListener("click", runChunkedUpload);
 
-    // Share path form (host)
+    // Advanced path share (host)
     $("share-path-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const input = $("share-path-input");
@@ -1156,7 +1382,7 @@
         return;
       }
       input.value = "";
-      showToast(`Shared ${data.items?.length || 1} file(s)`);
+      showToast(`Shared ${data.items?.length || 1} file(s) live`);
       refreshShared();
     });
 
@@ -1207,6 +1433,14 @@
       setTimeout(() => $("settings-modal").classList.add("hidden"), 450);
     });
 
+    // Clean Quit button (especially nice for frameless Windows app window)
+    $("btn-quit-app").addEventListener("click", async () => {
+      await apiFetch("/api/host/shutdown", { method: "POST" }).catch(() => {});
+      stopLiveSync();
+      showToast("BeamDrop stopped — you can close this window.");
+      setTimeout(() => window.close(), 300);
+    });
+
     // Peer send modal
     $("btn-close-peer-send").addEventListener("click", () => $("peer-send-modal").classList.add("hidden"));
     $("peer-send-form").addEventListener("submit", async (e) => {
@@ -1252,11 +1486,17 @@
       }
     });
 
-    // Close modals on backdrop click
     ["settings-modal", "peer-send-modal", "digest-modal"].forEach((id) => {
       $(id).addEventListener("click", (e) => {
         if (e.target.id === id) $(id).classList.add("hidden");
       });
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && !$("workspace").classList.contains("hidden")) {
+        refreshAllData();
+        if (!sseConnected) connectSSE();
+      }
     });
   }
 

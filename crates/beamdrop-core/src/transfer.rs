@@ -14,6 +14,15 @@ use crate::path_safe::{path_to_slash_string, resolve_collision_path, safe_join_i
 use crate::BeamDropError;
 
 const INCOMING_DIR_NAME: &str = ".beamdrop-incoming";
+const OUTBOX_DIR_NAME: &str = ".beamdrop-outbox";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPurpose {
+    #[default]
+    Receive,
+    Share,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +80,8 @@ pub struct FileTransferState {
 pub struct TransferRecord {
     pub transfer_id: String,
     pub direction: TransferDirection,
+    #[serde(default)]
+    pub purpose: TransferPurpose,
     pub peer_name: String,
     pub peer_ip: String,
     pub transport: String,
@@ -151,6 +162,7 @@ struct TransferInner {
 /// Coordinates chunked transfers, persistent `.part` resume state, SHA-256 verification, and shared downloads.
 pub struct TransferManager {
     inner: RwLock<TransferInner>,
+    state_io_lock: tokio::sync::Mutex<()>,
     events_tx: broadcast::Sender<TransferEvent>,
 }
 
@@ -167,6 +179,7 @@ impl TransferManager {
                 shared: HashMap::new(),
                 order: Vec::new(),
             }),
+            state_io_lock: tokio::sync::Mutex::new(()),
             events_tx,
         }
     }
@@ -207,6 +220,10 @@ impl TransferManager {
         receive_dir.join(INCOMING_DIR_NAME)
     }
 
+    fn outbox_dir(receive_dir: &Path) -> PathBuf {
+        receive_dir.join(OUTBOX_DIR_NAME)
+    }
+
     /// Initialize (or resume) a multi-file/folder incoming transfer session.
     pub async fn init_incoming_transfer(
         &self,
@@ -216,6 +233,32 @@ impl TransferManager {
         owner_token: Option<String>,
         requested_chunk_size: Option<usize>,
         force_active: bool,
+        files_req: Vec<InitFileRequest>,
+    ) -> Result<InitTransferResponse, BeamDropError> {
+        self.init_incoming_transfer_with_purpose(
+            peer_name,
+            peer_ip,
+            transport,
+            owner_token,
+            requested_chunk_size,
+            force_active,
+            TransferPurpose::Receive,
+            files_req,
+        )
+        .await
+    }
+
+    /// Initialize (or resume) a transfer aimed either at `Receive` or host `Share` outbox.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_incoming_transfer_with_purpose(
+        &self,
+        peer_name: String,
+        peer_ip: String,
+        transport: String,
+        owner_token: Option<String>,
+        requested_chunk_size: Option<usize>,
+        force_active: bool,
+        purpose: TransferPurpose,
         files_req: Vec<InitFileRequest>,
     ) -> Result<InitTransferResponse, BeamDropError> {
         if files_req.is_empty() {
@@ -354,7 +397,7 @@ impl TransferManager {
 
         let transfer_id = Uuid::new_v4().to_string();
         let now = now_ms();
-        let status = if require_approval && !force_active {
+        let status = if require_approval && !force_active && purpose != TransferPurpose::Share {
             TransferStatus::PendingApproval
         } else {
             TransferStatus::Active
@@ -362,7 +405,12 @@ impl TransferManager {
 
         let record = TransferRecord {
             transfer_id: transfer_id.clone(),
-            direction: TransferDirection::Incoming,
+            direction: if purpose == TransferPurpose::Share {
+                TransferDirection::Outgoing
+            } else {
+                TransferDirection::Incoming
+            },
+            purpose,
             peer_name,
             peer_ip,
             transport,
@@ -450,6 +498,7 @@ impl TransferManager {
         let record = TransferRecord {
             transfer_id: transfer_id.clone(),
             direction: TransferDirection::Outgoing,
+            purpose: TransferPurpose::Receive,
             peer_name,
             peer_ip,
             transport: "e2e-x25519-chacha20poly1305".to_string(),
@@ -603,8 +652,22 @@ impl TransferManager {
             .await
             .map_err(|e| BeamDropError::Io(format!("flush chunk: {}", e)))?;
 
-        let mut updated_chunks = prev_chunks;
-        updated_chunks.insert(chunk_index);
+        let _io_guard = self.state_io_lock.lock().await;
+        let updated_chunks = {
+            let mut inner = self.inner.write().await;
+            let rec = inner
+                .transfers
+                .get_mut(transfer_id)
+                .ok_or_else(|| BeamDropError::NotFound("transfer not found".into()))?;
+            let file = rec
+                .files
+                .iter_mut()
+                .find(|f| f.file_id == file_id)
+                .ok_or_else(|| BeamDropError::NotFound("file not found".into()))?;
+            file.received_chunks.insert(chunk_index);
+            file.received_chunks.clone()
+        };
+        let _ = prev_chunks;
         persist_part_state(
             &state_path,
             &PersistedPartState {
@@ -617,6 +680,7 @@ impl TransferManager {
             },
         )
         .await?;
+        drop(_io_guard);
 
         let (snapshot, file_bytes, all_done) = {
             let mut inner = self.inner.write().await;
@@ -672,7 +736,7 @@ impl TransferManager {
         file_id: &str,
         expected_sha256_override: Option<&str>,
     ) -> Result<FileTransferState, BeamDropError> {
-        let (receive_dir, rel_path, file_size, total_chunks, received_count, part_path, state_path, expected_sha) = {
+        let (receive_dir, purpose, rel_path, file_size, total_chunks, received_count, part_path, state_path, expected_sha) = {
             let inner = self.inner.read().await;
             let rec = inner
                 .transfers
@@ -689,6 +753,7 @@ impl TransferManager {
                 .or_else(|| file.expected_sha256.clone());
             (
                 inner.receive_dir.clone(),
+                rec.purpose,
                 file.rel_path.clone(),
                 file.size,
                 file.total_chunks,
@@ -737,8 +802,17 @@ impl TransferManager {
             }
         }
 
+        let target_root = if purpose == TransferPurpose::Share {
+            Self::outbox_dir(&receive_dir)
+        } else {
+            receive_dir.clone()
+        };
+        tokio::fs::create_dir_all(&target_root)
+            .await
+            .map_err(|e| BeamDropError::Io(format!("create target dir: {}", e)))?;
+
         let rel_clean = sanitize_relative_path(&rel_path)?;
-        let candidate = safe_join_inside_root(&receive_dir, &rel_clean)?;
+        let candidate = safe_join_inside_root(&target_root, &rel_clean)?;
         if let Some(parent) = candidate.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -749,7 +823,7 @@ impl TransferManager {
         let _ = tokio::fs::remove_file(&state_path).await;
 
         let saved_display = final_path
-            .strip_prefix(&receive_dir)
+            .strip_prefix(&target_root)
             .map(path_to_slash_string)
             .unwrap_or_else(|_| rel_path.clone());
 
@@ -765,10 +839,10 @@ impl TransferManager {
                 .find(|f| f.file_id == file_id)
                 .ok_or_else(|| BeamDropError::NotFound("file not found".into()))?;
             f.bytes_received = f.size;
-            f.verified_sha256 = Some(actual_sha);
+            f.verified_sha256 = Some(actual_sha.clone());
             f.sha256_verified = expected_sha.is_some();
             f.status = TransferStatus::Completed;
-            f.saved_path = Some(saved_display);
+            f.saved_path = Some(saved_display.clone());
             f.error = None;
             let f_snap = f.clone();
 
@@ -777,9 +851,32 @@ impl TransferManager {
             if rec.files.iter().all(|x| x.status == TransferStatus::Completed) {
                 rec.status = TransferStatus::Completed;
             }
-            (f_snap, rec.clone())
+            let t_snap = rec.clone();
+
+            if purpose == TransferPurpose::Share {
+                let file_name = final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let item = SharedItem {
+                    id: Uuid::new_v4().to_string(),
+                    name: file_name,
+                    rel_path: saved_display,
+                    size: file_size,
+                    sha256: Some(actual_sha),
+                    disk_path: final_path,
+                    added_at_ms: now_ms(),
+                };
+                inner.shared.insert(item.id.clone(), item);
+            }
+
+            (f_snap, t_snap)
         };
 
+        if purpose == TransferPurpose::Share {
+            self.emit(TransferEvent::SharedUpdated);
+        }
         self.emit(TransferEvent::TransferUpdated {
             transfer: transfer_snapshot,
         });
@@ -863,7 +960,11 @@ impl TransferManager {
                 .and_then(|s| s.to_str())
                 .ok_or_else(|| BeamDropError::InvalidPath("invalid file name".into()))?
                 .to_string();
-            let sha = compute_file_sha256(path).await.ok();
+            let sha = if meta.len() <= 64 * 1024 * 1024 {
+                compute_file_sha256(path).await.ok()
+            } else {
+                None
+            };
             entries.push(SharedItem {
                 id: Uuid::new_v4().to_string(),
                 name: name.clone(),
@@ -925,11 +1026,20 @@ impl TransferManager {
     }
 
     pub async fn remove_shared(&self, id: &str) -> bool {
-        let removed = self.inner.write().await.shared.remove(id).is_some();
-        if removed {
+        let (removed_item, outbox_root) = {
+            let mut inner = self.inner.write().await;
+            let root = Self::outbox_dir(&inner.receive_dir);
+            (inner.shared.remove(id), root)
+        };
+        if let Some(item) = removed_item {
+            if item.disk_path.starts_with(&outbox_root) {
+                let _ = tokio::fs::remove_file(&item.disk_path).await;
+            }
             self.emit(TransferEvent::SharedUpdated);
+            true
+        } else {
+            false
         }
-        removed
     }
 }
 

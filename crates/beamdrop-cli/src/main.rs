@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,6 +14,73 @@ use beamdrop_core::peer_protocol::{send_encrypted_to_peer, PeerSendOptions};
 use beamdrop_core::qr::render_terminal_qr;
 use beamdrop_core::RunningNode;
 use clap::{Parser, Subcommand};
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console_if_cli() {
+    // Only attach back to a console when explicit CLI arguments were passed.
+    // Double-clicking beamdrop.exe (0 args) keeps zero terminal window!
+    if std::env::args_os().len() > 1 {
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console_if_cli() {}
+
+#[cfg(windows)]
+fn launch_app_window(url: &str) -> Option<std::process::Child> {
+    use std::process::Command;
+
+    let profile_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("BeamDrop")
+        .join("window-profile");
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        "msedge.exe",
+        "chrome.exe",
+    ];
+
+    let app_arg = format!("--app={}", url);
+    let data_arg = format!("--user-data-dir={}", profile_dir.display());
+    for exe in candidates {
+        let try_path = std::path::Path::new(exe);
+        if exe.contains('\\') && !try_path.exists() {
+            continue;
+        }
+        if let Ok(child) = Command::new(exe)
+            .args([
+                app_arg.as_str(),
+                "--window-size=1080,760",
+                data_arg.as_str(),
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=msEdgeWelcomePage",
+            ])
+            .spawn()
+        {
+            return Some(child);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn launch_app_window(_url: &str) -> Option<std::process::Child> {
+    None
+}
 
 #[derive(Parser)]
 #[command(
@@ -60,7 +129,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         static_pin: bool,
 
-        /// Do not auto-open the host web UI in the default browser
+        /// Do not auto-open the host web UI window
         #[arg(long, default_value_t = false)]
         no_open: bool,
 
@@ -107,6 +176,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    attach_parent_console_if_cli();
+    let double_clicked = std::env::args_os().len() == 1;
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -163,38 +235,64 @@ async fn main() -> Result<()> {
             }
 
             let status = node.status().await;
-            println!();
-            println!("  BeamDrop is running offline");
-            println!("  ──────────────────────────────────────────────");
-            println!("  Host UI      : http://127.0.0.1:{}/", status.http_port);
-            println!("  Hotspot URL  : {}", status.connect_url);
-            println!("  One-time PIN : {} {}", &status.pin[..3], &status.pin[3..]);
-            println!("  Peer E2E TCP : port {} (X25519 + ChaCha20-Poly1305)", status.peer_port);
-            println!("  Save folder  : {}", status.receive_dir);
-            if !status.interfaces.is_empty() {
-                println!("  Interfaces   :");
-                for iface in &status.interfaces {
-                    println!("    • {} ({}) — {}", iface.ip, iface.name, iface.label);
+            let local_url = format!("http://127.0.0.1:{}/", status.http_port);
+
+            if !double_clicked {
+                println!();
+                println!("  BeamDrop is running offline");
+                println!("  ──────────────────────────────────────────────");
+                println!("  Host UI      : {}", local_url);
+                println!("  Hotspot URL  : {}", status.connect_url);
+                println!("  One-time PIN : {} {}", &status.pin[..3], &status.pin[3..]);
+                println!("  Peer E2E TCP : port {} (X25519 + ChaCha20-Poly1305)", status.peer_port);
+                println!("  Save folder  : {}", status.receive_dir);
+                if !status.interfaces.is_empty() {
+                    println!("  Interfaces   :");
+                    for iface in &status.interfaces {
+                        println!("    • {} ({}) — {}", iface.ip, iface.name, iface.label);
+                    }
+                } else {
+                    println!("  Interfaces   : Turn on Wi-Fi / hotspot to connect nearby devices.");
+                }
+                println!("  ──────────────────────────────────────────────");
+                if let Ok(qr) = render_terminal_qr(&status.pair_url) {
+                    println!("\n  Scan with phone camera to open & pair instantly:\n");
+                    for line in qr.lines() {
+                        println!("  {}", line);
+                    }
+                }
+                println!("  Press Ctrl+C to stop.\n");
+            }
+
+            let mut app_window_child = None;
+            if !no_open {
+                app_window_child = launch_app_window(&local_url);
+                if app_window_child.is_none() {
+                    let _ = open::that_detached(&local_url);
+                }
+            }
+
+            let mut shutdown_rx = node.subscribe_shutdown();
+
+            // On Windows double-click app-window launch, shut down cleanly when the user closes the window.
+            if let Some(mut child) = app_window_child {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_rx.recv() => {}
+                    _ = tokio::task::spawn_blocking(move || {
+                        let _ = child.wait();
+                    }) => {}
                 }
             } else {
-                println!("  Interfaces   : No hotspot/Wi-Fi IP detected yet. Turn on hotspot and refresh UI.");
-            }
-            println!("  ──────────────────────────────────────────────");
-            if let Ok(qr) = render_terminal_qr(&status.pair_url) {
-                println!("\n  Scan with phone camera to open & pair instantly:\n");
-                for line in qr.lines() {
-                    println!("  {}", line);
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_rx.recv() => {}
                 }
             }
-            println!("  Press Ctrl+C to stop.\n");
 
-            if !no_open {
-                let local_url = format!("http://127.0.0.1:{}/", status.http_port);
-                let _ = open::that_detached(local_url);
+            if !double_clicked {
+                println!("\nStopping BeamDrop…");
             }
-
-            tokio::signal::ctrl_c().await?;
-            println!("\nStopping BeamDrop…");
             node.shutdown().await;
         }
 

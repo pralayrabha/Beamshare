@@ -3,9 +3,11 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:background="#F3F5F8">
+    android:background="#F3F5F9">
 
+    <!-- Prompt bar shown ONLY when hotspot is OFF -->
     <LinearLayout
+        android:id="@+id/hotspot_prompt_bar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
@@ -17,7 +19,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="Start offline hotspot so Windows can connect without internet"
-            android:textColor="#141821"
+            android:textColor="#121722"
             android:textSize="13sp"
             android:paddingBottom="8dp" />
 
@@ -40,6 +42,35 @@
                 android:layout_height="wrap_content"
                 android:text="Settings" />
         </LinearLayout>
+    </LinearLayout>
+
+    <!-- Slim credentials bar shown ONLY for app-started LocalOnlyHotspot (hidden for system hotspot) -->
+    <LinearLayout
+        android:id="@+id/hotspot_active_strip"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="8dp"
+        android:background="#E7F6EE"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/hotspot_creds_text"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textColor="#0E7A45"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btn_stop_hotspot"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:text="Stop"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <WebView

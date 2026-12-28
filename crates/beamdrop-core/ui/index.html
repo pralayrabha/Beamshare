@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="BeamDrop — offline hotspot file and folder transfer with QR pairing, chunked resume, SHA-256 verification, and end-to-end encrypted peer mode.">
+  <meta name="description" content="BeamDrop — offline hotspot and Wi-Fi file transfer with QR pairing, instant Send and Receive, chunked resume, SHA-256 verification, and end-to-end encryption.">
   <meta name="beamdrop-role" content="__BEAMDROP_ROLE__">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23141821'/%3E%3Cpath d='M8 21l8-8 8 8M12 13l4-4 4 4' stroke='%23ffffff' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <title>BeamDrop — Offline Hotspot Transfer</title>
+  <title>BeamDrop — Offline File Transfer</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -28,13 +28,30 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="link-chip" id="network-chip" title="Detected local hotspot or Wi-Fi link">
+        <div class="link-chip" id="network-chip" title="Local Wi-Fi or hotspot connection">
           <span class="chip-dot" id="network-dot"></span>
-          <span id="network-chip-text">Offline Hotspot Ready</span>
+          <span id="network-chip-text">Checking network…</span>
         </div>
+        <span class="live-pill" id="live-pill" title="Live sync status">Live</span>
         <button class="btn btn-ghost btn-sm hidden" id="btn-open-settings" type="button">Settings</button>
       </div>
     </header>
+
+    <!-- Smart Platform Wi-Fi / Hotspot Suggestion (auto-hides as soon as Wi-Fi or Hotspot turns ON!) -->
+    <div id="network-suggestion" class="suggestion-banner hidden" role="status">
+      <div class="suggestion-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
+          <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
+          <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+          <circle cx="12" cy="20" r="1" fill="currentColor"/>
+        </svg>
+      </div>
+      <div class="suggestion-copy">
+        <strong id="suggestion-title">Turn on Wi-Fi to connect</strong>
+        <span id="suggestion-desc">Connect to your phone’s hotspot or local Wi-Fi — no internet needed.</span>
+      </div>
+    </div>
 
     <!-- Live Security / Approval Banner -->
     <div id="alert-stack" class="alert-stack" aria-live="polite"></div>
@@ -45,13 +62,13 @@
         <div class="gate-badge">One-Time PIN Pairing</div>
         <h2 class="gate-heading" id="gate-target-name">Connect to host device</h2>
         <p class="gate-desc">
-          Enter the 6-digit PIN shown on the receiving device’s BeamDrop screen, or scan its QR code to pair automatically.
+          Enter the 6-digit PIN shown on the other device’s BeamDrop screen, or scan its QR code to pair automatically.
         </p>
 
         <form id="pin-form" class="pin-form" autocomplete="off">
           <div class="field-group">
             <label for="client-name-input" class="field-label">Your device label (optional)</label>
-            <input id="client-name-input" type="text" maxlength="40" placeholder="e.g. Pixel 9 or Work Laptop" class="text-input">
+            <input id="client-name-input" type="text" maxlength="40" placeholder="e.g. Pixel 9 or My Laptop" class="text-input">
           </div>
 
           <div class="field-group">
@@ -73,143 +90,219 @@
         </form>
 
         <div class="gate-security-note">
-          <strong>Offline security:</strong> Protected by your hotspot’s WPA2/WPA3 link, brute-force locked one-time PIN, and end-to-end SHA-256 verification. For app-to-app E2E <code>X25519 + ChaCha20-Poly1305</code> encryption, use BeamDrop Peer Send.
+          <strong>Offline security:</strong> Protected by your hotspot’s WPA2/WPA3 link, brute-force locked one-time PIN, and server-side SHA-256 verification. For app-to-app E2E <code>X25519 + ChaCha20-Poly1305</code> encryption, use <strong>Devices → Encrypted Send</strong>.
         </div>
       </section>
     </main>
 
     <!-- Main Workspace -->
     <main id="workspace" class="workspace hidden">
-      <div class="workspace-grid" id="workspace-grid">
-        <!-- Left Rail: Pair & Connect (Host only) -->
-        <aside class="surface pair-card hidden" id="host-pair-card">
+      <!-- Primary Symmetric Mode Switcher: Send | Receive | Devices -->
+      <nav class="mode-nav" role="tablist" aria-label="BeamDrop modes">
+        <button role="tab" aria-selected="true" class="mode-btn active" data-mode="send" id="mode-btn-send" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 19V5"/>
+            <path d="M5 12l7-7 7 7"/>
+          </svg>
+          <span>Send</span>
+        </button>
+        <button role="tab" aria-selected="false" class="mode-btn" data-mode="receive" id="mode-btn-receive" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 5v14"/>
+            <path d="M19 12l-7 7-7-7"/>
+          </svg>
+          <span>Receive</span>
+          <span class="nav-badge hidden" id="receive-badge">0</span>
+        </button>
+        <button role="tab" aria-selected="false" class="mode-btn" data-mode="devices" id="mode-btn-devices" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="14" height="10" rx="2"/>
+            <path d="M2 18h14"/>
+            <rect x="17" y="9" width="5" height="11" rx="1"/>
+          </svg>
+          <span>Devices</span>
+          <span class="nav-badge subtle hidden" id="devices-badge">0</span>
+        </button>
+      </nav>
+
+      <!-- ==================== SEND VIEW ==================== -->
+      <section id="pane-send" class="mode-pane active" role="tabpanel">
+        <div class="surface panel-card">
           <div class="card-head">
-            <h2>Pair &amp; Connect</h2>
-            <span class="meta-text" id="paired-count-label">0 paired</span>
-          </div>
-
-          <div class="qr-frame">
-            <img id="qr-image" alt="Scan QR code to open and pair with BeamDrop" class="qr-img hidden">
-            <div id="qr-placeholder" class="qr-placeholder">Generating QR…</div>
-          </div>
-
-          <div class="url-row">
-            <code id="connect-url-text" class="url-code">http://127.0.0.1:45891/</code>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-copy-url">Copy</button>
-          </div>
-
-          <div class="pin-display-box">
-            <div class="pin-display-meta">
-              <span class="field-label">One-time PIN</span>
-              <span class="pin-mode-tag" id="pin-rotate-tag">Auto-rotates</span>
-            </div>
-            <div class="pin-display-value" id="host-pin-value">••• – •••</div>
-            <div class="pin-display-actions">
-              <button type="button" class="btn btn-outline btn-sm" id="btn-rotate-pin">Rotate PIN</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-revoke-sessions">Revoke all</button>
+            <div>
+              <h2 id="send-heading">Send Files &amp; Folders</h2>
+              <p class="panel-sub" id="send-subtitle">Pick files or folders — streams live with automatic resume and SHA-256 verification.</p>
             </div>
           </div>
 
-          <div class="iface-list" id="iface-list"></div>
+          <div class="dropzone" id="dropzone" tabindex="0">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 16V4"/>
+                <path d="M7 9l5-5 5 5"/>
+                <path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+              </svg>
+            </div>
+            <p class="dropzone-title">Drop files or entire folders here</p>
+            <p class="dropzone-hint" id="dropzone-hint">
+              Works with huge videos &amp; folders — uploads start immediately without waiting to pre-hash
+            </p>
+            <div class="dropzone-buttons">
+              <button type="button" class="btn btn-primary" id="btn-pick-files">Choose Files</button>
+              <button type="button" class="btn btn-outline" id="btn-pick-folder">Choose Folder</button>
+            </div>
+            <input type="file" id="input-files" multiple class="sr-only">
+            <input type="file" id="input-folder" webkitdirectory directory multiple class="sr-only">
+          </div>
 
-          <details class="guide-details">
-            <summary>Hotspot setup steps (no internet needed)</summary>
-            <ol class="guide-steps">
-              <li>Turn on <strong>Mobile Hotspot</strong> on your phone (mobile data can stay OFF) or <strong>Mobile Hotspot</strong> in Windows Settings.</li>
-              <li>Connect the other device to that hotspot Wi-Fi network.</li>
-              <li>Scan the QR code above with the camera or open the URL in any browser — no app install needed.</li>
-              <li>For encrypted app-to-app push, use <strong>Peer Send</strong> or <code>beamdrop send</code> with the 6-digit PIN.</li>
-            </ol>
+          <!-- Selected Queue -->
+          <div id="queue-box" class="queue-box hidden">
+            <div class="queue-head">
+              <span id="queue-summary">0 files selected</span>
+              <div class="queue-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-queue">Clear</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-start-upload">Send Now</button>
+              </div>
+            </div>
+            <ul class="queue-list" id="queue-list"></ul>
+          </div>
+
+          <!-- Live Upload Progress Card (instant feedback from chunk 0) -->
+          <div id="live-upload-box" class="live-upload-box hidden">
+            <div class="live-upload-top">
+              <strong id="live-upload-name">Uploading…</strong>
+              <span class="meta-text" id="live-upload-stats">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="live-upload-fill" style="width: 0%"></div>
+            </div>
+            <div class="live-upload-foot">
+              <span class="meta-text" id="live-upload-detail">Starting transfer…</span>
+              <div class="row-actions">
+                <button type="button" class="btn btn-outline btn-sm" id="btn-live-pause">Pause</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-live-cancel">Cancel</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Advanced path share (Host only, zero-copy for giant local files) -->
+          <details id="advanced-share-details" class="guide-details hidden" style="margin-top: 16px;">
+            <summary>Share a local path directly without copying (for huge files)</summary>
+            <form id="share-path-form" class="inline-form" style="margin-top: 10px; margin-bottom: 0;">
+              <input id="share-path-input" type="text" class="text-input mono-input" placeholder="e.g. D:\Movies\video.mp4 or C:\Photos">
+              <button type="submit" class="btn btn-outline">Share Path</button>
+            </form>
           </details>
-        </aside>
+        </div>
 
-        <!-- Primary Transfer Panel -->
-        <section class="main-column">
-          <div class="surface transfer-panel">
-            <div class="tab-bar" role="tablist" aria-label="Transfer modes">
-              <button role="tab" aria-selected="true" class="tab-btn active" data-tab="send" id="tab-btn-send" type="button">Send Files &amp; Folders</button>
-              <button role="tab" aria-selected="false" class="tab-btn" data-tab="shared" id="tab-btn-shared" type="button">Shared Downloads</button>
-              <button role="tab" aria-selected="false" class="tab-btn" data-tab="peers" id="tab-btn-peers" type="button">Nearby Peers</button>
+        <!-- Host Outbox: live files ready for the connected device to Receive -->
+        <div id="host-outbox-card" class="surface panel-card hidden">
+          <div class="card-head">
+            <div>
+              <h2>Ready on Connected Devices</h2>
+              <p class="panel-sub">Any connected phone or PC sees these files live in its <strong>Receive</strong> tab.</p>
+            </div>
+            <span class="meta-text" id="outbox-count-label">0 files</span>
+          </div>
+          <div id="outbox-list" class="item-list"></div>
+        </div>
+      </section>
+
+      <!-- ==================== RECEIVE VIEW ==================== -->
+      <section id="pane-receive" class="mode-pane hidden" role="tabpanel">
+        <div class="receive-grid" id="receive-grid">
+          <!-- Host QR & PIN Card -->
+          <aside class="surface pair-card hidden" id="host-pair-card">
+            <div class="card-head">
+              <h2>Receive Setup</h2>
+              <span class="meta-text" id="paired-count-label">0 paired</span>
             </div>
 
-            <!-- Send Tab -->
-            <div class="tab-pane active" id="pane-send" role="tabpanel">
-              <div class="dropzone" id="dropzone" tabindex="0">
-                <div class="dropzone-icon" aria-hidden="true">
-                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 16V4"/>
-                    <path d="M7 9l5-5 5 5"/>
-                    <path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
-                  </svg>
-                </div>
-                <p class="dropzone-title">Drop files or entire folders here</p>
-                <p class="dropzone-hint" id="dropzone-hint">
-                  Chunked upload with automatic resume and SHA-256 verification
-                </p>
-                <div class="dropzone-buttons">
-                  <button type="button" class="btn btn-primary" id="btn-pick-files">Choose Files</button>
-                  <button type="button" class="btn btn-outline" id="btn-pick-folder">Choose Folder</button>
-                </div>
-                <input type="file" id="input-files" multiple class="sr-only">
-                <input type="file" id="input-folder" webkitdirectory directory multiple class="sr-only">
-              </div>
+            <div class="qr-frame">
+              <img id="qr-image" alt="Scan QR code to connect and send or receive files" class="qr-img hidden">
+              <div id="qr-placeholder" class="qr-placeholder">Generating QR…</div>
+            </div>
 
-              <div id="queue-box" class="queue-box hidden">
-                <div class="queue-head">
-                  <span id="queue-summary">0 files selected</span>
-                  <div class="queue-actions">
-                    <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-queue">Clear</button>
-                    <button type="button" class="btn btn-primary btn-sm" id="btn-start-upload">Send Now</button>
-                  </div>
-                </div>
-                <ul class="queue-list" id="queue-list"></ul>
+            <div class="url-row">
+              <code id="connect-url-text" class="url-code">http://127.0.0.1:45891/</code>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-copy-url">Copy</button>
+            </div>
+
+            <div class="pin-display-box">
+              <div class="pin-display-meta">
+                <span class="field-label">One-time PIN</span>
+                <span class="pin-mode-tag" id="pin-rotate-tag">Auto-rotates</span>
+              </div>
+              <div class="pin-display-value" id="host-pin-value">••• – •••</div>
+              <div class="pin-display-actions">
+                <button type="button" class="btn btn-outline btn-sm" id="btn-rotate-pin">Rotate PIN</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-revoke-sessions">Revoke all</button>
               </div>
             </div>
 
-            <!-- Shared Downloads Tab -->
-            <div class="tab-pane hidden" id="pane-shared" role="tabpanel">
-              <form id="share-path-form" class="inline-form hidden">
-                <input id="share-path-input" type="text" class="text-input" placeholder="Local file or folder path to share (e.g. C:\Files\Photos)">
-                <button type="submit" class="btn btn-primary">Share</button>
-              </form>
+            <div class="iface-list" id="iface-list"></div>
+
+            <details class="guide-details">
+              <summary id="guide-summary">How to connect without internet</summary>
+              <ol class="guide-steps" id="guide-steps"></ol>
+            </details>
+          </aside>
+
+          <div class="receive-main">
+            <!-- Remote Client: Live files shared by the Host to download/save -->
+            <div id="remote-shared-card" class="surface panel-card hidden">
+              <div class="card-head">
+                <div>
+                  <h2>Files Ready to Receive</h2>
+                  <p class="panel-sub">Updates live the moment the other device sends a file.</p>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-download-all">Download All</button>
+              </div>
               <div id="shared-list" class="item-list"></div>
             </div>
 
-            <!-- Nearby Peers Tab -->
-            <div class="tab-pane hidden" id="pane-peers" role="tabpanel">
-              <form id="probe-peer-form" class="inline-form">
-                <input id="probe-peer-input" type="text" class="text-input" placeholder="Manual hotspot IP (e.g. 192.168.43.1 or 192.168.137.1:45891)">
-                <button type="submit" class="btn btn-outline">Probe IP</button>
-              </form>
-              <p class="hint-line">
-                Peers are discovered automatically via UDP broadcast and hotspot gateway probing.
-              </p>
-              <div id="peers-list" class="item-list"></div>
-            </div>
-          </div>
-
-          <!-- Active & Recent Transfers -->
-          <section class="surface activity-panel">
-            <div class="card-head">
-              <h2>Transfers</h2>
-              <span class="meta-text" id="receive-dir-hint"></span>
-            </div>
-            <div id="transfers-list" class="transfers-list">
-              <div class="empty-state">
-                <p>No transfers yet</p>
-                <span>Drop files above or download shared items to start an offline transfer.</span>
+            <!-- Live Incoming & Recent Transfers -->
+            <div class="surface panel-card">
+              <div class="card-head">
+                <div>
+                  <h2 id="transfers-heading">Incoming &amp; Recent Transfers</h2>
+                  <p class="panel-sub" id="receive-dir-hint"></p>
+                </div>
+              </div>
+              <div id="transfers-list" class="transfers-list">
+                <div class="empty-state">
+                  <p>Waiting for transfers</p>
+                  <span>Files sent to this device will appear here live with progress and SHA-256 verification.</span>
+                </div>
               </div>
             </div>
-          </section>
-        </section>
-      </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== DEVICES VIEW ==================== -->
+      <section id="pane-devices" class="mode-pane hidden" role="tabpanel">
+        <div class="surface panel-card">
+          <div class="card-head">
+            <div>
+              <h2>Nearby BeamDrop Devices</h2>
+              <p class="panel-sub">Auto-discovered over Wi-Fi / hotspot, or probe an IP directly.</p>
+            </div>
+          </div>
+          <form id="probe-peer-form" class="inline-form">
+            <input id="probe-peer-input" type="text" class="text-input mono-input" placeholder="Manual hotspot IP (e.g. 192.168.43.1 or 192.168.137.1:45891)">
+            <button type="submit" class="btn btn-outline">Probe IP</button>
+          </form>
+          <div id="peers-list" class="item-list"></div>
+        </div>
+      </section>
     </main>
 
     <!-- Host Settings Modal -->
     <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="surface modal-card">
         <div class="card-head">
-          <h2 id="settings-title">Host Settings</h2>
+          <h2 id="settings-title">Settings</h2>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-close-settings">Close</button>
         </div>
         <form id="settings-form" class="settings-form">
@@ -230,8 +323,11 @@
             <span>Auto-rotate one-time PIN after each new device pairs</span>
           </label>
           <div class="modal-footer">
-            <span class="meta-text" id="settings-status-msg"></span>
-            <button type="submit" class="btn btn-primary">Save Settings</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-quit-app">Quit BeamDrop</button>
+            <div class="row-actions">
+              <span class="meta-text" id="settings-status-msg"></span>
+              <button type="submit" class="btn btn-primary">Save</button>
+            </div>
           </div>
         </form>
       </div>
@@ -244,7 +340,7 @@
           <h2 id="peer-send-title">Encrypted Peer Send</h2>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-close-peer-send">Close</button>
         </div>
-        <p class="hint-line">
+        <p class="panel-sub" style="margin-bottom: 12px;">
           Pushes directly over <strong>X25519 + HKDF-SHA256 + ChaCha20-Poly1305</strong> with resume and SHA-256 verification.
         </p>
         <form id="peer-send-form" class="settings-form">
@@ -258,7 +354,7 @@
           </div>
           <div class="field-group">
             <label for="peer-send-paths" class="field-label">Local file or folder path</label>
-            <input id="peer-send-paths" type="text" class="text-input mono-input" placeholder="e.g. /home/user/Videos/clip.mp4" required>
+            <input id="peer-send-paths" type="text" class="text-input mono-input" placeholder="e.g. D:\Videos\clip.mp4" required>
           </div>
           <p class="form-error hidden" id="peer-send-error"></p>
           <div class="modal-footer">
@@ -269,17 +365,17 @@
       </div>
     </div>
 
-    <!-- Digest Toast / Modal -->
+    <!-- Digest Modal -->
     <div id="digest-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="digest-title">
       <div class="surface modal-card">
         <div class="card-head">
-          <h2 id="digest-title">SHA-256 Verification</h2>
+          <h2 id="digest-title">SHA-256 Checksum</h2>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-close-digest">Close</button>
         </div>
-        <p class="hint-line" id="digest-file-name"></p>
+        <p class="panel-sub" id="digest-file-name" style="margin-bottom: 10px;"></p>
         <div class="digest-box" id="digest-hex"></div>
         <div class="modal-footer">
-          <span class="meta-text" id="digest-status">Verified end-to-end</span>
+          <span class="meta-text" id="digest-status">Computed by BeamDrop</span>
           <button type="button" class="btn btn-outline" id="btn-copy-digest">Copy SHA-256</button>
         </div>
       </div>

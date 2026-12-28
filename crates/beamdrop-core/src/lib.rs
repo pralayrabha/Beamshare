@@ -33,7 +33,8 @@ pub use discovery::{DiscoveryService, PeerInfo};
 pub use peer_protocol::{send_encrypted_to_peer, PeerSendOptions, PeerSendProgress, PeerSendResult};
 pub use server::AppState;
 pub use transfer::{
-    FileTransferState, SharedItem, TransferEvent, TransferManager, TransferRecord, TransferStatus,
+    FileTransferState, SharedItem, TransferEvent, TransferManager, TransferPurpose, TransferRecord,
+    TransferStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,8 @@ pub struct NodeStatus {
     pub host_token: String,
     pub require_manual_approval: bool,
     pub auto_rotate_pin: bool,
+    pub has_wifi_or_hotspot: bool,
+    pub has_hotspot_active: bool,
     pub interfaces: Vec<InterfaceInfo>,
     pub paired_device_count: usize,
 }
@@ -112,6 +115,7 @@ impl RunningNode {
             pairing.clone(),
             transfers.clone(),
             discovery.clone(),
+            shutdown_tx.clone(),
         ));
 
         let mut tasks = Vec::new();
@@ -185,6 +189,14 @@ impl RunningNode {
 
     pub async fn status(&self) -> NodeStatus {
         self.state.node_status().await
+    }
+
+    pub fn subscribe_shutdown(&self) -> broadcast::Receiver<()> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
     }
 
     pub async fn shutdown(self) {
