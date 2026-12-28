@@ -2,6 +2,24 @@
 
 Beamshare is a cross-platform, peer-to-peer wireless file sharing application inspired by Google Quick Share. It transfers files directly over a local Wi-Fi network or mobile hotspot without internet access or third-party cloud storage.
 
+## Download
+
+Direct, always-up-to-date downloads (no GitHub sign-in required) are published automatically on the **[Latest Release](https://github.com/pralayrabha/Beamshare/releases/latest)** page:
+
+| App | Platform | Download |
+| --- | --- | --- |
+| **Beamshare** *(recommended)* | Android (APK) | [Beamshare-Android.apk](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Android.apk) |
+| **Beamshare** *(recommended)* | Windows (Installer) | [Beamshare-Windows-x64-Setup.exe](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Windows-x64-Setup.exe) |
+| **Beamshare** | Windows (MSI) | [Beamshare-Windows-x64.msi](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Windows-x64.msi) |
+| **Beamshare** | Windows (Portable `.exe`) | [Beamshare-Windows-x64-Portable.exe](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Windows-x64-Portable.exe) |
+| **Beamshare** | Linux (AppImage) | [Beamshare-Linux-x64.AppImage](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Linux-x64.AppImage) |
+| **Beamshare** | Linux (`.deb`) | [Beamshare-Linux-x64.deb](https://github.com/pralayrabha/Beamshare/releases/latest/download/Beamshare-Linux-x64.deb) |
+| Standalone Explorer *(optional)* | Android (APK) | [RustPhoneLink-Android.apk](https://github.com/pralayrabha/Beamshare/releases/latest/download/RustPhoneLink-Android.apk) |
+| Standalone Explorer *(optional)* | Windows (`.exe`) | [RustPhoneLink-Windows-x64.exe](https://github.com/pralayrabha/Beamshare/releases/latest/download/RustPhoneLink-Windows-x64.exe) |
+| Standalone Explorer *(optional)* | Linux | [RustPhoneLink-Linux-x64](https://github.com/pralayrabha/Beamshare/releases/latest/download/RustPhoneLink-Linux-x64) |
+
+> **Beamshare** already includes **Send/Receive Files**, **History**, and **Android File Access** (file browser + live video/audio/photo streaming in the 3-bar menu). Only install the optional Standalone Explorer if you want the tiny `egui` desktop client or Android's background Foreground Service.
+
 ## Architecture
 
 The networking and file-transfer engine lives in a reusable Rust library (`beamshare-core`) decoupled from the UI so Windows, Linux, Android (via Tauri 2), and the headless CLI share identical protocol, security, and transfer logic.

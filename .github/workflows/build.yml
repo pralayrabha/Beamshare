@@ -227,3 +227,64 @@ jobs:
           name: rustphonelink-android-apk
           path: android-app/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
+
+  release:
+    name: Publish Latest GitHub Release
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [build-desktop, build-android, build-explorer-desktop, build-explorer-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Stage assets with permanent download names
+        run: |
+          mkdir -p release-assets
+          cp "$(find artifacts/beamshare-android-apk -name '*.apk' | head -n 1)" release-assets/Beamshare-Android.apk
+          cp "$(find artifacts/beamshare-windows-x64 -name '*setup.exe' | head -n 1)" release-assets/Beamshare-Windows-x64-Setup.exe
+          cp "$(find artifacts/beamshare-windows-x64 -name '*.msi' | head -n 1)" release-assets/Beamshare-Windows-x64.msi
+          cp artifacts/beamshare-windows-x64/beamshare-app.exe release-assets/Beamshare-Windows-x64-Portable.exe
+          cp "$(find artifacts/beamshare-linux-x64 -name '*.AppImage' | head -n 1)" release-assets/Beamshare-Linux-x64.AppImage
+          cp "$(find artifacts/beamshare-linux-x64 -name '*.deb' | head -n 1)" release-assets/Beamshare-Linux-x64.deb
+          cp "$(find artifacts/rustphonelink-android-apk -name '*.apk' | head -n 1)" release-assets/RustPhoneLink-Android.apk
+          cp artifacts/rustphonelink-windows-x64/windows_client.exe release-assets/RustPhoneLink-Windows-x64.exe
+          cp artifacts/rustphonelink-linux-x64/windows_client release-assets/RustPhoneLink-Linux-x64
+          ls -lh release-assets/
+      - name: Create or update rolling 'latest' release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          SHORT_SHA="${SHA:0:7}"
+          NOTES=$(cat <<EOF
+          Latest automated build of **Beamshare** and the optional **Standalone Explorer (RustPhoneLink)** from commit \`${SHORT_SHA}\`.
+
+          Direct download links never change and do not require signing in to GitHub.
+
+          ### Beamshare (Recommended)
+          - **Android (APK):** \`Beamshare-Android.apk\`
+          - **Windows Installer (recommended):** \`Beamshare-Windows-x64-Setup.exe\`
+          - **Windows MSI:** \`Beamshare-Windows-x64.msi\`
+          - **Windows Portable:** \`Beamshare-Windows-x64-Portable.exe\`
+          - **Linux AppImage:** \`Beamshare-Linux-x64.AppImage\`
+          - **Linux DEB:** \`Beamshare-Linux-x64.deb\`
+
+          ### Standalone Explorer (Optional — RustPhoneLink)
+          - **Android APK (Foreground Service):** \`RustPhoneLink-Android.apk\`
+          - **Windows Desktop:** \`RustPhoneLink-Windows-x64.exe\`
+          - **Linux Desktop:** \`RustPhoneLink-Linux-x64\`
+
+          > Android users: grant **All files access** in Android Settings to share \`/storage/emulated/0\` via **Android File Access**.
+          EOF
+          )
+          if gh release view latest -R "$REPO" >/dev/null 2>&1; then
+            gh release upload latest release-assets/* -R "$REPO" --clobber
+            gh release edit latest -R "$REPO" --title "Beamshare Latest" --notes "$NOTES" --latest
+          else
+            gh release create latest release-assets/* -R "$REPO" --target "$SHA" --title "Beamshare Latest" --notes "$NOTES" --latest
+          fi
+
