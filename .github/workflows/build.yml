@@ -125,6 +125,21 @@ jobs:
         run: |
           npx tauri android init --ci
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
+          python3 - <<'PY'
+          p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          txt = open(p).read()
+          perms = [
+              '    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+              '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />',
+          ]
+          missing = [x for x in perms if x.strip() not in txt]
+          if missing and "<application" in txt:
+              txt = txt.replace("<application", "\n".join(missing) + "\n\n    <application", 1)
+          if 'android:usesCleartextTraffic=' not in txt and "<application" in txt:
+              txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          open(p, "w").write(txt)
+          PY
           npx tauri android build --debug --apk --target aarch64
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

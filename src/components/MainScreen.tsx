@@ -1,5 +1,6 @@
-import { ArrowUpRight, ArrowDownLeft, Laptop, Smartphone, Monitor, Radio, EyeOff, ChevronRight } from "lucide-react";
-import type { DiscoveredDevice, EngineStatus } from "../types";
+import { ArrowUpRight, ArrowDownLeft, Laptop, Smartphone, Monitor, Radio, EyeOff, ChevronRight, Clock } from "lucide-react";
+import { formatBytes } from "../api/beamshare";
+import type { DiscoveredDevice, EngineStatus, SharedHistoryItem } from "../types";
 
 function DeviceIcon({ platform, className = "h-5 w-5" }: { platform: string; className?: string }) {
   const p = platform.toLowerCase();
@@ -16,15 +17,19 @@ export function MainScreen({
   status,
   devices,
   pendingCount,
+  recentHistory,
   onOpenSend,
   onOpenReceive,
+  onOpenHistory,
   onToggleVisibility,
 }: {
   status: EngineStatus;
   devices: DiscoveredDevice[];
   pendingCount: number;
+  recentHistory: SharedHistoryItem[];
   onOpenSend: () => void;
   onOpenReceive: () => void;
+  onOpenHistory: () => void;
   onToggleVisibility: () => void;
 }) {
   return (
@@ -170,6 +175,75 @@ export function MainScreen({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+      </section>
+
+      {/* Recent Shared History Preview */}
+      <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              <Clock className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Recent History
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Completed shared files only
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenHistory}
+            className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            View all
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {recentHistory.length === 0 ? (
+          <p className="mt-4 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-4 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
+            No completed transfers yet. Finished files will show up here.
+          </p>
+        ) : (
+          <div className="mt-4 space-y-2">
+            {recentHistory.map((item) => {
+              const isSent = item.direction === "send";
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="flex w-full items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 text-left transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
+                >
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                      isSent
+                        ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
+                        : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400"
+                    }`}
+                  >
+                    {isSent ? (
+                      <ArrowUpRight className="h-4 w-4" />
+                    ) : (
+                      <ArrowDownLeft className="h-4 w-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                      {item.file_name}
+                    </p>
+                    <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                      {isSent ? "Sent to" : "Received from"} {item.peer_name} · {formatBytes(item.size)}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </section>

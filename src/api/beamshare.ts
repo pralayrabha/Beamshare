@@ -6,7 +6,10 @@ import type {
   BeamshareEvent,
   DiscoveredDevice,
   EngineStatus,
+  ExplorerDevice,
+  FileServerStatus,
   IncomingRequestNotice,
+  RemoteFileEntry,
   SelectedFile,
   ThemeMode,
   TransferSnapshot,
@@ -245,4 +248,152 @@ export function formatEta(remaining: number, bps: number): string {
   const secs = Math.ceil(remaining / bps);
   if (secs < 60) return `${secs}s left`;
   return `${Math.floor(secs / 60)}m ${secs % 60}s left`;
+}
+
+// --- Built-in Android File Access & File Streaming bridge ---
+
+export async function getFileServerStatus(): Promise<FileServerStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      running: false,
+      ip: "192.168.43.1",
+      port: 8080,
+      pin: "",
+      root_path: "/storage/emulated/0",
+      service_type: "_rustphonelink._tcp.local.",
+    };
+  }
+  return invoke<FileServerStatus>("get_file_server_status");
+}
+
+export async function startFileServer(opts?: {
+  rootPath?: string;
+  pin?: string;
+  port?: number;
+}): Promise<FileServerStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      running: true,
+      ip: "192.168.43.1",
+      port: opts?.port || 8080,
+      pin: opts?.pin || "482910",
+      root_path: opts?.rootPath || "/storage/emulated/0",
+      service_type: "_rustphonelink._tcp.local.",
+    };
+  }
+  return invoke<FileServerStatus>("start_file_server", {
+    rootPath: opts?.rootPath ?? null,
+    pin: opts?.pin ?? null,
+    port: opts?.port ?? null,
+  });
+}
+
+export async function stopFileServer(): Promise<FileServerStatus> {
+  if (!isTauriRuntime()) {
+    return getFileServerStatus();
+  }
+  return invoke<FileServerStatus>("stop_file_server");
+}
+
+export async function discoverExplorerDevices(): Promise<ExplorerDevice[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ExplorerDevice[]>("explorer_discover_devices");
+}
+
+export async function listExplorerFiles(
+  host: string,
+  port: number,
+  pin: string,
+  path: string
+): Promise<RemoteFileEntry[]> {
+  if (!isTauriRuntime()) {
+    throw new Error("Open Beamshare desktop/Android app to browse remote phones.");
+  }
+  return invoke<RemoteFileEntry[]>("explorer_list_files", { host, port, pin, path });
+}
+
+export async function getExplorerStreamToken(
+  host: string,
+  port: number,
+  pin: string
+): Promise<string> {
+  if (!isTauriRuntime()) return "preview";
+  return invoke<string>("explorer_get_stream_token", { host, port, pin });
+}
+
+export function buildStreamUrl(
+  host: string,
+  port: number,
+  remotePath: string,
+  token: string
+): string {
+  const cleanHost = host.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  const q = new URLSearchParams({ path: remotePath, token });
+  return `http://${cleanHost}:${port}/api/download?${q.toString()}`;
+}
+
+export async function downloadExplorerFile(
+  host: string,
+  port: number,
+  pin: string,
+  remotePath: string,
+  filename: string,
+  openAfter: boolean
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Open Beamshare app to download files.");
+  }
+  return invoke<string>("explorer_download_file", {
+    host,
+    port,
+    pin,
+    remotePath,
+    filename,
+    openAfter,
+  });
+}
+
+export async function pickRawUploadPaths(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const picked = await open({ multiple: true, directory: false });
+    if (!picked) return [];
+    const arr = Array.isArray(picked) ? picked : [picked];
+    return arr
+      .map((p) => (typeof p === "string" ? p : (p as { path?: string })?.path || ""))
+      .filter((p) => p.length > 0);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/cancel/i.test(msg)) return [];
+    throw e;
+  }
+}
+
+export async function uploadExplorerFiles(
+  host: string,
+  port: number,
+  pin: string,
+  remoteDir: string,
+  localPaths: string[]
+): Promise<number> {
+  if (!isTauriRuntime()) {
+    throw new Error("Open Beamshare app to upload files.");
+  }
+  return invoke<number>("explorer_upload_files", {
+    host,
+    port,
+    pin,
+    remoteDir,
+    localPaths,
+  });
+}
+
+export async function deleteExplorerEntry(
+  host: string,
+  port: number,
+  pin: string,
+  remotePath: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("explorer_delete_entry", { host, port, pin, remotePath });
 }

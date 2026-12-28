@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use android_server::server::{build_router, ServerState};
 use reqwest::multipart::{Form, Part};
 use reqwest::StatusCode;
@@ -10,10 +8,7 @@ use tokio::net::TcpListener;
 async fn spawn_test_server(pin: &str) -> (String, TempDir) {
     let tmp = TempDir::new().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let state = ServerState {
-        canonical_root: Arc::new(root),
-        pin: Arc::new(pin.to_string()),
-    };
+    let state = ServerState::new(root, pin.to_string());
     let app = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -101,6 +96,41 @@ async fn range_download_streaming_upload_and_delete_work() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"ABCDEF");
+
+    // 1b. Stream token requires X-Auth-Pin; valid ?token= allows Range download without PIN header
+    let no_auth = client.get(format!("{base}/api/stream-token")).send().await.unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+    let tok_json: serde_json::Value = client
+        .get(format!("{base}/api/stream-token"))
+        .header(AUTH_PIN_HEADER, "913742")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok = tok_json["token"].as_str().unwrap();
+    let bad_tok = client
+        .get(format!("{base}/api/download?path=Videos/clip.bin&token=wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+    let good_tok = client
+        .get(format!("{base}/api/download?path=Videos/clip.bin&token={tok}"))
+        .header("Range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_tok.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(good_tok.bytes().await.unwrap().as_ref(), b"0123");
+    // Stream token must NOT unlock /api/files
+    let tok_on_files = client
+        .get(format!("{base}/api/files?path=&token={tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_on_files.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Streaming multipart upload (>3 MiB — exceeds Axum's default 2 MiB body limit!)
     let payload: Vec<u8> = (0..(3 * 1024 * 1024 + 54321))

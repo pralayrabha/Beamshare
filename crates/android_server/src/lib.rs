@@ -4,7 +4,7 @@ pub mod server;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use jni::objects::{JClass, JString};
@@ -61,10 +61,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
         .build()
         .map_err(|e| FileExplorerError::Server(format!("Failed to build Tokio runtime: {e}")))?;
 
-    let state = ServerState {
-        canonical_root: Arc::new(canonical_root),
-        pin: Arc::new(trimmed_pin),
-    };
+    let state = ServerState::new(canonical_root, trimmed_pin);
     let router = build_router(state);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();

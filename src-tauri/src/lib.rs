@@ -1,3 +1,5 @@
+mod explorer;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -169,7 +171,7 @@ fn is_uri_scheme(raw: &str) -> bool {
 }
 
 /// Resolve regular OS paths directly (zero-copy) and stage Android `content://` or non-path `file://` URIs.
-fn resolve_selected_path(app: &AppHandle, raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_selected_path(app: &AppHandle, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Empty file path returned by picker.".to_string());
@@ -464,6 +466,7 @@ pub fn run() {
             });
 
             app.manage(AppState { engine });
+            app.manage(explorer::ExplorerState::start());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -478,6 +481,15 @@ pub fn run() {
             list_transfers,
             list_pending_requests,
             update_settings,
+            explorer::get_file_server_status,
+            explorer::start_file_server,
+            explorer::stop_file_server,
+            explorer::explorer_discover_devices,
+            explorer::explorer_list_files,
+            explorer::explorer_get_stream_token,
+            explorer::explorer_download_file,
+            explorer::explorer_upload_files,
+            explorer::explorer_delete_entry,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Beamshare");

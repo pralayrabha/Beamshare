@@ -23,12 +23,26 @@ use crate::path_guard::{resolve_existing_path, resolve_upload_target, to_relativ
 pub struct ServerState {
     pub canonical_root: Arc<PathBuf>,
     pub pin: Arc<String>,
+    pub stream_token: Arc<String>,
+}
+
+impl ServerState {
+    pub fn new(canonical_root: PathBuf, pin: String) -> Self {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        Self {
+            canonical_root: Arc::new(canonical_root),
+            pin: Arc::new(pin),
+            stream_token: Arc::new(token),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct PathQuery {
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 fn error_response(err: FileExplorerError) -> Response {
@@ -45,23 +59,45 @@ fn error_response(err: FileExplorerError) -> Response {
     (status, Json(ApiErrorBody::new(code, err.to_string()))).into_response()
 }
 
+fn ct_eq_str(expected: &str, supplied: &str) -> bool {
+    let e = expected.as_bytes();
+    let s = supplied.as_bytes();
+    e.len() == s.len() && bool::from(e.ct_eq(s))
+}
+
+fn extract_query_token(uri_query: Option<&str>) -> Option<String> {
+    let q = uri_query?;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            return Some(val.trim().to_string());
+        }
+    }
+    None
+}
+
 /// Constant-time `X-Auth-Pin` verification middleware protecting every `/api/*` endpoint.
+/// For `/api/download`, also permits the server's random `?token=` so HTML5 `<video>`/`<audio>`/`<img>`
+/// tags can stream with HTTP Range seeking without putting the 6-digit PIN in URLs.
 async fn auth_pin_middleware(
     State(state): State<ServerState>,
     headers: HeaderMap,
     req: Request,
     next: Next,
 ) -> Response {
-    let supplied = headers
+    let supplied_pin = headers
         .get(AUTH_PIN_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
 
-    let expected = state.pin.as_bytes();
-    let given = supplied.as_bytes();
-    let matched = expected.len() == given.len() && bool::from(expected.ct_eq(given));
-    if !matched {
+    let pin_ok = ct_eq_str(&state.pin, supplied_pin);
+    let is_download = req.uri().path().ends_with("/download");
+    let token_ok = is_download
+        && extract_query_token(req.uri().query())
+            .map(|t| ct_eq_str(&state.stream_token, &t))
+            .unwrap_or(false);
+
+    if !pin_ok && !token_ok {
         return error_response(FileExplorerError::Unauthorized(
             "Missing or invalid X-Auth-Pin header".into(),
         ));
@@ -73,6 +109,11 @@ async fn auth_pin_middleware(
 /// `GET /health` — minimal unauthenticated liveness check (exposes no file info).
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// `GET /api/stream-token` — returns the session's random streaming token (requires `X-Auth-Pin`).
+async fn get_stream_token(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(serde_json::json!({ "token": state.stream_token.as_str() }))
 }
 
 /// `GET /api/files?path=<rel_path>` — list directory entries as JSON `Vec<FileEntry>`.
@@ -325,6 +366,7 @@ async fn delete_entry(
 /// Builds the Axum router with PIN auth middleware on `/api/*` and streaming upload limit disabled.
 pub fn build_router(state: ServerState) -> Router {
     let api = Router::new()
+        .route("/stream-token", get(get_stream_token))
         .route("/files", get(list_files))
         .route("/download", get(download_file))
         .route("/upload", post(upload_files).layer(DefaultBodyLimit::disable()))

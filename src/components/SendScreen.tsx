@@ -63,7 +63,7 @@ export function SendScreen({
   onConnectAndSend: (device: DiscoveredDevice) => void;
   onAddManual: (ip: string, port: number) => Promise<DiscoveredDevice>;
   onCancel: () => void;
-  onReset: () => void;
+  onReset: (keepFiles?: boolean) => void;
   onBack: () => void;
 }) {
   const [discovering, setDiscovering] = useState(false);
@@ -429,7 +429,7 @@ export function SendScreen({
               type="button"
               onClick={() => {
                 setDiscovering(false);
-                onReset();
+                onReset(false);
               }}
               className="rounded-full bg-blue-600 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700"
             >
@@ -466,7 +466,7 @@ export function SendScreen({
             <button
               type="button"
               onClick={() => {
-                onReset();
+                onReset(true);
                 setDiscovering(true);
               }}
               className="rounded-full bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
@@ -477,7 +477,7 @@ export function SendScreen({
               type="button"
               onClick={() => {
                 setDiscovering(false);
-                onReset();
+                onReset(false);
               }}
               className="rounded-full border border-slate-200 px-5 py-2.5 text-sm font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-200"
             >
