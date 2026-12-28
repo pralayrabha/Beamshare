@@ -305,6 +305,20 @@ async fn http_pairing_host_boundary_qr_and_range_downloads_work() {
     assert!(dl_hdr.to_ascii_lowercase().contains("content-range: bytes 10-19/36"));
     assert!(dl_hdr.to_ascii_lowercase().contains("x-content-sha256:"));
     assert_eq!(dl_body, "ABCDEFGHIJ");
+    // Mid-file Range resume (offset > 0) must not inflate download_count.
+    assert_eq!(node.state.transfers.get_shared(sid).await.unwrap().download_count, 0);
+
+    // Full download from byte 0 increments download_count.
+    let (full_hdr, full_body) = raw_http(
+        port,
+        format!(
+            "GET /api/shared/{sid}/download HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {session_tok}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(full_hdr.starts_with("HTTP/1.1 200"), "got: {full_hdr}");
+    assert_eq!(full_body.as_bytes(), content);
+    assert_eq!(node.state.transfers.get_shared(sid).await.unwrap().download_count, 1);
 
     // 5. Paired remote bearer token CANNOT invoke host-only rotate endpoint.
     let (rot_hdr, _) = raw_http(

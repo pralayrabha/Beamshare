@@ -3,10 +3,11 @@
 
   const ROLE = document.querySelector('meta[name="beamdrop-role"]')?.content || "remote";
   const IS_HOST = ROLE === "host";
-  const SMALL_FILE_HASH_LIMIT = 32 * 1024 * 1024; // 32 MiB — never block big files on plain HTTP JS hashing!
+  const SMALL_FILE_HASH_LIMIT = 32 * 1024 * 1024;
 
   let sessionToken = sessionStorage.getItem("beamdrop_token") || "";
   let hostStatus = null;
+  let pairedSessions = [];
   let info = null;
   let eventSource = null;
   let sseConnected = false;
@@ -14,13 +15,14 @@
   let syncTimer = null;
   let lastSharedItems = [];
   let selectedQueue = []; // [{ file: File, relPath: string }]
-  const activeUploadControllers = new Map(); // transfer_id -> { paused, cancelled }
+  const activeUploadControllers = new Map();
   let currentLiveCtrl = null;
   let currentLiveTid = null;
   let pendingAlerts = [];
   let toastTimer = null;
   let currentDigest = "";
   let lastQrKey = "";
+  let currentMode = IS_HOST ? "connect" : "send";
 
   const $ = (id) => document.getElementById(id);
 
@@ -57,7 +59,7 @@
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 3000);
   }
 
   function sleep(ms) {
@@ -70,6 +72,10 @@
       h["Authorization"] = `Bearer ${sessionToken}`;
     }
     return h;
+  }
+
+  function isHostConnected() {
+    return IS_HOST && (hostStatus?.paired_device_count || 0) > 0;
   }
 
   async function apiFetch(path, opts = {}) {
@@ -88,7 +94,7 @@
     return res;
   }
 
-  // ---------- Pure-JS Streaming FIPS 180-4 SHA-256 (fast chunks & small files on plain HTTP) ----------
+  // ---------- Pure-JS Streaming FIPS 180-4 SHA-256 ----------
 
   const SHA256_K = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -198,8 +204,6 @@
       h.update(u8);
       return h.digestHex();
     }
-    // For huge files on plain HTTP hotspot IPs, stream raw at full Wi-Fi speed;
-    // the Rust server computes the authoritative SHA-256 on finalize!
     return "";
   }
 
@@ -228,7 +232,7 @@
       window.history.replaceState({}, document.title, window.location.pathname);
       try {
         await verifyPairing({ qr_token: qrToken, client_name: guessClientName() });
-        showToast("Paired via QR code");
+        showToast("Connected via QR code");
         await showWorkspace();
         return;
       } catch (err) {
@@ -279,30 +283,37 @@
     $("workspace").classList.remove("hidden");
 
     if (IS_HOST) {
-      $("receive-grid").classList.add("host-layout");
-      $("host-pair-card").classList.remove("hidden");
+      $("mode-btn-connect").classList.remove("hidden");
+      $("mode-nav").classList.remove("remote-nav");
       $("btn-open-settings").classList.remove("hidden");
       $("host-outbox-card").classList.remove("hidden");
       $("remote-shared-card").classList.add("hidden");
       $("advanced-share-details").classList.remove("hidden");
       $("send-heading").textContent = "Send Files & Folders";
-      $("send-subtitle").textContent = "Files you add appear LIVE in the connected device’s Receive tab — no reload needed.";
+      $("send-subtitle").textContent = "Files appear live in the connected device’s Receive tab with download tracking.";
       $("transfers-heading").textContent = "Incoming & Recent Transfers";
       await refreshHostState();
+      // Always start on Connect when nobody is connected yet so pairing is unmistakable!
+      switchMode(isHostConnected() ? "send" : "connect");
     } else {
-      $("receive-grid").classList.remove("host-layout");
-      $("host-pair-card").classList.add("hidden");
+      $("mode-btn-connect").classList.add("hidden");
+      $("mode-nav").classList.add("remote-nav");
       $("btn-open-settings").classList.add("hidden");
       $("host-outbox-card").classList.add("hidden");
       $("remote-shared-card").classList.remove("hidden");
       $("advanced-share-details").classList.add("hidden");
+      $("send-connect-guard").classList.add("hidden");
+      $("receive-connect-guard").classList.add("hidden");
+      $("btn-stage-anyway").classList.add("hidden");
       $("send-heading").textContent = `Send to ${info?.device_name || "Host"}`;
       $("send-subtitle").textContent = "Uploads straight into the host’s Receive folder with live progress and resume.";
       $("transfers-heading").textContent = "My Transfers";
+      updateRemoteConnectionBar();
       if (info?.primary_ip) {
         $("network-chip-text").textContent = `${info.primary_ip}:${info.http_port}`;
       }
       $("network-suggestion").classList.add("hidden");
+      switchMode("send");
     }
 
     await refreshAllData();
@@ -310,7 +321,17 @@
     startLiveSyncTimer();
   }
 
+  function updateRemoteConnectionBar() {
+    const bar = $("connection-bar");
+    bar.classList.add("connected");
+    bar.classList.remove("disconnected");
+    $("conn-title").textContent = `Connected to ${info?.device_name || "Host"}`;
+    $("conn-sub").textContent = "Ready to send or receive files offline.";
+    $("btn-conn-action").classList.add("hidden");
+  }
+
   function switchMode(mode) {
+    currentMode = mode;
     document.querySelectorAll(".mode-btn").forEach((b) => {
       const active = b.dataset.mode === mode;
       b.classList.toggle("active", active);
@@ -341,40 +362,110 @@
     return data;
   }
 
-  // ---------- Host State, Smart Wi-Fi Suggestion & QR ----------
+  // ---------- Host State, Connection UX & Smart Wi-Fi Suggestion ----------
 
   async function refreshHostState() {
     if (!IS_HOST) return;
+    const prevCount = hostStatus?.paired_device_count || 0;
     const res = await apiFetch("/api/host/state");
     if (!res.ok) return;
     const data = await res.json();
     hostStatus = data.status;
+    pairedSessions = data.paired_sessions || [];
+
+    const count = hostStatus.paired_device_count || 0;
+    const connected = count > 0;
 
     $("header-device-label").textContent = `${hostStatus.device_name} · ${hostStatus.platform}`;
     $("connect-url-text").textContent = hostStatus.connect_url;
     $("host-pin-value").textContent = `${hostStatus.pin.slice(0, 3)} – ${hostStatus.pin.slice(3)}`;
-    $("paired-count-label").textContent = `${hostStatus.paired_device_count} paired`;
+    $("paired-count-label").textContent = `${count} paired`;
     $("pin-rotate-tag").textContent = hostStatus.auto_rotate_pin ? "Auto-rotates" : "Static until rotated";
     $("receive-dir-hint").textContent = `Saves to ${hostStatus.receive_dir}`;
 
+    // Persistent Connection Bar
+    const bar = $("connection-bar");
+    bar.classList.toggle("connected", connected);
+    bar.classList.toggle("disconnected", !connected);
+    const connBtn = $("btn-conn-action");
+    connBtn.classList.remove("hidden");
+    if (connected) {
+      const first = pairedSessions[0];
+      $("conn-title").textContent = count === 1 && first
+        ? `Connected to ${first.client_name}`
+        : `Connected · ${count} devices paired`;
+      $("conn-sub").textContent = count === 1 && first
+        ? `${first.client_ip} · Ready to send & receive`
+        : "Ready to send & receive offline";
+      connBtn.textContent = "Add / QR";
+      connBtn.className = "btn btn-outline btn-sm";
+    } else {
+      $("conn-title").textContent = "Not connected to any device";
+      $("conn-sub").textContent = "Scan the QR code or enter the PIN on your other device first.";
+      connBtn.textContent = "Connect Device";
+      connBtn.className = "btn btn-primary btn-sm";
+    }
+
+    // Connected Ready Card inside Connect tab
+    $("connected-ready-card").classList.toggle("hidden", !connected);
+    if (connected) {
+      const first = pairedSessions[0];
+      $("connected-ready-title").textContent = count === 1 && first
+        ? `Connected to ${first.client_name}`
+        : `${count} devices connected`;
+      $("connected-ready-sub").textContent = "You can now send files directly or wait to receive incoming files.";
+      const sessList = $("paired-sessions-list");
+      sessList.textContent = "";
+      pairedSessions.forEach((s) => {
+        const row = document.createElement("div");
+        row.className = "list-row";
+        const m = document.createElement("div");
+        m.className = "row-main";
+        const t = document.createElement("div");
+        t.className = "row-title";
+        t.textContent = s.client_name;
+        const sub = document.createElement("div");
+        sub.className = "row-sub";
+        sub.textContent = `${s.client_ip} · paired via ${s.paired_via.toUpperCase()}`;
+        m.append(t, sub);
+        const pill = document.createElement("span");
+        pill.className = "status-pill completed";
+        pill.textContent = "Connected";
+        row.append(m, pill);
+        sessList.appendChild(row);
+      });
+      updateQueuedReadyNote();
+    }
+
+    // Toast when a new device connects live!
+    if (count > prevCount && prevCount === 0) {
+      const name = pairedSessions[0]?.client_name || "Device";
+      showToast(`${name} connected! Ready to send & receive.`);
+    }
+
+    // Smart Send & Receive guards
+    $("send-connect-guard").classList.toggle("hidden", connected);
+    $("receive-connect-guard").classList.toggle("hidden", connected);
+    updateSendButtonLabels();
+
+    // Wi-Fi / Hotspot detection banner
     const isWindows = hostStatus.platform === "windows";
     const isAndroid = hostStatus.platform === "android";
-    const connected = !!hostStatus.has_wifi_or_hotspot;
+    const netOk = !!hostStatus.has_wifi_or_hotspot;
 
-    if (connected && hostStatus.primary_ip) {
+    if (netOk && hostStatus.primary_ip) {
       const topIf = hostStatus.interfaces?.[0];
       $("network-chip-text").textContent = topIf
         ? `${topIf.ip} · ${topIf.label}`
         : hostStatus.primary_ip;
       $("network-dot").classList.remove("offline");
-      // Wi-Fi / Hotspot IS ON — hide suggestion completely!
       $("network-suggestion").classList.add("hidden");
     } else {
       $("network-dot").classList.add("offline");
       $("network-chip-text").textContent = isWindows ? "Wi-Fi off" : "Hotspot / Wi-Fi off";
       if (isWindows) {
         $("suggestion-title").textContent = "Turn on Wi-Fi on Windows";
-        $("suggestion-desc").textContent = "Connect this PC to your phone’s hotspot or local Wi-Fi (no internet needed). This message hides automatically once Wi-Fi connects.";
+        $("suggestion-desc").textContent = "Connect this PC to your phone’s hotspot or local Wi-Fi (no internet needed). Hides automatically once Wi-Fi connects.";
       } else if (isAndroid) {
         $("suggestion-title").textContent = "Turn on Mobile Hotspot or Wi-Fi";
         $("suggestion-desc").textContent = "Tap Start Offline Hotspot above (mobile data can stay OFF) so Windows can connect directly.";
@@ -385,19 +476,19 @@
       $("network-suggestion").classList.remove("hidden");
     }
 
-    // Platform-specific concise setup guide
+    // Platform-specific steps
     const stepsEl = $("guide-steps");
     stepsEl.textContent = "";
     const steps = isWindows
       ? [
           "Turn on Wi-Fi on this Windows PC and connect to your phone’s hotspot (mobile data can stay OFF).",
-          "Scan the QR code with your phone’s camera, or open the URL shown above in Chrome/Edge.",
-          "Use Send to push files live to the phone, or Receive to accept files from the phone.",
+          "Scan the QR code on the left with your phone’s camera — or type the URL and 6-digit PIN.",
+          "Once this screen turns green (“Connected”), tap Send or Receive.",
         ]
       : [
           "Turn on Mobile Hotspot on Android (mobile data can stay OFF) and connect your Windows PC to it.",
-          "Open the URL shown above in Edge/Chrome on Windows, or scan the QR code.",
-          "Use Send to share files live to Windows, or Receive to accept files from Windows.",
+          "Open the URL on the left in Chrome/Edge on Windows and enter the 6-digit PIN.",
+          "Once this screen turns green (“Connected”), tap Send or Receive.",
         ];
     steps.forEach((txt) => {
       const li = document.createElement("li");
@@ -419,7 +510,6 @@
       ifContainer.appendChild(row);
     });
 
-    // Settings inputs (don't overwrite while modal is open!)
     if ($("settings-modal").classList.contains("hidden")) {
       $("setting-device-name").value = hostStatus.device_name;
       $("setting-receive-dir").value = hostStatus.receive_dir;
@@ -427,7 +517,6 @@
       $("setting-auto-rotate").checked = !!hostStatus.auto_rotate_pin;
     }
 
-    // Only re-fetch QR SVG when URL or PIN changed.
     const qrKey = `${hostStatus.pair_url}|${hostStatus.pin}`;
     if (qrKey !== lastQrKey) {
       const qrRes = await apiFetch("/api/qr");
@@ -438,6 +527,34 @@
         $("qr-placeholder").classList.add("hidden");
         lastQrKey = qrKey;
       }
+    }
+  }
+
+  function updateQueuedReadyNote() {
+    const note = $("queued-ready-note");
+    if (selectedQueue.length > 0) {
+      note.textContent = `${selectedQueue.length} file${selectedQueue.length === 1 ? "" : "s"} queued in Send — tap Send Files to transfer now!`;
+      note.classList.remove("hidden");
+    } else {
+      note.classList.add("hidden");
+    }
+  }
+
+  function updateSendButtonLabels() {
+    const btn = $("btn-start-upload");
+    const stageBtn = $("btn-stage-anyway");
+    if (!IS_HOST) {
+      btn.textContent = "Send Now";
+      stageBtn.classList.add("hidden");
+      return;
+    }
+    if (isHostConnected()) {
+      const n = hostStatus.paired_device_count;
+      btn.textContent = n === 1 ? "Send to Connected Device" : `Send to ${n} Devices`;
+      stageBtn.classList.add("hidden");
+    } else {
+      btn.textContent = "Connect to Send";
+      stageBtn.classList.remove("hidden");
     }
   }
 
@@ -504,7 +621,7 @@
       if (document.visibilityState === "hidden") return;
       refreshAllData();
       if (IS_HOST) refreshHostState().catch(() => {});
-    }, 2500);
+    }, 2000);
   }
 
   function stopLiveSync() {
@@ -616,7 +733,7 @@
       const title = document.createElement("div");
       title.className = "transfer-title";
       const dirLabel = tr.purpose === "share"
-        ? "Shared for download"
+        ? "Sent to connected outbox"
         : tr.direction === "outgoing"
           ? `Sent to ${tr.peer_name}`
           : `Received from ${tr.peer_name}`;
@@ -625,20 +742,14 @@
       const pct = tr.total_bytes > 0 ? Math.min(100, Math.round((tr.bytes_transferred / tr.total_bytes) * 100)) : 100;
       const meta = document.createElement("div");
       meta.className = "transfer-meta";
-      const parts = [
-        `${formatBytes(tr.bytes_transferred)} / ${formatBytes(tr.total_bytes)} (${pct}%)`,
-      ];
+      const parts = [`${formatBytes(tr.bytes_transferred)} / ${formatBytes(tr.total_bytes)} (${pct}%)`];
       if (tr.status === "active" && tr.speed_bps > 0) {
         parts.push(formatSpeed(tr.speed_bps));
         const eta = formatEta(tr.total_bytes - tr.bytes_transferred, tr.speed_bps);
         if (eta) parts.push(eta);
       }
-      if (tr.resumed_bytes > 0) {
-        parts.push(`Resumed ${formatBytes(tr.resumed_bytes)}`);
-      }
-      if (tr.transport === "e2e-x25519-chacha20poly1305") {
-        parts.push("E2E Encrypted");
-      }
+      if (tr.resumed_bytes > 0) parts.push(`Resumed ${formatBytes(tr.resumed_bytes)}`);
+      if (tr.transport === "e2e-x25519-chacha20poly1305") parts.push("E2E Encrypted");
       meta.textContent = parts.join(" · ");
       left.append(title, meta);
 
@@ -756,16 +867,14 @@
     }
   }
 
-  // ---------- Streaming Chunked Upload (Instant Start for Huge Files!) ----------
+  // ---------- Streaming Chunked Upload ----------
 
   function addFilesToQueue(items) {
     for (const item of items) {
       const exists = selectedQueue.some(
         (q) => q.relPath === item.relPath && q.file.size === item.file.size && q.file.lastModified === item.file.lastModified
       );
-      if (!exists) {
-        selectedQueue.push(item);
-      }
+      if (!exists) selectedQueue.push(item);
     }
     renderQueue();
   }
@@ -773,12 +882,20 @@
   function renderQueue() {
     const box = $("queue-box");
     const list = $("queue-list");
+    const sendBadge = $("send-badge");
+
     if (selectedQueue.length === 0) {
       box.classList.add("hidden");
       list.textContent = "";
+      sendBadge.classList.add("hidden");
+      updateQueuedReadyNote();
       return;
     }
+
     box.classList.remove("hidden");
+    sendBadge.textContent = String(selectedQueue.length);
+    sendBadge.classList.remove("hidden");
+
     const total = selectedQueue.reduce((acc, q) => acc + q.file.size, 0);
     $("queue-summary").textContent = `${selectedQueue.length} file${selectedQueue.length === 1 ? "" : "s"} · ${formatBytes(total)}`;
     list.textContent = "";
@@ -794,6 +911,8 @@
       li.append(p, sz);
       list.appendChild(li);
     });
+    updateSendButtonLabels();
+    updateQueuedReadyNote();
   }
 
   function updateLiveUploadUI(name, doneBytes, totalBytes, speedBps, detail, paused) {
@@ -807,8 +926,16 @@
     $("btn-live-pause").textContent = paused ? "Resume" : "Pause";
   }
 
-  async function runChunkedUpload() {
+  async function runChunkedUpload(allowUnconnectedStage = false) {
     if (selectedQueue.length === 0) return;
+
+    // Smart guard: NEVER pretend to transfer to nobody!
+    if (IS_HOST && !isHostConnected() && !allowUnconnectedStage) {
+      showToast("Connect a device first — your files stay queued in Send!");
+      switchMode("connect");
+      return;
+    }
+
     const btn = $("btn-start-upload");
     btn.disabled = true;
     btn.textContent = "Starting…";
@@ -816,11 +943,9 @@
     const items = selectedQueue.slice();
     const totalAllBytes = items.reduce((acc, q) => acc + q.file.size, 0);
     const maxFileSize = items.reduce((acc, q) => Math.max(acc, q.file.size), 0);
-    // Use 2 MiB chunks for big files (>20 MiB) to maximize hotspot Wi-Fi throughput.
     const desiredChunkSize = maxFileSize > 20 * 1024 * 1024 ? 2 * 1024 * 1024 : 1024 * 1024;
 
     try {
-      // NO full-file pre-hash blocking! Start immediately with size + last_modified resume key.
       const manifest = items.map((item, i) => ({
         id: `u${i}`,
         rel_path: item.relPath,
@@ -872,9 +997,7 @@
         const already = new Set(fMeta.received_chunks || []);
         if (already.size > 0) resumedCount++;
 
-        const canFullHashInline =
-          fileObj.size <= SMALL_FILE_HASH_LIMIT &&
-          already.size === 0;
+        const canFullHashInline = fileObj.size <= SMALL_FILE_HASH_LIMIT && already.size === 0;
         const fileHasher = canFullHashInline ? new Sha256Hasher() : null;
 
         for (let idx = 0; idx < fMeta.total_chunks; idx++) {
@@ -928,7 +1051,9 @@
 
       if (IS_HOST) {
         showToast(
-          `Ready! ${items.length} file${items.length === 1 ? "" : "s"} shared live for Receive`
+          isHostConnected()
+            ? `Ready! ${items.length} file${items.length === 1 ? "" : "s"} pushed to connected device’s Receive tab`
+            : `Staged ${items.length} file${items.length === 1 ? "" : "s"} — connect a device so it can download them`
         );
       } else {
         showToast(
@@ -946,7 +1071,7 @@
       await refreshAllData();
     } finally {
       btn.disabled = false;
-      btn.textContent = "Send Now";
+      updateSendButtonLabels();
     }
   }
 
@@ -1048,7 +1173,7 @@
     return out;
   }
 
-  // ---------- Shared / Outbox (Live Send → Receive!) ----------
+  // ---------- Shared / Outbox (Live Send → Receive with Download Status!) ----------
 
   async function refreshShared() {
     const res = await apiFetch("/api/shared");
@@ -1073,10 +1198,10 @@
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const p = document.createElement("p");
-      p.textContent = hostOutbox ? "Nothing shared yet" : "No files to receive yet";
+      p.textContent = hostOutbox ? "No files sent yet" : "No files to receive yet";
       const sp = document.createElement("span");
       sp.textContent = hostOutbox
-        ? "Drop files above to push them live to every connected device’s Receive tab."
+        ? "Connect a device, then drop files above to send them live."
         : "Files sent from the other device will pop up here live with a Download button.";
       empty.append(p, sp);
       wrap.appendChild(empty);
@@ -1100,6 +1225,15 @@
 
       const acts = document.createElement("div");
       acts.className = "row-actions";
+
+      if (hostOutbox) {
+        const statusPill = document.createElement("span");
+        const dc = item.download_count || 0;
+        statusPill.className = `status-pill ${dc > 0 ? "completed" : "waiting"}`;
+        statusPill.textContent = dc > 0 ? `Downloaded (${dc}×)` : "Waiting for receiver";
+        acts.appendChild(statusPill);
+      }
+
       const dl = document.createElement("a");
       dl.className = hostOutbox ? "btn btn-outline btn-sm" : "btn btn-primary btn-sm";
       dl.textContent = hostOutbox ? "Save Copy" : "Download";
@@ -1206,15 +1340,22 @@
   }
 
   function bindUI() {
-    // Primary Send / Receive / Devices mode buttons
     document.querySelectorAll(".mode-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         switchMode(btn.dataset.mode);
-        if (btn.dataset.mode === "receive") refreshAllData();
+        if (btn.dataset.mode === "receive" || btn.dataset.mode === "connect") refreshAllData();
       });
     });
 
-    // Live upload Pause / Cancel controls
+    // Connection shortcut buttons
+    $("btn-conn-action").addEventListener("click", () => switchMode("connect"));
+    $("btn-guard-connect").addEventListener("click", () => switchMode("connect"));
+    $("btn-receive-connect").addEventListener("click", () => switchMode("connect"));
+    $("btn-go-send").addEventListener("click", () => switchMode("send"));
+    $("btn-go-receive").addEventListener("click", () => switchMode("receive"));
+    $("btn-open-devices").addEventListener("click", () => switchMode("devices"));
+
+    // Live upload Pause / Cancel
     $("btn-live-pause").addEventListener("click", async () => {
       if (!currentLiveCtrl || !currentLiveTid) return;
       currentLiveCtrl.paused = !currentLiveCtrl.paused;
@@ -1227,7 +1368,7 @@
       await apiFetch(`/api/transfers/${currentLiveTid}/cancel`, { method: "POST" });
     });
 
-    // Download All (remote Receive tab)
+    // Download All
     $("btn-download-all").addEventListener("click", async () => {
       for (const item of lastSharedItems) {
         const a = document.createElement("a");
@@ -1240,7 +1381,7 @@
       }
     });
 
-    // PIN inputs auto-advance / backspace / paste
+    // PIN inputs
     const digits = Array.from(document.querySelectorAll(".pin-digit"));
     digits.forEach((input, idx) => {
       input.addEventListener("input", () => {
@@ -1279,7 +1420,7 @@
           pin,
           client_name: $("client-name-input").value.trim() || guessClientName(),
         });
-        showToast("Paired successfully");
+        showToast("Connected successfully");
         await showWorkspace();
       } catch (err) {
         errEl.textContent = err.message;
@@ -1316,12 +1457,12 @@
       const res = await apiFetch("/api/pairing/revoke", { method: "POST" });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        showToast(d.error || "Failed to revoke sessions");
+        showToast(d.error || "Failed to disconnect devices");
         return;
       }
       lastQrKey = "";
       await refreshHostState();
-      showToast("All paired devices revoked");
+      showToast("Disconnected all paired devices");
     });
 
     // File & folder selection
@@ -1363,9 +1504,10 @@
       selectedQueue = [];
       renderQueue();
     });
-    $("btn-start-upload").addEventListener("click", runChunkedUpload);
+    $("btn-start-upload").addEventListener("click", () => runChunkedUpload(false));
+    $("btn-stage-anyway").addEventListener("click", () => runChunkedUpload(true));
 
-    // Advanced path share (host)
+    // Advanced path share
     $("share-path-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const input = $("share-path-input");
@@ -1382,7 +1524,7 @@
         return;
       }
       input.value = "";
-      showToast(`Shared ${data.items?.length || 1} file(s) live`);
+      showToast(`Staged ${data.items?.length || 1} file(s) live`);
       refreshShared();
     });
 
@@ -1433,7 +1575,6 @@
       setTimeout(() => $("settings-modal").classList.add("hidden"), 450);
     });
 
-    // Clean Quit button (especially nice for frameless Windows app window)
     $("btn-quit-app").addEventListener("click", async () => {
       await apiFetch("/api/host/shutdown", { method: "POST" }).catch(() => {});
       stopLiveSync();
@@ -1475,7 +1616,6 @@
       }
     });
 
-    // Digest modal
     $("btn-close-digest").addEventListener("click", () => $("digest-modal").classList.add("hidden"));
     $("btn-copy-digest").addEventListener("click", async () => {
       try {

@@ -135,6 +135,8 @@ pub struct SharedItem {
     pub rel_path: String,
     pub size: u64,
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub download_count: u64,
     #[serde(skip)]
     pub disk_path: PathBuf,
     pub added_at_ms: u64,
@@ -865,6 +867,7 @@ impl TransferManager {
                     rel_path: saved_display,
                     size: file_size,
                     sha256: Some(actual_sha),
+                    download_count: 0,
                     disk_path: final_path,
                     added_at_ms: now_ms(),
                 };
@@ -971,6 +974,7 @@ impl TransferManager {
                 rel_path: name,
                 size: meta.len(),
                 sha256: sha,
+                download_count: 0,
                 disk_path: path.to_path_buf(),
                 added_at_ms: now_ms(),
             });
@@ -997,6 +1001,7 @@ impl TransferManager {
                     rel_path: display_rel,
                     size: fmeta.len(),
                     sha256: None, // Computed lazily on download to avoid blocking large folders.
+                    download_count: 0,
                     disk_path: full,
                     added_at_ms: now_ms(),
                 });
@@ -1023,6 +1028,21 @@ impl TransferManager {
 
     pub async fn get_shared(&self, id: &str) -> Option<SharedItem> {
         self.inner.read().await.shared.get(id).cloned()
+    }
+
+    pub async fn mark_shared_downloaded(&self, id: &str) {
+        let updated = {
+            let mut inner = self.inner.write().await;
+            if let Some(item) = inner.shared.get_mut(id) {
+                item.download_count = item.download_count.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.emit(TransferEvent::SharedUpdated);
+        }
     }
 
     pub async fn remove_shared(&self, id: &str) -> bool {

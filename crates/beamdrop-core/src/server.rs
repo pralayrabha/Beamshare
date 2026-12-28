@@ -973,9 +973,10 @@ async fn api_download_shared(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if let Err(r) = require_host_or_paired(&state, &addr, &headers).await {
-        return r;
-    }
+    let role = match require_host_or_paired(&state, &addr, &headers).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let Some(item) = state.transfers.get_shared(&id).await else {
         return err_json(StatusCode::NOT_FOUND, "shared item not found");
     };
@@ -998,6 +999,10 @@ async fn api_download_shared(
         },
         None => (0, total_len.saturating_sub(1), false),
     };
+
+    if matches!(role, CallerRole::Remote { .. }) && start == 0 {
+        state.transfers.mark_shared_downloaded(&id).await;
+    }
 
     let content_len = if total_len == 0 {
         0
