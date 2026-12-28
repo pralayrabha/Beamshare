@@ -7,7 +7,7 @@ use crate::BeamshareError;
 
 pub const DEFAULT_TRANSFER_PORT: u16 = 47700;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 47701;
-pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
+pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

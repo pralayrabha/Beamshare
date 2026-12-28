@@ -81,7 +81,7 @@ pub enum ProtocolMessage {
     },
 }
 
-pub async fn write_frame<W: AsyncWrite + Unpin>(
+pub async fn write_frame_no_flush<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
 ) -> Result<(), BeamshareError> {
@@ -97,6 +97,30 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         .write_all(bytes)
         .await
         .map_err(|e| BeamshareError::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), BeamshareError> {
+    write_frame_no_flush(writer, bytes).await?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| BeamshareError::Io(e.to_string()))?;
+    Ok(())
+}
+
+/// Write a chunk header JSON frame and raw binary chunk frame together with a single flush.
+pub async fn write_chunk_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header: &ProtocolMessage,
+    chunk: &[u8],
+) -> Result<(), BeamshareError> {
+    let json = serde_json::to_vec(header).map_err(|e| BeamshareError::Protocol(e.to_string()))?;
+    write_frame_no_flush(writer, &json).await?;
+    write_frame_no_flush(writer, chunk).await?;
     writer
         .flush()
         .await
@@ -131,6 +155,14 @@ pub async fn send_msg<W: AsyncWrite + Unpin>(
 ) -> Result<(), BeamshareError> {
     let json = serde_json::to_vec(msg).map_err(|e| BeamshareError::Protocol(e.to_string()))?;
     write_frame(writer, &json).await
+}
+
+pub async fn send_msg_no_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &ProtocolMessage,
+) -> Result<(), BeamshareError> {
+    let json = serde_json::to_vec(msg).map_err(|e| BeamshareError::Protocol(e.to_string()))?;
+    write_frame_no_flush(writer, &json).await
 }
 
 pub async fn recv_msg<R: AsyncRead + Unpin>(

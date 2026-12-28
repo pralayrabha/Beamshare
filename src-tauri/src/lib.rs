@@ -18,7 +18,7 @@ pub struct AppState {
 
 const STAGING_DIR_NAME: &str = "beamshare-staged";
 const STAGING_MAX_AGE: Duration = Duration::from_secs(2 * 60 * 60);
-const COPY_BUF_SIZE: usize = 1024 * 1024; // 1 MiB streaming buffer
+const COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB streaming buffer
 
 #[tauri::command]
 async fn get_status(state: State<'_, AppState>) -> Result<EngineStatus, String> {
