@@ -124,6 +124,7 @@ jobs:
       - name: Initialize Tauri Android project & build debug APK
         run: |
           npx tauri android init --ci
+          cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
           npx tauri android build --debug --apk --target aarch64
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
