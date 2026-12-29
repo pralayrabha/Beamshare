@@ -184,8 +184,12 @@ export function MainScreen({
       </div>
 
       {/* Recent Shared History Preview */}
-      <section className={`rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 ${isDesktop ? "lg:col-span-5" : ""}`}>
-        <div className="flex items-center justify-between gap-2">
+      <section
+        className={`rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 ${
+          isDesktop ? "flex max-h-[calc(100vh-140px)] flex-col overflow-hidden lg:col-span-5" : ""
+        }`}
+      >
+        <div className="flex shrink-0 items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
               <Clock className="h-4 w-4" />
@@ -202,7 +206,7 @@ export function MainScreen({
           <button
             type="button"
             onClick={onOpenHistory}
-            className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             View all
             <ChevronRight className="h-3.5 w-3.5" />
@@ -214,7 +218,11 @@ export function MainScreen({
             No completed transfers yet. Finished files will show up here.
           </p>
         ) : (
-          <div className="mt-4 space-y-2">
+          <div
+            className={`mt-4 space-y-2 ${
+              isDesktop ? "min-h-0 flex-1 overflow-x-hidden overflow-y-auto pr-1" : ""
+            }`}
+          >
             {recentHistory.map((item) => {
               const isSent = item.direction === "send";
               return (
@@ -222,7 +230,7 @@ export function MainScreen({
                   key={item.id}
                   type="button"
                   onClick={onOpenHistory}
-                  className="flex w-full items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 text-left transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
+                  className="flex w-full min-w-0 items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 text-left transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
                 >
                   <div
                     className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
