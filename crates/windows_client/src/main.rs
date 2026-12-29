@@ -88,8 +88,22 @@ fn device_icon_emoji(platform: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Folder,
+    Video,
+    Image,
+    Pdf,
+    Audio,
+    Archive,
+    Apk,
+    Code,
+    Doc,
+    File,
+}
+
 struct FileVisual {
-    icon: &'static str,
+    kind: EntryKind,
     badge: String,
     bg: Color32,
     fg: Color32,
@@ -98,9 +112,9 @@ struct FileVisual {
 fn classify_entry(entry: &FileEntry) -> FileVisual {
     if entry.is_dir {
         return FileVisual {
-            icon: "📁",
+            kind: EntryKind::Folder,
             badge: "FOLDER".to_string(),
-            bg: Color32::from_rgba_unmultiplied(245, 158, 11, 32),
+            bg: Color32::from_rgb(254, 243, 199),
             fg: Color32::from_rgb(217, 119, 6),
         };
     }
@@ -116,63 +130,219 @@ fn classify_entry(entry: &FileEntry) -> FileVisual {
     };
     match ext.as_str() {
         "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "3gp" => FileVisual {
-            icon: "🎬",
+            kind: EntryKind::Video,
             badge,
-            bg: Color32::from_rgba_unmultiplied(124, 58, 237, 36),
+            bg: Color32::from_rgb(237, 233, 254),
             fg: Color32::from_rgb(124, 58, 237),
         },
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" => FileVisual {
-            icon: "🖼",
+            kind: EntryKind::Image,
             badge,
-            bg: Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+            bg: Color32::from_rgb(209, 250, 229),
             fg: Color32::from_rgb(5, 150, 105),
         },
         "pdf" => FileVisual {
-            icon: "📕",
+            kind: EntryKind::Pdf,
             badge: "PDF".to_string(),
-            bg: Color32::from_rgba_unmultiplied(225, 29, 72, 36),
+            bg: Color32::from_rgb(255, 228, 230),
             fg: Color32::from_rgb(225, 29, 72),
         },
         "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus" => FileVisual {
-            icon: "🎵",
+            kind: EntryKind::Audio,
             badge,
-            bg: Color32::from_rgba_unmultiplied(219, 39, 119, 36),
+            bg: Color32::from_rgb(252, 231, 243),
             fg: Color32::from_rgb(219, 39, 119),
         },
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => FileVisual {
-            icon: "🗜",
+            kind: EntryKind::Archive,
             badge,
-            bg: Color32::from_rgba_unmultiplied(234, 88, 12, 36),
+            bg: Color32::from_rgb(255, 237, 213),
             fg: Color32::from_rgb(234, 88, 12),
         },
         "apk" => FileVisual {
-            icon: "📦",
+            kind: EntryKind::Apk,
             badge: "APK".to_string(),
-            bg: Color32::from_rgba_unmultiplied(5, 150, 105, 36),
+            bg: Color32::from_rgb(209, 250, 229),
             fg: Color32::from_rgb(5, 150, 105),
         },
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "kt" | "java" | "c" | "cpp" | "go" | "json"
         | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sh" | "sql" => FileVisual {
-            icon: "💻",
+            kind: EntryKind::Code,
             badge,
-            bg: Color32::from_rgba_unmultiplied(79, 70, 229, 36),
+            bg: Color32::from_rgb(224, 231, 255),
             fg: Color32::from_rgb(79, 70, 229),
         },
         "doc" | "docx" | "txt" | "md" | "rtf" | "xls" | "xlsx" | "csv" | "ppt" | "pptx" => {
             FileVisual {
-                icon: "📄",
+                kind: EntryKind::Doc,
                 badge,
-                bg: Color32::from_rgba_unmultiplied(14, 165, 233, 36),
+                bg: Color32::from_rgb(224, 242, 254),
                 fg: Color32::from_rgb(2, 132, 199),
             }
         }
         _ => FileVisual {
-            icon: "📎",
+            kind: EntryKind::File,
             badge,
-            bg: Color32::from_rgba_unmultiplied(100, 116, 139, 32),
+            bg: Color32::from_rgb(241, 245, 249),
             fg: Color32::from_rgb(71, 85, 105),
         },
     }
+}
+
+/// Paints crisp Material-style vector icons so desktop cards match Android PhoneStream
+/// and never fall back to missing-glyph boxes or hollow outlines.
+fn draw_entry_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, kind: EntryKind, fg: Color32) {
+    let s = size;
+    let half = s * 0.5;
+    match kind {
+        EntryKind::Folder => {
+            let body_top = center.y - s * 0.24;
+            let body_bot = center.y + s * 0.34;
+            let left = center.x - half * 0.92;
+            let right = center.x + half * 0.92;
+            // Top-left tab
+            let tab_rect = egui::Rect::from_min_max(
+                egui::pos2(left, center.y - s * 0.38),
+                egui::pos2(center.x - s * 0.04, body_top + s * 0.14),
+            );
+            painter.rect_filled(tab_rect, egui::CornerRadius::same((s * 0.10).round() as u8), fg);
+            // Main rounded body
+            let body_rect = egui::Rect::from_min_max(
+                egui::pos2(left, body_top),
+                egui::pos2(right, body_bot),
+            );
+            painter.rect_filled(body_rect, egui::CornerRadius::same((s * 0.12).round() as u8), fg);
+        }
+        EntryKind::Video => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(s * 0.90, s * 0.66));
+            painter.rect_filled(r, egui::CornerRadius::same((s * 0.12).round() as u8), fg);
+            let tri = vec![
+                egui::pos2(center.x - s * 0.10, center.y - s * 0.16),
+                egui::pos2(center.x - s * 0.10, center.y + s * 0.16),
+                egui::pos2(center.x + s * 0.18, center.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
+        }
+        EntryKind::Image => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(s * 0.84, s * 0.72));
+            painter.rect_filled(r, egui::CornerRadius::same((s * 0.12).round() as u8), fg);
+            painter.circle_filled(
+                egui::pos2(r.left() + s * 0.24, r.top() + s * 0.22),
+                s * 0.08,
+                Color32::WHITE,
+            );
+            let mtn = vec![
+                egui::pos2(r.left() + s * 0.10, r.bottom() - s * 0.12),
+                egui::pos2(r.left() + s * 0.34, r.bottom() - s * 0.38),
+                egui::pos2(r.left() + s * 0.50, r.bottom() - s * 0.24),
+                egui::pos2(r.left() + s * 0.64, r.bottom() - s * 0.44),
+                egui::pos2(r.right() - s * 0.10, r.bottom() - s * 0.12),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                vec![mtn[0], mtn[1], egui::pos2(r.left() + s * 0.54, r.bottom() - s * 0.12)],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![egui::pos2(r.left() + s * 0.38, r.bottom() - s * 0.12), mtn[3], mtn[4]],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+        }
+        EntryKind::Audio => {
+            let stem_x = center.x + s * 0.10;
+            painter.line_segment(
+                [egui::pos2(stem_x, center.y - s * 0.32), egui::pos2(stem_x, center.y + s * 0.20)],
+                Stroke::new((s * 0.10).max(2.0), fg),
+            );
+            painter.line_segment(
+                [egui::pos2(stem_x - s * 0.02, center.y - s * 0.30), egui::pos2(stem_x + s * 0.28, center.y - s * 0.20)],
+                Stroke::new((s * 0.11).max(2.2), fg),
+            );
+            painter.circle_filled(egui::pos2(stem_x - s * 0.08, center.y + s * 0.20), s * 0.15, fg);
+        }
+        EntryKind::Archive => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(s * 0.78, s * 0.78));
+            painter.rect_filled(r, egui::CornerRadius::same((s * 0.12).round() as u8), fg);
+            for i in 0..4 {
+                let y = r.top() + s * 0.10 + i as f32 * s * 0.14;
+                let x = if i % 2 == 0 { center.x - s * 0.07 } else { center.x + s * 0.01 };
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(s * 0.08, s * 0.08)),
+                    egui::CornerRadius::same(1),
+                    Color32::WHITE,
+                );
+            }
+        }
+        EntryKind::Apk => {
+            let dome_c = egui::pos2(center.x, center.y + s * 0.04);
+            painter.circle_filled(dome_c, s * 0.30, fg);
+            let body = egui::Rect::from_min_max(
+                egui::pos2(center.x - s * 0.30, center.y + s * 0.02),
+                egui::pos2(center.x + s * 0.30, center.y + s * 0.32),
+            );
+            painter.rect_filled(body, egui::CornerRadius::same((s * 0.08).round() as u8), fg);
+            painter.line_segment(
+                [egui::pos2(center.x - s * 0.16, center.y - s * 0.18), egui::pos2(center.x - s * 0.26, center.y - s * 0.34)],
+                Stroke::new((s * 0.06).max(1.5), fg),
+            );
+            painter.line_segment(
+                [egui::pos2(center.x + s * 0.16, center.y - s * 0.18), egui::pos2(center.x + s * 0.26, center.y - s * 0.34)],
+                Stroke::new((s * 0.06).max(1.5), fg),
+            );
+            painter.circle_filled(egui::pos2(center.x - s * 0.12, center.y - s * 0.04), s * 0.045, Color32::WHITE);
+            painter.circle_filled(egui::pos2(center.x + s * 0.12, center.y - s * 0.04), s * 0.045, Color32::WHITE);
+        }
+        EntryKind::Code => {
+            let sw = (s * 0.085).max(1.8);
+            let stroke = Stroke::new(sw, fg);
+            // <
+            painter.line_segment([egui::pos2(center.x - s * 0.18, center.y - s * 0.20), egui::pos2(center.x - s * 0.38, center.y)], stroke);
+            painter.line_segment([egui::pos2(center.x - s * 0.38, center.y), egui::pos2(center.x - s * 0.18, center.y + s * 0.20)], stroke);
+            // >
+            painter.line_segment([egui::pos2(center.x + s * 0.18, center.y - s * 0.20), egui::pos2(center.x + s * 0.38, center.y)], stroke);
+            painter.line_segment([egui::pos2(center.x + s * 0.38, center.y), egui::pos2(center.x + s * 0.18, center.y + s * 0.20)], stroke);
+            // /
+            painter.line_segment([egui::pos2(center.x + s * 0.06, center.y - s * 0.26), egui::pos2(center.x - s * 0.06, center.y + s * 0.26)], stroke);
+        }
+        EntryKind::Pdf | EntryKind::Doc | EntryKind::File => {
+            let r = egui::Rect::from_center_size(center, egui::vec2(s * 0.68, s * 0.84));
+            painter.rect_filled(r, egui::CornerRadius::same((s * 0.10).round() as u8), fg);
+            // Folded top-right corner notch
+            let fold = vec![
+                egui::pos2(r.right() - s * 0.22, r.top()),
+                egui::pos2(r.right(), r.top()),
+                egui::pos2(r.right(), r.top() + s * 0.22),
+            ];
+            painter.add(egui::Shape::convex_polygon(fold, Color32::from_rgba_unmultiplied(255, 255, 255, 165), Stroke::NONE));
+            if kind == EntryKind::Doc || kind == EntryKind::Pdf {
+                let line_y0 = r.top() + s * 0.34;
+                let line_w = r.width() - s * 0.22;
+                for i in 0..3 {
+                    let y = line_y0 + i as f32 * s * 0.15;
+                    let w = if i == 2 { line_w * 0.62 } else { line_w };
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(r.left() + s * 0.11, y), egui::vec2(w, (s * 0.065).max(1.5))),
+                        egui::CornerRadius::same(1),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Paints 3 vertically stacked dots (Material MoreVert) to avoid missing glyphs on Windows.
+fn paint_more_vert(painter: &egui::Painter, rect: egui::Rect, hovered: bool, dot_color: Color32, hover_bg: Color32) {
+    if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(8), hover_bg);
+    }
+    let c = rect.center();
+    let r = 1.9_f32;
+    let dy = 5.2_f32;
+    painter.circle_filled(egui::pos2(c.x, c.y - dy), r, dot_color);
+    painter.circle_filled(c, r, dot_color);
+    painter.circle_filled(egui::pos2(c.x, c.y + dy), r, dot_color);
 }
 
 fn action_meta(action: &str) -> (&'static str, &'static str, Color32) {
@@ -1258,135 +1428,424 @@ impl PhoneStreamApp {
                 );
             });
         } else if self.view_grid {
-            let cols = ((ui.available_width() / 168.0).floor() as usize).clamp(2, 6);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("explorer_preview_grid")
-                    .spacing([10.0, 10.0])
-                    .show(ui, |ui| {
-                        let card_w = ((ui.available_width() - (cols as f32 - 1.0) * 10.0) / cols as f32).max(130.0);
-                        for (idx, entry) in filtered.iter().enumerate() {
-                            let vis = classify_entry(entry);
-                            egui::Frame::group(ui.style())
-                                .inner_margin(egui::Margin::same(8))
-                                .corner_radius(egui::CornerRadius::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w - 18.0);
-                                    egui::Frame::NONE
-                                        .fill(vis.bg)
-                                        .corner_radius(egui::CornerRadius::same(8))
-                                        .inner_margin(egui::Margin::symmetric(8, 16))
-                                        .show(ui, |ui| {
-                                            ui.set_width(card_w - 34.0);
-                                            ui.vertical_centered(|ui| {
-                                                let icon_resp = ui.add(
-                                                    egui::Label::new(RichText::new(vis.icon).size(30.0))
-                                                        .sense(egui::Sense::click()),
-                                                );
-                                                if icon_resp.clicked() {
-                                                    if entry.is_dir {
-                                                        self.refresh_dir(entry.path.clone());
-                                                    } else {
-                                                        self.action_entry = Some(entry.clone());
-                                                    }
-                                                }
-                                                ui.label(
-                                                    RichText::new(&vis.badge)
-                                                        .small()
-                                                        .strong()
-                                                        .color(vis.fg),
-                                                );
-                                            });
-                                        });
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        let short_name: String = if entry.name.chars().count() > 16 {
-                                            format!("{}…", entry.name.chars().take(15).collect::<String>())
-                                        } else {
-                                            entry.name.clone()
-                                        };
-                                        let name_resp = ui
-                                            .add(
-                                                egui::Label::new(RichText::new(short_name).small().strong())
-                                                    .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(&entry.name);
-                                        if name_resp.clicked() {
-                                            if entry.is_dir {
-                                                self.refresh_dir(entry.path.clone());
-                                            } else {
-                                                self.action_entry = Some(entry.clone());
-                                            }
-                                        }
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.button(RichText::new("⋮").size(15.0).strong()).on_hover_text("Options").clicked() {
-                                                self.action_entry = Some(entry.clone());
-                                            }
-                                        });
-                                    });
-                                    ui.label(
-                                        RichText::new(if entry.is_dir {
-                                            "Folder".to_string()
-                                        } else {
-                                            format_size(entry.size)
-                                        })
-                                        .small()
-                                        .color(Color32::GRAY),
-                                    );
-                                });
-                            if (idx + 1) % cols == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
-        } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for entry in filtered {
-                    let vis = classify_entry(&entry);
-                    egui::Frame::group(ui.style())
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let label = format!("{}  {}", vis.icon, entry.name);
-                                let resp = ui.add(
-                                    egui::Label::new(RichText::new(label).strong())
-                                        .sense(egui::Sense::click()),
+            let is_dark = ui.visuals().dark_mode;
+            let card_fill = if is_dark {
+                Color32::from_rgb(30, 41, 59)
+            } else {
+                Color32::WHITE
+            };
+            let card_hover = if is_dark {
+                Color32::from_rgb(51, 65, 85)
+            } else {
+                Color32::from_rgb(248, 250, 252)
+            };
+            let card_stroke_idle = if is_dark {
+                Color32::from_rgb(51, 65, 85)
+            } else {
+                Color32::from_rgb(226, 232, 240)
+            };
+            let card_stroke_hover = Color32::from_rgb(96, 165, 250);
+            let title_color = if is_dark {
+                Color32::from_rgb(241, 245, 249)
+            } else {
+                Color32::from_rgb(15, 23, 42)
+            };
+            let sub_color = if is_dark {
+                Color32::from_rgb(148, 163, 184)
+            } else {
+                Color32::from_rgb(100, 116, 139)
+            };
+            let dot_color = if is_dark {
+                Color32::from_rgb(203, 213, 225)
+            } else {
+                Color32::from_rgb(71, 85, 105)
+            };
+            let more_hover_bg = if is_dark {
+                Color32::from_rgb(71, 85, 105)
+            } else {
+                Color32::from_rgb(226, 232, 240)
+            };
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let gap = 12.0_f32;
+                    let avail_w = (ui.available_width() - 10.0).max(300.0);
+                    let target_w = 176.0_f32;
+                    let cols = ((avail_w + gap) / (target_w + gap))
+                        .floor()
+                        .clamp(2.0, 6.0) as usize;
+                    let card_w = ((avail_w - (cols as f32 - 1.0) * gap) / cols as f32)
+                        .floor()
+                        .max(132.0);
+                    let card_pad = 8.0_f32;
+                    let preview_h = 98.0_f32;
+                    let bottom_h = 36.0_f32;
+                    let card_h = card_pad + preview_h + 8.0 + bottom_h + card_pad;
+
+                    for row in filtered.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for entry in row {
+                                let vis = classify_entry(entry);
+                                let (card_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, card_h),
+                                    egui::Sense::hover(),
                                 );
-                                if resp.clicked() {
+                                let more_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        card_rect.right() - card_pad - 26.0,
+                                        card_rect.top() + card_pad + preview_h + 8.0 + 5.0,
+                                    ),
+                                    Vec2::new(26.0, 26.0),
+                                );
+                                let card_resp = ui
+                                    .interact(
+                                        card_rect,
+                                        ui.make_persistent_id(("ps_grid_card", &entry.path)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(&entry.name);
+                                let more_resp = ui
+                                    .interact(
+                                        more_rect,
+                                        ui.make_persistent_id(("ps_grid_more", &entry.path)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Options");
+
+                                let painter = ui.painter();
+                                let is_hovered = card_resp.hovered() || more_resp.hovered();
+                                painter.rect(
+                                    card_rect,
+                                    egui::CornerRadius::same(16),
+                                    if is_hovered { card_hover } else { card_fill },
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if is_hovered {
+                                            card_stroke_hover
+                                        } else {
+                                            card_stroke_idle
+                                        },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                // Full-width rounded preview box (matching Android EntryPreviewBox)
+                                let preview_rect = egui::Rect::from_min_size(
+                                    card_rect.min + egui::vec2(card_pad, card_pad),
+                                    Vec2::new(card_w - card_pad * 2.0, preview_h),
+                                );
+                                painter.rect_filled(
+                                    preview_rect,
+                                    egui::CornerRadius::same(12),
+                                    vis.bg,
+                                );
+
+                                if entry.is_dir {
+                                    // Folders show a large centered amber folder icon with no badge pill (matches Android)
+                                    draw_entry_icon(
+                                        painter,
+                                        preview_rect.center(),
+                                        40.0,
+                                        vis.kind,
+                                        vis.fg,
+                                    );
+                                } else {
+                                    let icon_center =
+                                        egui::pos2(preview_rect.center().x, preview_rect.center().y - 10.0);
+                                    draw_entry_icon(painter, icon_center, 34.0, vis.kind, vis.fg);
+
+                                    let badge_galley = painter.layout_no_wrap(
+                                        vis.badge.clone(),
+                                        egui::FontId::proportional(10.0),
+                                        vis.fg,
+                                    );
+                                    let pill_size = badge_galley.size() + egui::vec2(12.0, 4.0);
+                                    let pill_rect = egui::Rect::from_center_size(
+                                        egui::pos2(
+                                            preview_rect.center().x,
+                                            preview_rect.center().y + 22.0,
+                                        ),
+                                        pill_size,
+                                    );
+                                    let pill_bg = Color32::from_rgba_unmultiplied(
+                                        vis.fg.r(),
+                                        vis.fg.g(),
+                                        vis.fg.b(),
+                                        36,
+                                    );
+                                    painter.rect_filled(
+                                        pill_rect,
+                                        egui::CornerRadius::same(6),
+                                        pill_bg,
+                                    );
+                                    painter.galley(
+                                        pill_rect.center() - badge_galley.size() * 0.5,
+                                        badge_galley,
+                                        vis.fg,
+                                    );
+                                }
+
+                                // Bottom row: truncated name + subtitle on left, painted 3-dot button on right
+                                let text_left = card_rect.left() + card_pad + 2.0;
+                                let text_top = preview_rect.bottom() + 8.0;
+                                let text_w = (more_rect.left() - text_left - 4.0).max(24.0);
+                                let name_rect = egui::Rect::from_min_size(
+                                    egui::pos2(text_left, text_top),
+                                    Vec2::new(text_w, 18.0),
+                                );
+                                let sub_rect = egui::Rect::from_min_size(
+                                    egui::pos2(text_left, text_top + 18.0),
+                                    Vec2::new(text_w, 16.0),
+                                );
+
+                                let mut name_job = egui::text::LayoutJob::single_section(
+                                    entry.name.clone(),
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(12.5),
+                                        color: title_color,
+                                        ..Default::default()
+                                    },
+                                );
+                                name_job.wrap = egui::text::TextWrapping {
+                                    max_width: text_w,
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let name_galley = painter.layout_job(name_job);
+                                painter.with_clip_rect(name_rect).galley(
+                                    egui::pos2(
+                                        name_rect.left(),
+                                        name_rect.center().y - name_galley.size().y * 0.5,
+                                    ),
+                                    name_galley,
+                                    title_color,
+                                );
+
+                                let sub_text = if entry.is_dir {
+                                    "Folder".to_string()
+                                } else {
+                                    format_size(entry.size)
+                                };
+                                let sub_galley = painter.layout_no_wrap(
+                                    sub_text,
+                                    egui::FontId::proportional(10.5),
+                                    sub_color,
+                                );
+                                painter.with_clip_rect(sub_rect).galley(
+                                    egui::pos2(
+                                        sub_rect.left(),
+                                        sub_rect.center().y - sub_galley.size().y * 0.5,
+                                    ),
+                                    sub_galley,
+                                    sub_color,
+                                );
+
+                                paint_more_vert(
+                                    painter,
+                                    more_rect,
+                                    more_resp.hovered(),
+                                    dot_color,
+                                    more_hover_bg,
+                                );
+
+                                if more_resp.clicked() {
+                                    self.action_entry = Some(entry.clone());
+                                } else if card_resp.clicked() {
                                     if entry.is_dir {
                                         self.refresh_dir(entry.path.clone());
                                     } else {
                                         self.action_entry = Some(entry.clone());
                                     }
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .button(RichText::new("⋮").size(16.0).strong())
-                                        .on_hover_text("Options")
-                                        .clicked()
-                                    {
-                                        self.action_entry = Some(entry.clone());
-                                    }
-                                    ui.label(
-                                        RichText::new(format_ts(entry.modified_timestamp))
-                                            .small()
-                                            .color(Color32::GRAY),
-                                    );
-                                    if !entry.is_dir {
-                                        ui.label(
-                                            RichText::new(format_size(entry.size))
-                                                .small()
-                                                .monospace()
-                                                .color(Color32::GRAY),
-                                        );
-                                    }
-                                });
-                            });
+                            }
                         });
-                    ui.add_space(4.0);
-                }
-            });
+                        ui.add_space(gap);
+                    }
+                });
+        } else {
+            let is_dark = ui.visuals().dark_mode;
+            let card_fill = if is_dark {
+                Color32::from_rgb(30, 41, 59)
+            } else {
+                Color32::WHITE
+            };
+            let card_hover = if is_dark {
+                Color32::from_rgb(51, 65, 85)
+            } else {
+                Color32::from_rgb(248, 250, 252)
+            };
+            let card_stroke_idle = if is_dark {
+                Color32::from_rgb(51, 65, 85)
+            } else {
+                Color32::from_rgb(226, 232, 240)
+            };
+            let card_stroke_hover = Color32::from_rgb(96, 165, 250);
+            let title_color = if is_dark {
+                Color32::from_rgb(241, 245, 249)
+            } else {
+                Color32::from_rgb(15, 23, 42)
+            };
+            let sub_color = if is_dark {
+                Color32::from_rgb(148, 163, 184)
+            } else {
+                Color32::from_rgb(100, 116, 139)
+            };
+            let dot_color = if is_dark {
+                Color32::from_rgb(203, 213, 225)
+            } else {
+                Color32::from_rgb(71, 85, 105)
+            };
+            let more_hover_bg = if is_dark {
+                Color32::from_rgb(71, 85, 105)
+            } else {
+                Color32::from_rgb(226, 232, 240)
+            };
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let row_w = (ui.available_width() - 8.0).max(260.0);
+                    let row_h = 62.0_f32;
+                    for entry in filtered {
+                        let vis = classify_entry(&entry);
+                        let (row_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), egui::Sense::hover());
+                        let more_rect = egui::Rect::from_min_size(
+                            egui::pos2(row_rect.right() - 10.0 - 30.0, row_rect.center().y - 15.0),
+                            Vec2::new(30.0, 30.0),
+                        );
+                        let row_resp = ui
+                            .interact(
+                                row_rect,
+                                ui.make_persistent_id(("ps_list_row", &entry.path)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&entry.name);
+                        let more_resp = ui
+                            .interact(
+                                more_rect,
+                                ui.make_persistent_id(("ps_list_more", &entry.path)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Options");
+
+                        let painter = ui.painter();
+                        let is_hovered = row_resp.hovered() || more_resp.hovered();
+                        painter.rect(
+                            row_rect,
+                            egui::CornerRadius::same(14),
+                            if is_hovered { card_hover } else { card_fill },
+                            Stroke::new(
+                                1.0_f32,
+                                if is_hovered {
+                                    card_stroke_hover
+                                } else {
+                                    card_stroke_idle
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let icon_rect = egui::Rect::from_min_size(
+                            egui::pos2(row_rect.left() + 10.0, row_rect.center().y - 22.0),
+                            Vec2::new(44.0, 44.0),
+                        );
+                        painter.rect_filled(icon_rect, egui::CornerRadius::same(12), vis.bg);
+                        draw_entry_icon(painter, icon_rect.center(), 24.0, vis.kind, vis.fg);
+
+                        let meta_text = if entry.is_dir {
+                            format_ts(entry.modified_timestamp)
+                        } else {
+                            format!("{}  •  {}", format_size(entry.size), format_ts(entry.modified_timestamp))
+                        };
+                        let meta_galley = painter.layout_no_wrap(
+                            meta_text,
+                            egui::FontId::proportional(11.5),
+                            sub_color,
+                        );
+                        let meta_right = more_rect.left() - 10.0;
+                        painter.galley(
+                            egui::pos2(
+                                meta_right - meta_galley.size().x,
+                                row_rect.center().y - meta_galley.size().y * 0.5,
+                            ),
+                            meta_galley.clone(),
+                            sub_color,
+                        );
+
+                        let text_left = icon_rect.right() + 12.0;
+                        let text_w = (meta_right - meta_galley.size().x - text_left - 12.0).max(40.0);
+                        let name_rect = egui::Rect::from_min_size(
+                            egui::pos2(text_left, row_rect.top() + 12.0),
+                            Vec2::new(text_w, 20.0),
+                        );
+                        let mut name_job = egui::text::LayoutJob::single_section(
+                            entry.name.clone(),
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(13.5),
+                                color: title_color,
+                                ..Default::default()
+                            },
+                        );
+                        name_job.wrap = egui::text::TextWrapping {
+                            max_width: text_w,
+                            max_rows: 1,
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        let name_galley = painter.layout_job(name_job);
+                        painter.with_clip_rect(name_rect).galley(
+                            egui::pos2(
+                                name_rect.left(),
+                                name_rect.center().y - name_galley.size().y * 0.5,
+                            ),
+                            name_galley,
+                            title_color,
+                        );
+
+                        let sub_text = if entry.is_dir {
+                            "Folder".to_string()
+                        } else {
+                            format_size(entry.size)
+                        };
+                        let sub_galley = painter.layout_no_wrap(
+                            sub_text,
+                            egui::FontId::proportional(11.5),
+                            sub_color,
+                        );
+                        painter.galley(
+                            egui::pos2(text_left, row_rect.top() + 33.0),
+                            sub_galley,
+                            sub_color,
+                        );
+
+                        paint_more_vert(
+                            painter,
+                            more_rect,
+                            more_resp.hovered(),
+                            dot_color,
+                            more_hover_bg,
+                        );
+
+                        if more_resp.clicked() {
+                            self.action_entry = Some(entry.clone());
+                        } else if row_resp.clicked() {
+                            if entry.is_dir {
+                                self.refresh_dir(entry.path.clone());
+                            } else {
+                                self.action_entry = Some(entry.clone());
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
         }
     }
 

@@ -319,7 +319,7 @@ private fun PhoneStreamRoot(
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
                 )
                 NavigationDrawerItem(
-                    icon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                    icon = { Icon(Icons.Rounded.SettingsInputAntenna, contentDescription = null) },
                     label = { Text("Share Device") },
                     selected = currentPage == AppPage.SHARE,
                     onClick = {
@@ -485,7 +485,7 @@ private fun HomeScreen(
                     modifier = Modifier.size(52.dp).background(Color(0xFFECFDF5), RoundedCornerShape(16.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.Share, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(28.dp))
+                    Icon(Icons.Rounded.SettingsInputAntenna, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(28.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Share Device", fontSize = 19.sp, fontWeight = FontWeight.Bold)
