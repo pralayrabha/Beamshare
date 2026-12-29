@@ -484,11 +484,17 @@ pub fn run() {
             explorer::get_file_server_status,
             explorer::start_file_server,
             explorer::stop_file_server,
+            explorer::explorer_open_all_files_access,
+            explorer::open_external_url,
             explorer::explorer_discover_devices,
             explorer::explorer_list_files,
+            explorer::explorer_disconnect,
             explorer::explorer_get_stream_token,
+            explorer::explorer_cancel_transfer,
             explorer::explorer_download_file,
             explorer::explorer_upload_files,
+            explorer::explorer_move_entry,
+            explorer::explorer_copy_entry,
             explorer::explorer_delete_entry,
         ])
         .run(tauri::generate_context!())

@@ -14,6 +14,7 @@ import {
   FileImage,
   FileVideo,
   Folder,
+  FolderInput,
   FolderOpen,
   HardDrive,
   Loader2,
@@ -22,6 +23,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  ShieldAlert,
   Smartphone,
   Square,
   Trash2,
@@ -30,23 +32,33 @@ import {
   X,
 } from "lucide-react";
 import {
-  buildStreamUrl,
+  cancelExplorerTransfer,
+  copyExplorerEntry,
   deleteExplorerEntry,
+  disconnectExplorer,
   discoverExplorerDevices,
   downloadExplorerFile,
   formatBytes,
-  getExplorerStreamToken,
+  formatEtaSeconds,
   getFileServerStatus,
   isAndroidRuntime,
   isTauriRuntime,
   listExplorerFiles,
+  moveExplorerEntry,
+  openAllFilesAccess,
   pickDownloadFolder,
   pickRawUploadPaths,
   startFileServer,
   stopFileServer,
+  subscribeExplorerProgress,
   uploadExplorerFiles,
 } from "../api/beamshare";
-import type { ExplorerDevice, FileServerStatus, RemoteFileEntry } from "../types";
+import type {
+  ExplorerDevice,
+  ExplorerProgressEvent,
+  FileServerStatus,
+  RemoteFileEntry,
+} from "../types";
 
 type TabId = "browse" | "host";
 type MediaKind = "video" | "audio" | "image";
@@ -91,6 +103,46 @@ function EntryIcon({ entry }: { entry: RemoteFileEntry }) {
   return <FileIcon className="h-5 w-5 text-blue-500" />;
 }
 
+function CircularProgress({ percent }: { percent: number | null }) {
+  const r = 42;
+  const circ = 2 * Math.PI * r;
+  const clamped = percent == null ? 25 : Math.max(0, Math.min(100, percent));
+  const offset = circ - (clamped / 100) * circ;
+  return (
+    <div className="relative flex h-28 w-28 items-center justify-center">
+      <svg
+        className={`h-28 w-28 -rotate-90 ${percent == null ? "animate-spin" : ""}`}
+        viewBox="0 0 100 100"
+      >
+        <circle
+          cx="50"
+          cy="50"
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="8"
+          className="text-slate-200 dark:text-slate-700"
+        />
+        <circle
+          cx="50"
+          cy="50"
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="8"
+          strokeLinecap="round"
+          strokeDasharray={circ}
+          strokeDashoffset={offset}
+          className="text-blue-600 transition-all duration-150 dark:text-blue-400"
+        />
+      </svg>
+      <span className="absolute font-mono text-lg font-extrabold text-slate-900 dark:text-white">
+        {percent == null ? "…" : `${Math.round(clamped)}%`}
+      </span>
+    </div>
+  );
+}
+
 export function AndroidFileAccessScreen({
   onBack,
   onNotify,
@@ -117,15 +169,21 @@ export function AndroidFileAccessScreen({
   const [filterQuery, setFilterQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [clientErr, setClientErr] = useState<string | null>(null);
-  const [streamToken, setStreamToken] = useState<string>("");
-  const [streamingEntry, setStreamingEntry] = useState<{
-    entry: RemoteFileEntry;
-    kind: MediaKind;
-    url: string;
-  } | null>(null);
+
+  // Action menu & dialogs
+  const [actionEntry, setActionEntry] = useState<RemoteFileEntry | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<RemoteFileEntry | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+  const [folderPicker, setFolderPicker] = useState<{
+    mode: "move" | "copy";
+    item: RemoteFileEntry;
+    path: string;
+    folders: RemoteFileEntry[];
+    loading: boolean;
+  } | null>(null);
+  const [opBusy, setOpBusy] = useState(false);
+
+  // Upload & Stream/Download live progress popups
+  const [activeTransfer, setActiveTransfer] = useState<ExplorerProgressEvent | null>(null);
 
   // --- Host / Share This Device state ---
   const [serverStatus, setServerStatus] = useState<FileServerStatus | null>(null);
@@ -136,6 +194,26 @@ export function AndroidFileAccessScreen({
   const [copiedField, setCopiedField] = useState<"addr" | "pin" | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
+  const activeTidRef = useRef<string | null>(null);
+
+  // Subscribe to Rust upload/download progress events
+  useEffect(() => {
+    let unsub: (() => void) | undefined;
+    subscribeExplorerProgress((ev) => {
+      if (activeTidRef.current && ev.transfer_id !== activeTidRef.current) return;
+      if (ev.done) {
+        setActiveTransfer(null);
+        activeTidRef.current = null;
+      } else {
+        setActiveTransfer(ev);
+      }
+    }).then((fn) => {
+      unsub = fn;
+    });
+    return () => {
+      if (unsub) unsub();
+    };
+  }, []);
 
   // Poll mDNS explorer devices while browsing & disconnected
   useEffect(() => {
@@ -157,7 +235,7 @@ export function AndroidFileAccessScreen({
     };
   }, [tab, connected]);
 
-  // Load host file server status on mount
+  // Load host file server status & poll every 2s so connection status hides IP/PIN live
   const loadHostStatus = useCallback(async () => {
     try {
       const s = await getFileServerStatus();
@@ -172,6 +250,8 @@ export function AndroidFileAccessScreen({
 
   useEffect(() => {
     loadHostStatus();
+    const timer = window.setInterval(loadHostStatus, 2000);
+    return () => window.clearInterval(timer);
   }, [loadHostStatus]);
 
   useEffect(() => {
@@ -202,73 +282,84 @@ export function AndroidFileAccessScreen({
     []
   );
 
-  async function handleConnect(e?: React.FormEvent, overrideHost?: string, overridePort?: number, label?: string) {
+  async function handleConnect(
+    e?: React.FormEvent,
+    overrideHost?: string,
+    overridePort?: number,
+    label?: string
+  ) {
     if (e) e.preventDefault();
     const targetHost = (overrideHost ?? host).trim();
     const targetPort = overridePort ?? parsedPort;
     const targetPin = pin.trim();
 
     if (!targetHost) {
-      setClientErr("Select a discovered phone or enter its local IP address.");
+      setClientErr("Select a discovered device or enter its local IP address.");
       return;
     }
     if (targetPin.length < 4) {
-      setClientErr("Enter the 6-digit PIN shown on the Android device.");
+      setClientErr("Enter the 6-digit PIN shown on the other device.");
       return;
     }
 
     setHost(targetHost);
     setPort(String(targetPort));
     setClientErr(null);
+    setActionEntry(null);
     setConfirmDelete(null);
-    setStreamingEntry(null);
 
     try {
       await fetchDir(targetHost, targetPort, targetPin, "");
-      const token = await getExplorerStreamToken(targetHost, targetPort, targetPin).catch(() => "");
-      setStreamToken(token);
       setConnected(true);
-      setConnectedLabel(label || `${targetHost}:${targetPort}`);
-      onNotify("Connected to Android files", `${targetHost}:${targetPort}`, "success");
+      setConnectedLabel(label || "Remote Device");
+      onNotify("Connected", "File access is ready", "success");
     } catch {
       setConnected(false);
     }
   }
 
-  function handleDisconnect() {
+  async function handleDisconnect() {
+    if (activeTidRef.current) {
+      await cancelExplorerTransfer(activeTidRef.current).catch(() => {});
+      activeTidRef.current = null;
+      setActiveTransfer(null);
+    }
+    await disconnectExplorer(host, parsedPort, pin.trim());
     setConnected(false);
     setConnectedLabel("");
     setEntries([]);
     setCurrentPath("");
-    setStreamToken("");
-    setStreamingEntry(null);
+    setActionEntry(null);
     setConfirmDelete(null);
+    setFolderPicker(null);
     setClientErr(null);
     setFilterQuery("");
   }
 
-  async function handleOpenStream(entry: RemoteFileEntry) {
-    const kind = getMediaKind(entry);
-    if (!kind) return;
-    setClientErr(null);
-    try {
-      let tok = streamToken;
-      if (!tok) {
-        tok = await getExplorerStreamToken(host, parsedPort, pin.trim());
-        setStreamToken(tok);
-      }
-      const url = buildStreamUrl(host, parsedPort, entry.path, tok);
-      setStreamingEntry({ entry, kind, url });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setClientErr(msg);
-      onNotify("Could not start stream", msg, "error");
-    }
+  async function handleCancelActiveTransfer() {
+    if (!activeTidRef.current) return;
+    await cancelExplorerTransfer(activeTidRef.current).catch(() => {});
   }
 
-  async function handleDownload(entry: RemoteFileEntry, openAfter: boolean) {
-    setDownloadingPath(entry.path);
+  async function handleStreamOrSave(entry: RemoteFileEntry, mode: "stream" | "save") {
+    setActionEntry(null);
     setClientErr(null);
+    const tid = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeTidRef.current = tid;
+    setActiveTransfer({
+      transfer_id: tid,
+      kind: "download",
+      file_name: entry.name,
+      file_index: 1,
+      total_files: 1,
+      bytes: 0,
+      total_bytes: entry.size,
+      speed_bps: 0,
+      eta_secs: null,
+      done: false,
+      cancelled: false,
+    });
+
     try {
       const saved = await downloadExplorerFile(
         host,
@@ -276,19 +367,27 @@ export function AndroidFileAccessScreen({
         pin.trim(),
         entry.path,
         entry.name,
-        openAfter
+        mode === "stream" || !isAndroid,
+        { transferId: tid, destMode: mode }
       );
-      onNotify(
-        openAfter ? "Downloaded & opened" : "File downloaded",
-        saved,
-        "success"
-      );
+      if (mode === "save") {
+        onNotify("File saved", saved, "success");
+      } else {
+        onNotify("Opened in default player", entry.name, "success");
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      setClientErr(msg);
-      onNotify("Download failed", msg, "error");
+      if (/cancel/i.test(msg)) {
+        onNotify("Cancelled", entry.name, "warning");
+      } else {
+        setClientErr(msg);
+        onNotify(mode === "stream" ? "Could not open media" : "Download failed", msg, "error");
+      }
     } finally {
-      setDownloadingPath(null);
+      if (activeTidRef.current === tid) {
+        activeTidRef.current = null;
+        setActiveTransfer(null);
+      }
     }
   }
 
@@ -297,35 +396,114 @@ export function AndroidFileAccessScreen({
     try {
       const paths = await pickRawUploadPaths();
       if (paths.length === 0) return;
-      setUploading(true);
-      const count = await uploadExplorerFiles(host, parsedPort, pin.trim(), currentPath, paths);
+
+      const tid = `ul-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      activeTidRef.current = tid;
+      setActiveTransfer({
+        transfer_id: tid,
+        kind: "upload",
+        file_name: paths.length === 1 ? paths[0].split(/[\\/]/).pop() || "File" : `${paths.length} files`,
+        file_index: 1,
+        total_files: paths.length,
+        bytes: 0,
+        total_bytes: 0,
+        speed_bps: 0,
+        eta_secs: null,
+        done: false,
+        cancelled: false,
+      });
+
+      const count = await uploadExplorerFiles(host, parsedPort, pin.trim(), currentPath, paths, tid);
       onNotify(
         "Upload complete",
-        `${count} file${count === 1 ? "" : "s"} uploaded to phone`,
+        `${count} file${count === 1 ? "" : "s"} uploaded`,
         "success"
       );
       await fetchDir(host, parsedPort, pin.trim(), currentPath);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      setClientErr(msg);
-      onNotify("Upload failed", msg, "error");
+      if (/cancel/i.test(msg)) {
+        onNotify("Upload cancelled", "Incomplete data cleaned up", "warning");
+      } else {
+        setClientErr(msg);
+        onNotify("Upload failed", msg, "error");
+      }
     } finally {
-      setUploading(false);
+      activeTidRef.current = null;
+      setActiveTransfer(null);
+    }
+  }
+
+  async function openFolderPicker(mode: "move" | "copy", item: RemoteFileEntry) {
+    setActionEntry(null);
+    setFolderPicker({ mode, item, path: currentPath, folders: [], loading: true });
+    try {
+      const list = await listExplorerFiles(host, parsedPort, pin.trim(), currentPath);
+      setFolderPicker({
+        mode,
+        item,
+        path: currentPath,
+        folders: list.filter((e) => e.is_dir && e.path !== item.path),
+        loading: false,
+      });
+    } catch (e) {
+      setFolderPicker(null);
+      setClientErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function navigateFolderPicker(nextPath: string) {
+    if (!folderPicker) return;
+    setFolderPicker({ ...folderPicker, loading: true });
+    try {
+      const list = await listExplorerFiles(host, parsedPort, pin.trim(), nextPath);
+      setFolderPicker({
+        ...folderPicker,
+        path: nextPath,
+        folders: list.filter((e) => e.is_dir && e.path !== folderPicker.item.path),
+        loading: false,
+      });
+    } catch (e) {
+      setClientErr(e instanceof Error ? e.message : String(e));
+      setFolderPicker({ ...folderPicker, loading: false });
+    }
+  }
+
+  async function confirmMoveOrCopy() {
+    if (!folderPicker) return;
+    setOpBusy(true);
+    setClientErr(null);
+    try {
+      if (folderPicker.mode === "move") {
+        await moveExplorerEntry(host, parsedPort, pin.trim(), folderPicker.item.path, folderPicker.path);
+        onNotify("Moved", `${folderPicker.item.name} → /${folderPicker.path}`, "success");
+      } else {
+        await copyExplorerEntry(host, parsedPort, pin.trim(), folderPicker.item.path, folderPicker.path);
+        onNotify("Copied", `${folderPicker.item.name} → /${folderPicker.path}`, "success");
+      }
+      setFolderPicker(null);
+      await fetchDir(host, parsedPort, pin.trim(), currentPath);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setClientErr(msg);
+      onNotify(folderPicker.mode === "move" ? "Move failed" : "Copy failed", msg, "error");
+    } finally {
+      setOpBusy(false);
     }
   }
 
   async function handleDeleteConfirmed(entry: RemoteFileEntry) {
     setConfirmDelete(null);
+    setActionEntry(null);
     setClientErr(null);
     try {
       await deleteExplorerEntry(host, parsedPort, pin.trim(), entry.path);
-      if (streamingEntry?.entry.path === entry.path) setStreamingEntry(null);
-      onNotify("Deleted", entry.name, "success");
+      onNotify("Removed", entry.name, "success");
       await fetchDir(host, parsedPort, pin.trim(), currentPath);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setClientErr(msg);
-      onNotify("Delete failed", msg, "error");
+      onNotify("Remove failed", msg, "error");
     }
   }
 
@@ -364,7 +542,7 @@ export function AndroidFileAccessScreen({
       const next = await stopFileServer();
       setServerStatus(next);
       onServerStatusChange?.(false);
-      onNotify("File server stopped", undefined, "info");
+      onNotify("Server stopped", undefined, "info");
     } catch (e) {
       setHostErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -392,6 +570,15 @@ export function AndroidFileAccessScreen({
     }));
   }, [currentPath]);
 
+  const pickerCrumbs = useMemo(() => {
+    if (!folderPicker || !folderPicker.path) return [];
+    const parts = folderPicker.path.split("/").filter(Boolean);
+    return parts.map((name, idx) => ({
+      name,
+      path: parts.slice(0, idx + 1).join("/"),
+    }));
+  }, [folderPicker]);
+
   const parentPath = breadcrumbs.length > 1 ? breadcrumbs[breadcrumbs.length - 2].path : "";
 
   const visibleEntries = useMemo(() => {
@@ -399,6 +586,11 @@ export function AndroidFileAccessScreen({
     if (!q) return entries;
     return entries.filter((e) => e.name.toLowerCase().includes(q));
   }, [entries, filterQuery]);
+
+  const progressPct =
+    activeTransfer && activeTransfer.total_bytes > 0
+      ? Math.min(100, (activeTransfer.bytes / activeTransfer.total_bytes) * 100)
+      : null;
 
   return (
     <div className="space-y-5">
@@ -449,10 +641,10 @@ export function AndroidFileAccessScreen({
             <div className="space-y-5">
               <div>
                 <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                  Android File Browser &amp; Streaming
+                  File Browser &amp; Streaming
                 </h2>
                 <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                  Browse folders, upload/download files, and stream videos, audio, or photos directly over local Wi-Fi or hotspot — no internet required.
+                  Browse folders, move/copy/remove files at high speed, upload with live progress, and load videos or images straight into your default media player — offline over Wi-Fi or hotspot.
                 </p>
               </div>
 
@@ -462,11 +654,11 @@ export function AndroidFileAccessScreen({
                 </div>
               )}
 
-              {/* Discovered phones */}
+              {/* Discovered devices */}
               <div>
                 <div className="mb-2.5 flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Nearby Phones (_phonestream._tcp)
+                    Nearby Devices (_phonestream._tcp)
                   </span>
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
                     <Radio className="h-3.5 w-3.5 animate-pulse" />
@@ -481,7 +673,7 @@ export function AndroidFileAccessScreen({
                       No file server detected yet
                     </p>
                     <p className="mt-1 max-w-sm text-[11px] text-slate-500 dark:text-slate-400">
-                      On your Android phone, open <strong>Share This Device</strong> (or the standalone Explorer app) and tap <strong>Start Sharing</strong>. You can also enter the IP manually below.
+                      Open <strong>Share This Device</strong> (or <strong>PhoneStream</strong>) on the other device and tap <strong>Start Sharing</strong>. You can also enter the IP manually below.
                     </p>
                   </div>
                 ) : (
@@ -528,7 +720,7 @@ export function AndroidFileAccessScreen({
                 <div className="grid gap-3 sm:grid-cols-3">
                   <div className="sm:col-span-2">
                     <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                      Phone IP Address
+                      Device IP Address
                     </label>
                     <input
                       type="text"
@@ -565,7 +757,7 @@ export function AndroidFileAccessScreen({
                         maxLength={12}
                         value={pin}
                         onChange={(e) => setPin(e.target.value)}
-                        placeholder="Enter PIN shown on phone"
+                        placeholder="Enter PIN shown on host device"
                         className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-4 pr-10 font-mono text-sm tracking-widest text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                       />
                       <button
@@ -595,13 +787,13 @@ export function AndroidFileAccessScreen({
                 )}
 
                 <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                  Uses PIN-authenticated local HTTP (with one-time stream tokens for video/audio scrubbing). Use only on trusted Wi-Fi or your personal mobile hotspot.
+                  Address and PIN are hidden automatically once connected. Use only on trusted Wi-Fi or your personal mobile hotspot.
                 </p>
               </form>
             </div>
           ) : (
             <div className="space-y-4">
-              {/* Connected toolbar */}
+              {/* Connected toolbar — NO address or PIN shown! */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
                 <div className="flex items-center gap-2.5">
                   <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
@@ -611,8 +803,9 @@ export function AndroidFileAccessScreen({
                     <p className="text-sm font-bold text-slate-900 dark:text-white">
                       {connectedLabel}
                     </p>
-                    <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      http://{host}:{parsedPort} · Range streaming ready
+                    <p className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      Connected
                     </p>
                   </div>
                 </div>
@@ -620,15 +813,11 @@ export function AndroidFileAccessScreen({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={uploading}
+                    disabled={Boolean(activeTransfer)}
                     onClick={handleUpload}
                     className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:opacity-60"
                   >
-                    {uploading ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="h-3.5 w-3.5" />
-                    )}
+                    <Upload className="h-3.5 w-3.5" />
                     Upload
                   </button>
                   <button
@@ -643,7 +832,7 @@ export function AndroidFileAccessScreen({
                   <button
                     type="button"
                     onClick={handleDisconnect}
-                    className="rounded-full border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-rose-500/15 dark:hover:text-rose-400"
+                    className="rounded-full bg-rose-600 px-4 py-1.5 text-xs font-bold text-white transition hover:bg-rose-700"
                   >
                     Disconnect
                   </button>
@@ -673,7 +862,7 @@ export function AndroidFileAccessScreen({
                     }`}
                   >
                     <HardDrive className="h-3.5 w-3.5" />
-                    Phone
+                    Root
                   </button>
                   {breadcrumbs.map((crumb, idx) => (
                     <div key={crumb.path} className="inline-flex items-center gap-1">
@@ -681,7 +870,7 @@ export function AndroidFileAccessScreen({
                       <button
                         type="button"
                         onClick={() => fetchDir(host, parsedPort, pin.trim(), crumb.path).catch(() => {})}
-                        className={`max-w-[140px] truncate rounded-full px-2.5 py-1 font-semibold transition ${
+                        className={`max-w-[160px] truncate rounded-full px-2.5 py-1 font-semibold transition ${
                           idx === breadcrumbs.length - 1
                             ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
                             : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -693,7 +882,7 @@ export function AndroidFileAccessScreen({
                   ))}
                 </div>
 
-                <div className="relative sm:w-44">
+                <div className="relative sm:w-48">
                   <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
@@ -715,7 +904,7 @@ export function AndroidFileAccessScreen({
               {confirmDelete && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs dark:border-rose-500/30 dark:bg-rose-500/10">
                   <span className="min-w-0 flex-1 truncate font-medium text-rose-700 dark:text-rose-300">
-                    Delete <strong>{confirmDelete.name}</strong>
+                    Remove <strong>{confirmDelete.name}</strong>
                     {confirmDelete.is_dir ? " (empty folder)" : ""}?
                   </span>
                   <div className="flex gap-2">
@@ -724,7 +913,7 @@ export function AndroidFileAccessScreen({
                       onClick={() => handleDeleteConfirmed(confirmDelete)}
                       className="rounded-full bg-rose-600 px-3 py-1 font-semibold text-white hover:bg-rose-700"
                     >
-                      Delete
+                      Remove
                     </button>
                     <button
                       type="button"
@@ -745,90 +934,58 @@ export function AndroidFileAccessScreen({
                 </div>
               ) : visibleEntries.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-10 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
-                  {filterQuery ? "No matching items in this folder." : "This folder is empty."}
+                  <p className="font-medium text-slate-700 dark:text-slate-300">
+                    {filterQuery ? "No matching items in this folder." : "No files visible in this folder."}
+                  </p>
+                  {!filterQuery && (
+                    <p className="mx-auto mt-1.5 max-w-md text-xs text-slate-400 dark:text-slate-500">
+                      If you are browsing an Android phone and folders look empty, open <strong>Share This Device</strong> on that phone and grant <strong>All files access</strong> in Android Settings.
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div className={`${isAndroid ? "max-h-[420px]" : "max-h-[60vh]"} space-y-2 overflow-y-auto pr-1`}>
-                  {visibleEntries.map((entry) => {
-                    const mediaKind = getMediaKind(entry);
-                    const isDownloading = downloadingPath === entry.path;
-                    return (
-                      <div
-                        key={entry.path}
-                        className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 transition hover:border-slate-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-slate-700"
+                  {visibleEntries.map((entry) => (
+                    <div
+                      key={entry.path}
+                      className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (entry.is_dir) {
+                            fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
+                          } else {
+                            setActionEntry(entry);
+                          }
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left"
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (entry.is_dir) {
-                              fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
-                            } else if (mediaKind) {
-                              handleOpenStream(entry);
-                            } else {
-                              handleDownload(entry, !isAndroid);
-                            }
-                          }}
-                          className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                        >
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white shadow-xs dark:bg-slate-900">
-                            <EntryIcon entry={entry} />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                              {entry.name}
-                            </p>
-                            <p className="text-xs text-slate-500 dark:text-slate-400">
-                              {entry.is_dir ? "Folder" : formatBytes(entry.size)}
-                              {entry.modified_timestamp > 0
-                                ? ` · ${formatModified(entry.modified_timestamp)}`
-                                : ""}
-                            </p>
-                          </div>
-                        </button>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          {mediaKind && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenStream(entry)}
-                              className="inline-flex items-center gap-1 rounded-full bg-violet-600 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-violet-700"
-                              title="Stream live"
-                            >
-                              <Play className="h-3 w-3 fill-current" />
-                              Stream
-                            </button>
-                          )}
-                          {!entry.is_dir && (
-                            <button
-                              type="button"
-                              disabled={isDownloading}
-                              onClick={() => handleDownload(entry, !isAndroid)}
-                              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition hover:bg-blue-50 hover:text-blue-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-blue-500/15 dark:hover:text-blue-400"
-                              title={isAndroid ? "Download" : "Download & open"}
-                              aria-label={`Download ${entry.name}`}
-                            >
-                              {isDownloading ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : isAndroid ? (
-                                <Download className="h-3.5 w-3.5" />
-                              ) : (
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDelete(entry)}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400"
-                            title="Delete"
-                            aria-label={`Delete ${entry.name}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white shadow-xs dark:bg-slate-900">
+                          <EntryIcon entry={entry} />
                         </div>
-                      </div>
-                    );
-                  })}
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                            {entry.name}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {entry.is_dir ? "Folder" : formatBytes(entry.size)}
+                            {entry.modified_timestamp > 0
+                              ? ` · ${formatModified(entry.modified_timestamp)}`
+                              : ""}
+                          </p>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActionEntry(entry)}
+                        className="shrink-0 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        Options
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -845,7 +1002,7 @@ export function AndroidFileAccessScreen({
                 Share This Device&apos;s Files
               </h2>
               <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                Let another Beamshare device or Windows File Explorer browse and stream files over local Wi-Fi or hotspot.
+                Let another Beamshare or PhoneStream device browse, stream, move, copy, upload, and manage files over local Wi-Fi or hotspot.
               </p>
             </div>
             <div
@@ -859,237 +1016,451 @@ export function AndroidFileAccessScreen({
             </div>
           </div>
 
-          <div className="space-y-4">
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                Shared Root Folder
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={hostRoot}
-                  disabled={Boolean(serverStatus?.running)}
-                  onChange={(e) => setHostRoot(e.target.value)}
-                  placeholder={isAndroid ? "/storage/emulated/0" : "Folder path"}
-                  className="min-w-0 flex-1 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-900 outline-none focus:border-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                />
-                {!isAndroid ? (
-                  <button
-                    type="button"
-                    disabled={Boolean(serverStatus?.running)}
-                    onClick={async () => {
-                      const picked = await pickDownloadFolder();
-                      if (picked) setHostRoot(picked);
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <FolderOpen className="h-4 w-4" />
-                    Browse
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={Boolean(serverStatus?.running)}
-                    onClick={() => setHostRoot("/storage/emulated/0")}
-                    className="shrink-0 rounded-2xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    Default
-                  </button>
-                )}
+          {isAndroid && serverStatus && !serverStatus.all_files_access && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-100">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <p className="font-bold">All Files Access Required</p>
+                  <p className="mt-0.5 opacity-90">
+                    Without this permission, Android hides files inside folders (making them appear empty on PC).
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => openAllFilesAccess()}
+                className="shrink-0 rounded-full bg-amber-600 px-4 py-2 font-bold text-white transition hover:bg-amber-700"
+              >
+                Open Settings
+              </button>
             </div>
+          )}
 
-            <div className="max-w-[160px]">
-              <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                Port
-              </label>
-              <input
-                type="number"
-                min={1024}
-                max={65535}
-                disabled={Boolean(serverStatus?.running)}
-                value={hostPort}
-                onChange={(e) => setHostPort(e.target.value)}
-                className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-sm text-slate-900 outline-none focus:border-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-              />
-            </div>
-
-            {hostErr && (
-              <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-                {hostErr}
+          {serverStatus?.running && serverStatus.client_connected ? (
+            /* HIDE connection address & PIN completely once connected! */
+            <div className="space-y-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-6 text-center dark:border-emerald-500/30 dark:bg-emerald-500/10">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500 text-white shadow-md shadow-emerald-500/30">
+                <Check className="h-7 w-7" />
               </div>
-            )}
-
-            {serverStatus?.running ? (
-              <div className="space-y-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-500/30 dark:bg-emerald-500/10">
-                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  Live · Advertising {serverStatus.service_type}
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                      Local Address
-                    </p>
-                    <div className="mt-1 flex items-center justify-between gap-2">
-                      <span className="truncate font-mono text-sm font-bold text-slate-900 dark:text-white">
-                        {serverStatus.ip}:{serverStatus.port}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => copyText(`${serverStatus.ip}:${serverStatus.port}`, "addr")}
-                        className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        aria-label="Copy address"
-                      >
-                        {copiedField === "addr" ? (
-                          <Check className="h-4 w-4 text-emerald-500" />
-                        ) : (
-                          <Copy className="h-4 w-4" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                      Access PIN
-                    </p>
-                    <div className="mt-1 flex items-center justify-between gap-2">
-                      <span className="font-mono text-2xl font-extrabold tracking-[0.2em] text-blue-600 dark:text-blue-400">
-                        {serverStatus.pin}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => copyText(serverStatus.pin, "pin")}
-                        className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        aria-label="Copy PIN"
-                      >
-                        {copiedField === "pin" ? (
-                          <Check className="h-4 w-4 text-emerald-500" />
-                        ) : (
-                          <Copy className="h-4 w-4" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={hostBusy}
-                    onClick={handleStopHost}
-                    className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-5 py-2.5 text-sm font-bold text-white transition hover:bg-rose-700 disabled:opacity-60"
-                  >
-                    <Square className="h-3.5 w-3.5 fill-current" />
-                    Stop Sharing
-                  </button>
-                  <button
-                    type="button"
-                    disabled={hostBusy}
-                    onClick={() => handleStartHost(true)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    New PIN
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {isAndroid
-                    ? "Requires 'All files access' permission in Android Settings to browse /storage/emulated/0."
-                    : "A random 6-digit PIN will be generated when sharing starts."}
+              <div>
+                <p className="text-lg font-bold text-emerald-900 dark:text-emerald-200">
+                  Connected — File Sharing Active
                 </p>
-                <button
-                  type="button"
-                  disabled={hostBusy}
-                  onClick={() => handleStartHost(false)}
-                  className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-6 py-3 text-sm font-bold text-white shadow-md shadow-blue-600/25 transition hover:bg-blue-700 disabled:opacity-60"
-                >
-                  {hostBusy ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Server className="h-4 w-4" />
-                  )}
-                  Start Sharing
-                </button>
+                <p className="mt-1 text-xs text-emerald-700 dark:text-emerald-300/90">
+                  Connection address and PIN are hidden for privacy while a device is connected.
+                </p>
               </div>
-            )}
-          </div>
+              <button
+                type="button"
+                disabled={hostBusy}
+                onClick={handleStopHost}
+                className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-6 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-rose-700 disabled:opacity-60"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                Stop Server
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Shared Root Folder
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={hostRoot}
+                    disabled={Boolean(serverStatus?.running)}
+                    onChange={(e) => setHostRoot(e.target.value)}
+                    placeholder={isAndroid ? "/storage/emulated/0" : "Folder path"}
+                    className="min-w-0 flex-1 rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-900 outline-none focus:border-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                  {!isAndroid ? (
+                    <button
+                      type="button"
+                      disabled={Boolean(serverStatus?.running)}
+                      onClick={async () => {
+                        const picked = await pickDownloadFolder();
+                        if (picked) setHostRoot(picked);
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                      Browse
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={Boolean(serverStatus?.running)}
+                      onClick={() => setHostRoot("/storage/emulated/0")}
+                      className="shrink-0 rounded-2xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      Default
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="max-w-[160px]">
+                <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Port
+                </label>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  disabled={Boolean(serverStatus?.running)}
+                  value={hostPort}
+                  onChange={(e) => setHostPort(e.target.value)}
+                  className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-sm text-slate-900 outline-none focus:border-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
+              </div>
+
+              {hostErr && (
+                <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                  {hostErr}
+                </div>
+              )}
+
+              {serverStatus?.running ? (
+                <div className="space-y-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                  <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    Waiting for device · {serverStatus.service_type}
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                        Local Address
+                      </p>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="truncate font-mono text-sm font-bold text-slate-900 dark:text-white">
+                          {serverStatus.ip}:{serverStatus.port}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(`${serverStatus.ip}:${serverStatus.port}`, "addr")}
+                          className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          aria-label="Copy address"
+                        >
+                          {copiedField === "addr" ? (
+                            <Check className="h-4 w-4 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                        Access PIN
+                      </p>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="font-mono text-2xl font-extrabold tracking-[0.2em] text-blue-600 dark:text-blue-400">
+                          {serverStatus.pin}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyText(serverStatus.pin, "pin")}
+                          className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          aria-label="Copy PIN"
+                        >
+                          {copiedField === "pin" ? (
+                            <Check className="h-4 w-4 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={hostBusy}
+                      onClick={handleStopHost}
+                      className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-5 py-2.5 text-sm font-bold text-white transition hover:bg-rose-700 disabled:opacity-60"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                      Stop Server
+                    </button>
+                    <button
+                      type="button"
+                      disabled={hostBusy}
+                      onClick={() => handleStartHost(true)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      New PIN
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Address and PIN hide automatically once another device connects.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={hostBusy}
+                    onClick={() => handleStartHost(false)}
+                    className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-6 py-3 text-sm font-bold text-white shadow-md shadow-blue-600/25 transition hover:bg-blue-700 disabled:opacity-60"
+                  >
+                    {hostBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Server className="h-4 w-4" />
+                    )}
+                    Start Sharing
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
 
-      {/* IN-APP MEDIA STREAMING MODAL */}
-      {streamingEntry && (
+      {/* WINDOWS FILE EXPLORER-STYLE ACTION MENU MODAL */}
+      {actionEntry && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
-          onClick={(e) => e.target === e.currentTarget && setStreamingEntry(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={(e) => e.target === e.currentTarget && setActionEntry(null)}
         >
-          <div className="w-full max-w-3xl overflow-hidden rounded-3xl border border-slate-700 bg-slate-900 text-white shadow-2xl">
-            <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-bold">{streamingEntry.entry.name}</p>
-                <p className="text-[11px] text-slate-400">
-                  Live HTTP Range stream · {formatBytes(streamingEntry.entry.size)}
+          <div className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+            <div className="mb-4 flex items-start gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-slate-100 dark:bg-slate-800">
+                <EntryIcon entry={actionEntry} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="break-all text-sm font-bold text-slate-900 dark:text-white">
+                  {actionEntry.name}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {actionEntry.is_dir ? "Folder" : formatBytes(actionEntry.size)}
+                  {actionEntry.modified_timestamp > 0
+                    ? ` · ${formatModified(actionEntry.modified_timestamp)}`
+                    : ""}
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleDownload(streamingEntry.entry, !isAndroid)}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Save
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStreamingEntry(null)}
-                  className="rounded-full p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
-                  aria-label="Close player"
-                >
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setActionEntry(null)}
+                className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Close options"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
 
-            <div className="flex max-h-[75vh] items-center justify-center bg-black p-2">
-              {streamingEntry.kind === "video" && (
-                <video
-                  key={streamingEntry.url}
-                  src={streamingEntry.url}
-                  controls
-                  autoPlay
-                  playsInline
-                  className="max-h-[70vh] w-full rounded-xl"
-                />
+            <div className="space-y-1.5">
+              {!actionEntry.is_dir && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleStreamOrSave(actionEntry, "stream")}
+                    className="flex w-full items-center gap-3 rounded-2xl bg-violet-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-violet-700"
+                  >
+                    <Play className="h-4 w-4 fill-current" />
+                    {getMediaKind(actionEntry) ? "Stream (Open in Media Player)" : "Open with Default App"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStreamOrSave(actionEntry, "save")}
+                    className="flex w-full items-center gap-3 rounded-2xl bg-slate-100 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                  >
+                    {isAndroid ? <Download className="h-4 w-4" /> : <ExternalLink className="h-4 w-4" />}
+                    Download Copy
+                  </button>
+                </>
               )}
-              {streamingEntry.kind === "audio" && (
-                <div className="flex w-full flex-col items-center gap-5 px-6 py-10">
-                  <div className="flex h-20 w-20 items-center justify-center rounded-3xl bg-pink-500/20 text-pink-400">
-                    <FileAudio className="h-10 w-10" />
-                  </div>
-                  <audio
-                    key={streamingEntry.url}
-                    src={streamingEntry.url}
-                    controls
-                    autoPlay
-                    className="w-full max-w-md"
-                  />
+              <button
+                type="button"
+                onClick={() => openFolderPicker("move", actionEntry)}
+                className="flex w-full items-center gap-3 rounded-2xl bg-slate-100 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <FolderInput className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                Move to… (Instant)
+              </button>
+              <button
+                type="button"
+                onClick={() => openFolderPicker("copy", actionEntry)}
+                className="flex w-full items-center gap-3 rounded-2xl bg-slate-100 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+              >
+                <Copy className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                Copy to… (Fast)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = actionEntry;
+                  setActionEntry(null);
+                  setConfirmDelete(target);
+                }}
+                className="flex w-full items-center gap-3 rounded-2xl bg-rose-50 px-4 py-2.5 text-sm font-semibold text-rose-600 transition hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-400 dark:hover:bg-rose-500/25"
+              >
+                <Trash2 className="h-4 w-4" />
+                Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MOVE / COPY REMOTE FOLDER PICKER MODAL */}
+      {folderPicker && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          onClick={(e) => e.target === e.currentTarget && !opBusy && setFolderPicker(null)}
+        >
+          <div className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {folderPicker.mode === "move" ? "Move" : "Copy"} &ldquo;{folderPicker.item.name}&rdquo;
+              </h3>
+              <button
+                type="button"
+                disabled={opBusy}
+                onClick={() => setFolderPicker(null)}
+                className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mb-3 flex flex-wrap items-center gap-1 text-xs">
+              <button
+                type="button"
+                onClick={() => navigateFolderPicker("")}
+                className="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Root
+              </button>
+              {pickerCrumbs.map((c) => (
+                <div key={c.path} className="inline-flex items-center gap-1">
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                  <button
+                    type="button"
+                    onClick={() => navigateFolderPicker(c.path)}
+                    className="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    {c.name}
+                  </button>
                 </div>
-              )}
-              {streamingEntry.kind === "image" && (
-                <img
-                  key={streamingEntry.url}
-                  src={streamingEntry.url}
-                  alt={streamingEntry.entry.name}
-                  className="max-h-[70vh] w-auto rounded-xl object-contain"
-                />
+              ))}
+            </div>
+
+            <div className="max-h-60 space-y-1.5 overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-2 dark:border-slate-700 dark:bg-slate-800/60">
+              {folderPicker.loading ? (
+                <div className="flex items-center justify-center py-8 text-xs text-slate-500">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Loading folders…
+                </div>
+              ) : folderPicker.folders.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-400">
+                  No subfolders here.
+                </p>
+              ) : (
+                folderPicker.folders.map((f) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => navigateFolderPicker(f.path)}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-800 transition hover:bg-white dark:text-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <Folder className="h-4 w-4 shrink-0 text-amber-500" />
+                    <span className="truncate">{f.name}</span>
+                  </button>
+                ))
               )}
             </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={opBusy}
+                onClick={() => setFolderPicker(null)}
+                className="rounded-full px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={opBusy}
+                onClick={confirmMoveOrCopy}
+                className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-5 py-2 text-xs font-bold text-white transition hover:bg-blue-700 disabled:opacity-60"
+              >
+                {opBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {folderPicker.mode === "move" ? "Move Here" : "Copy Here"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* UPLOAD / STREAM-LOADING PROGRESS POP-UP WITH CIRCULAR SPINNER, SPEED, ETA & CANCEL (X) */}
+      {activeTransfer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-3xl border border-slate-200 bg-white p-6 text-center shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+            <div className="mb-3 flex items-center justify-between gap-2 text-left">
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">
+                  {activeTransfer.kind === "upload"
+                    ? `Uploading${activeTransfer.total_files > 1 ? ` (${activeTransfer.file_index}/${activeTransfer.total_files})` : ""}…`
+                    : "Loading media…"}
+                </p>
+                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                  {activeTransfer.file_name}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelActiveTransfer}
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-50 text-rose-600 transition hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-400"
+                aria-label="Cancel transfer"
+                title="Cancel"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="my-4 flex justify-center">
+              <CircularProgress percent={progressPct} />
+            </div>
+
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+              <div
+                className={`h-full rounded-full bg-gradient-to-r from-blue-600 to-sky-400 transition-all duration-150 ${
+                  progressPct == null ? "w-1/3 animate-pulse" : ""
+                }`}
+                style={progressPct != null ? { width: `${progressPct}%` } : undefined}
+              />
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                {formatBytes(activeTransfer.bytes)}
+                {activeTransfer.total_bytes > 0 ? ` / ${formatBytes(activeTransfer.total_bytes)}` : ""}
+              </span>
+              <span>
+                {activeTransfer.speed_bps > 0 ? `${formatBytes(activeTransfer.speed_bps)}/s` : "Starting…"}
+                {formatEtaSeconds(activeTransfer.eta_secs)
+                  ? ` · ${formatEtaSeconds(activeTransfer.eta_secs)}`
+                  : ""}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCancelActiveTransfer}
+              className="mt-5 inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-5 py-2 text-xs font-bold text-rose-600 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-400"
+            >
+              <X className="h-3.5 w-3.5" />
+              Cancel
+            </button>
           </div>
         </div>
       )}

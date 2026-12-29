@@ -21,6 +21,7 @@ use crate::server::{build_router, ServerState};
 
 struct RunningServer {
     shutdown: CancellationToken,
+    state: ServerState,
     mdns: Option<ServiceDaemon>,
     thread: Option<JoinHandle<()>>,
 }
@@ -62,6 +63,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
         .map_err(|e| FileExplorerError::Server(format!("Failed to build Tokio runtime: {e}")))?;
 
     let state = ServerState::new(canonical_root, trimmed_pin);
+    let state_handle = state.clone();
     let router = build_router(state);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
@@ -77,7 +79,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
                     }
                 };
                 let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                info!("Android file explorer listening on 0.0.0.0:{bound_port}");
+                info!("PhoneStream server listening on 0.0.0.0:{bound_port}");
                 let _ = ready_tx.send(Ok(bound_port));
 
                 let serve_res = axum::serve(listener, router)
@@ -115,11 +117,21 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
     if let Ok(mut guard) = server_slot().lock() {
         *guard = Some(RunningServer {
             shutdown,
+            state: state_handle,
             mdns,
             thread: Some(thread),
         });
     }
     Ok(())
+}
+
+/// Returns whether a PIN-authenticated client is currently connected to the server.
+pub fn is_client_connected() -> bool {
+    server_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.is_client_connected()))
+        .unwrap_or(false)
 }
 
 /// Gracefully stops the running Tokio/Axum server and unregisters mDNS advertisement.
@@ -164,6 +176,19 @@ pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_startServer<
             error!("JNI startServer failed: {e}");
             JNI_FALSE
         }
+    }
+}
+
+/// JNI export: `RustServerBridge.isClientConnected(): Boolean`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_isClientConnected<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if is_client_connected() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }
 

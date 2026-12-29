@@ -22,6 +22,13 @@ pub struct FileEntry {
     pub modified_timestamp: u64,
 }
 
+/// Request body for `POST /api/move` and `POST /api/copy`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveCopyRequest {
+    pub src: String,
+    pub dest_dir: String,
+}
+
 /// Structured error payload returned by `/api/*` HTTP endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiErrorBody {

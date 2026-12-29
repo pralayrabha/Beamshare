@@ -80,3 +80,45 @@ pub fn to_relative_posix(canonical_root: &Path, abs_path: &Path) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
+
+/// Picks a non-colliding child path inside `dest_dir` (e.g. `video (1).mp4`) strictly inside `canonical_root`.
+pub fn unique_target_path(
+    canonical_root: &Path,
+    dest_dir: &Path,
+    raw_name: &str,
+) -> Result<PathBuf, FileExplorerError> {
+    let safe_name = sanitize_upload_filename(raw_name)?;
+    let candidate = dest_dir.join(&safe_name);
+    if !candidate.exists() && std::fs::symlink_metadata(&candidate).is_err() {
+        return Ok(candidate);
+    }
+
+    let p = Path::new(&safe_name);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&safe_name);
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+
+    for i in 1..10_000u32 {
+        let next_name = format!("{stem} ({i}){ext}");
+        let next = dest_dir.join(&next_name);
+        if !next.exists() && std::fs::symlink_metadata(&next).is_err() {
+            if !dest_dir.starts_with(canonical_root) {
+                return Err(FileExplorerError::InvalidPath(
+                    "Destination escapes shared storage root".into(),
+                ));
+            }
+            return Ok(next);
+        }
+    }
+
+    Err(FileExplorerError::Conflict(
+        "Too many files with the same name in destination folder".into(),
+    ))
+}

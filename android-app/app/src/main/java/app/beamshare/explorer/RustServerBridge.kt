@@ -9,5 +9,6 @@ object RustServerBridge {
     }
 
     external fun startServer(rootPath: String, pin: String, port: Int): Boolean
+    external fun isClientConnected(): Boolean
     external fun stopServer()
 }

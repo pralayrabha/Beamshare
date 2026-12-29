@@ -5122,6 +5122,7 @@ checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
 name = "windows_client"
 version = "0.1.0"
 dependencies = [
+ "android_server",
  "chrono",
  "dirs",
  "eframe",
@@ -5129,6 +5130,7 @@ dependencies = [
  "futures-util",
  "mdns-sd",
  "open",
+ "rand 0.8.8",
  "reqwest",
  "rfd",
  "shared",

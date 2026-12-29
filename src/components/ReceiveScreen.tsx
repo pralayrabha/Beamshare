@@ -86,9 +86,11 @@ export function ReceiveScreen({
                 {status.visibility_enabled ? "Ready to receive" : "Receiving mode is off"}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {status.visibility_enabled
-                  ? `Discoverable as “${status.device_name}” · ${status.local_ips[0] || "local"}:${status.transfer_port}`
-                  : "Turn on visibility so nearby senders can find this device."}
+                {activeReceive
+                  ? "Connected — file transfer in progress"
+                  : status.visibility_enabled
+                    ? `Discoverable as “${status.device_name}” · ${status.local_ips[0] || "local"}:${status.transfer_port}`
+                    : "Turn on visibility so nearby senders can find this device."}
               </p>
             </div>
           </div>
@@ -138,7 +140,7 @@ export function ReceiveScreen({
                 {req.sender_name}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {req.sender_ip} · {req.files.length} file{req.files.length === 1 ? "" : "s"} ·{" "}
+                {req.files.length} file{req.files.length === 1 ? "" : "s"} ·{" "}
                 {formatBytes(req.total_bytes)}
               </p>
             </div>
@@ -220,7 +222,7 @@ export function ReceiveScreen({
               className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-600 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-400"
             >
               <X className="h-4 w-4" />
-              Cancel
+              Disconnect
             </button>
           </div>
         </section>

@@ -406,7 +406,7 @@ export function SendScreen({
               className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-5 py-2.5 text-sm font-semibold text-rose-600 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-400"
             >
               <X className="h-4 w-4" />
-              Cancel Transfer
+              Disconnect
             </button>
           </div>
         </section>

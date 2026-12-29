@@ -1,12 +1,98 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::multipart::{Form, Part};
 use reqwest::StatusCode;
-use shared::{ApiErrorBody, FileEntry, AUTH_PIN_HEADER};
-use tokio::io::AsyncWriteExt;
+use shared::{ApiErrorBody, FileEntry, MoveCopyRequest, AUTH_PIN_HEADER};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
+
+const IO_BUF_SIZE: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct TransferProgress {
+    pub is_upload: bool,
+    pub file_name: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub eta_secs: Option<u64>,
+}
+
+fn update_progress(slot: &Arc<Mutex<Option<TransferProgress>>>, p: TransferProgress) {
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(p);
+    }
+}
+
+fn compute_speed_eta(bytes: u64, total: u64, started: Instant) -> (f64, Option<u64>) {
+    let elapsed = started.elapsed().as_secs_f64();
+    if elapsed < 0.05 || bytes == 0 {
+        return (0.0, None);
+    }
+    let speed = bytes as f64 / elapsed;
+    let eta = if total > bytes && speed > 1.0 {
+        Some(((total - bytes) as f64 / speed).ceil() as u64)
+    } else {
+        Some(0)
+    };
+    (speed, eta)
+}
+
+struct CountingStream {
+    inner: ReaderStream<tokio::fs::File>,
+    sent: u64,
+    total: u64,
+    file_name: String,
+    file_index: usize,
+    total_files: usize,
+    started: Instant,
+    last_update: Instant,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<TransferProgress>>>,
+}
+
+impl futures_util::Stream for CountingStream {
+    type Item = <ReaderStream<tokio::fs::File> as futures_util::Stream>::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Upload cancelled",
+            ))));
+        }
+        let res = Pin::new(&mut self.inner).poll_next(cx);
+        if let Poll::Ready(Some(Ok(ref chunk))) = res {
+            self.sent = self.sent.saturating_add(chunk.len() as u64);
+            if self.last_update.elapsed().as_millis() >= 80 || self.sent >= self.total {
+                let (speed_bps, eta_secs) = compute_speed_eta(self.sent, self.total, self.started);
+                self.last_update = Instant::now();
+                update_progress(
+                    &self.progress,
+                    TransferProgress {
+                        is_upload: true,
+                        file_name: self.file_name.clone(),
+                        file_index: self.file_index,
+                        total_files: self.total_files,
+                        bytes: self.sent,
+                        total_bytes: self.total,
+                        speed_bps,
+                        eta_secs,
+                    },
+                );
+            }
+        }
+        res
+    }
+}
 
 #[derive(Clone)]
 pub struct ApiClient {
@@ -52,12 +138,34 @@ impl ApiClient {
             .map_err(|e| format!("Invalid directory response: {e}"))
     }
 
-    /// Streams a file directly from the phone to `~/Downloads/BeamshareExplorer/<filename>`.
-    pub async fn download_file(&self, entry: &FileEntry) -> Result<PathBuf, String> {
-        let dl_root = dirs::download_dir()
-            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("BeamshareExplorer");
+    pub async fn disconnect(&self) {
+        let _ = self
+            .http
+            .post(format!("{}/api/disconnect", self.base_url))
+            .header(AUTH_PIN_HEADER, &self.pin)
+            .send()
+            .await;
+    }
+
+    /// Streams a file with live progress & cancellation to either cache (for streaming) or Downloads.
+    pub async fn download_file(
+        &self,
+        entry: &FileEntry,
+        is_stream: bool,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Mutex<Option<TransferProgress>>>,
+    ) -> Result<PathBuf, String> {
+        let dl_root = if is_stream {
+            dirs::cache_dir()
+                .or_else(dirs::download_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("PhoneStreamCache")
+        } else {
+            dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("PhoneStream")
+        };
         tokio::fs::create_dir_all(&dl_root)
             .await
             .map_err(|e| format!("Failed to create download folder: {e}"))?;
@@ -78,35 +186,86 @@ impl ApiClient {
             return Err(parse_api_error(resp).await);
         }
 
-        let mut file = tokio::fs::File::create(&dest)
+        let total = resp.content_length().unwrap_or(entry.size);
+        let raw_file = tokio::fs::File::create(&dest)
             .await
             .map_err(|e| format!("Failed to save file: {e}"))?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, raw_file);
         let mut stream = resp.bytes_stream();
+        let started = Instant::now();
+        let mut last_update = Instant::now();
+        let mut received = 0u64;
+
+        update_progress(
+            &progress,
+            TransferProgress {
+                is_upload: false,
+                file_name: safe_name.clone(),
+                file_index: 1,
+                total_files: 1,
+                bytes: 0,
+                total_bytes: total,
+                speed_bps: 0.0,
+                eta_secs: None,
+            },
+        );
+
         while let Some(chunk_res) = stream.next().await {
+            if cancel.load(Ordering::Relaxed) {
+                drop(writer);
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err("Cancelled".to_string());
+            }
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(e) => {
-                    drop(file);
+                    drop(writer);
                     let _ = tokio::fs::remove_file(&dest).await;
                     return Err(format!("Download stream error: {e}"));
                 }
             };
-            if let Err(e) = file.write_all(&chunk).await {
-                drop(file);
+            if let Err(e) = writer.write_all(&chunk).await {
+                drop(writer);
                 let _ = tokio::fs::remove_file(&dest).await;
                 return Err(format!("Disk write error: {e}"));
             }
+            received = received.saturating_add(chunk.len() as u64);
+            if last_update.elapsed().as_millis() >= 80 || received >= total {
+                let (speed_bps, eta_secs) = compute_speed_eta(received, total, started);
+                last_update = Instant::now();
+                update_progress(
+                    &progress,
+                    TransferProgress {
+                        is_upload: false,
+                        file_name: safe_name.clone(),
+                        file_index: 1,
+                        total_files: 1,
+                        bytes: received,
+                        total_bytes: total,
+                        speed_bps,
+                        eta_secs,
+                    },
+                );
+            }
         }
-        if let Err(e) = file.flush().await {
-            drop(file);
+        if let Err(e) = writer.flush().await {
+            drop(writer);
             let _ = tokio::fs::remove_file(&dest).await;
             return Err(format!("Disk flush error: {e}"));
         }
         Ok(dest)
     }
 
-    /// Streams a local file as a multipart upload directly from disk without buffering in RAM.
-    pub async fn upload_file(&self, target_dir_rel: &str, local_path: &Path) -> Result<FileEntry, String> {
+    /// Streams a local file as a multipart upload with live speed/ETA progress and cancellation.
+    pub async fn upload_file(
+        &self,
+        target_dir_rel: &str,
+        local_path: &Path,
+        file_index: usize,
+        total_files: usize,
+        cancel: Arc<AtomicBool>,
+        progress: Arc<Mutex<Option<TransferProgress>>>,
+    ) -> Result<FileEntry, String> {
         let filename = local_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -120,12 +279,39 @@ impl ApiClient {
             return Err(format!("'{filename}' is not a regular file"));
         }
 
+        let total = meta.len();
         let file = tokio::fs::File::open(local_path)
             .await
             .map_err(|e| format!("Cannot open '{filename}': {e}"))?;
-        let stream = ReaderStream::with_capacity(file, 1024 * 1024);
+        let started = Instant::now();
+        update_progress(
+            &progress,
+            TransferProgress {
+                is_upload: true,
+                file_name: filename.clone(),
+                file_index,
+                total_files,
+                bytes: 0,
+                total_bytes: total,
+                speed_bps: 0.0,
+                eta_secs: None,
+            },
+        );
+
+        let stream = CountingStream {
+            inner: ReaderStream::with_capacity(file, IO_BUF_SIZE),
+            sent: 0,
+            total,
+            file_name: filename.clone(),
+            file_index,
+            total_files,
+            started,
+            last_update: started,
+            cancel: cancel.clone(),
+            progress,
+        };
         let body = reqwest::Body::wrap_stream(stream);
-        let part = Part::stream_with_length(body, meta.len()).file_name(filename.clone());
+        let part = Part::stream_with_length(body, total).file_name(filename.clone());
         let form = Form::new().part("file", part);
 
         let resp = self
@@ -136,7 +322,13 @@ impl ApiClient {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| format!("Upload failed: {e}"))?;
+            .map_err(|e| {
+                if cancel.load(Ordering::Relaxed) {
+                    "Cancelled".to_string()
+                } else {
+                    format!("Upload failed: {e}")
+                }
+            })?;
 
         if !resp.status().is_success() {
             return Err(parse_api_error(resp).await);
@@ -148,6 +340,46 @@ impl ApiClient {
         items
             .pop()
             .ok_or_else(|| "Server returned empty upload result".to_string())
+    }
+
+    pub async fn move_entry(&self, src: &str, dest_dir: &str) -> Result<FileEntry, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/move", self.base_url))
+            .header(AUTH_PIN_HEADER, &self.pin)
+            .json(&MoveCopyRequest {
+                src: src.to_string(),
+                dest_dir: dest_dir.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Move failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(parse_api_error(resp).await);
+        }
+        resp.json::<FileEntry>()
+            .await
+            .map_err(|e| format!("Invalid move response: {e}"))
+    }
+
+    pub async fn copy_entry(&self, src: &str, dest_dir: &str) -> Result<FileEntry, String> {
+        let resp = self
+            .http
+            .post(format!("{}/api/copy", self.base_url))
+            .header(AUTH_PIN_HEADER, &self.pin)
+            .json(&MoveCopyRequest {
+                src: src.to_string(),
+                dest_dir: dest_dir.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Copy failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(parse_api_error(resp).await);
+        }
+        resp.json::<FileEntry>()
+            .await
+            .map_err(|e| format!("Invalid copy response: {e}"))
     }
 
     pub async fn delete_entry(&self, rel_path: &str) -> Result<(), String> {
@@ -173,7 +405,7 @@ async fn parse_api_error(resp: reqwest::Response) -> String {
         return err.message;
     }
     if status == StatusCode::UNAUTHORIZED {
-        return "Invalid PIN. Check the 6-digit PIN shown on your phone.".to_string();
+        return "Invalid PIN. Check the 6-digit PIN shown on the host device.".to_string();
     }
     format!("Server returned HTTP {status}")
 }

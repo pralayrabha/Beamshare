@@ -146,6 +146,8 @@ export interface FileServerStatus {
   pin: string;
   root_path: string;
   service_type: string;
+  client_connected: boolean;
+  all_files_access: boolean;
 }
 
 export interface ExplorerDevice {
@@ -160,4 +162,19 @@ export interface RemoteFileEntry {
   is_dir: boolean;
   size: number;
   modified_timestamp: number;
+}
+
+export interface ExplorerProgressEvent {
+  transfer_id: string;
+  kind: "upload" | "download";
+  file_name: string;
+  file_index: number;
+  total_files: number;
+  bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  eta_secs?: number | null;
+  done: boolean;
+  cancelled: boolean;
+  error?: string | null;
 }

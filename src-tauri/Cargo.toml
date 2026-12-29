@@ -16,6 +16,7 @@ android_server = { path = "../crates/android_server" }
 beamshare-core = { path = "../crates/beamshare-core" }
 futures-util = "0.3"
 mdns-sd = "0.13"
+mime_guess = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,6 +32,10 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 open = "5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 
 [profile.release]
 strip = true

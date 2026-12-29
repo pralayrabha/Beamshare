@@ -16,16 +16,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 data class ServerStatus(
     val running: Boolean = false,
     val pin: String = "",
     val port: Int = 8080,
+    val clientConnected: Boolean = false,
     val error: String? = null
 )
 
 /**
- * Foreground Service keeping the Rust Tokio/Axum HTTP + mDNS file explorer alive reliably.
+ * Foreground Service keeping the Rust Tokio/Axum HTTP + mDNS PhoneStream server alive reliably.
  */
 class FileServerService : Service() {
     companion object {
@@ -41,6 +44,8 @@ class FileServerService : Service() {
     }
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private var pollTask: ScheduledFuture<*>? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun onCreate() {
@@ -60,8 +65,8 @@ class FileServerService : Service() {
         val port = intent?.getIntExtra(EXTRA_PORT, 8080) ?: 8080
 
         val ip = NetworkUtils.getLocalIpv4()
-        startForeground(NOTIFICATION_ID, buildNotification(ip, port, pin))
-        _status.value = ServerStatus(running = false, pin = pin, port = port, error = null)
+        startForeground(NOTIFICATION_ID, buildNotification(ip, port, pin, false))
+        _status.value = ServerStatus(running = false, pin = pin, port = port, clientConnected = false, error = null)
 
         acquireMulticastLock()
         val rootPath = Environment.getExternalStorageDirectory().absolutePath
@@ -75,8 +80,10 @@ class FileServerService : Service() {
             } catch (e: Throwable) {
                 false to "Server error: ${e.message}"
             }
-            _status.value = ServerStatus(running = ok, pin = pin, port = port, error = err)
-            if (!ok) {
+            _status.value = ServerStatus(running = ok, pin = pin, port = port, clientConnected = false, error = err)
+            if (ok) {
+                startConnectionPolling(ip, port, pin)
+            } else {
                 releaseMulticastLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -86,8 +93,27 @@ class FileServerService : Service() {
         return START_STICKY
     }
 
+    private fun startConnectionPolling(ip: String, port: Int, pin: String) {
+        pollTask?.cancel(false)
+        pollTask = scheduler.scheduleAtFixedRate({
+            val cur = _status.value
+            if (!cur.running) return@scheduleAtFixedRate
+            val connected = try {
+                RustServerBridge.isClientConnected()
+            } catch (_: Throwable) {
+                false
+            }
+            if (connected != cur.clientConnected) {
+                _status.value = cur.copy(clientConnected = connected)
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.notify(NOTIFICATION_ID, buildNotification(ip, port, pin, connected))
+            }
+        }, 1, 1500, TimeUnit.MILLISECONDS)
+    }
+
     override fun onDestroy() {
         stopRustServer()
+        scheduler.shutdownNow()
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -95,13 +121,15 @@ class FileServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun stopRustServer() {
+        pollTask?.cancel(false)
+        pollTask = null
         val current = _status.value
         try {
             RustServerBridge.stopServer()
         } catch (_: Throwable) {
             // Library may not have loaded yet.
         }
-        _status.value = current.copy(running = false)
+        _status.value = current.copy(running = false, clientConnected = false)
         releaseMulticastLock()
     }
 
@@ -135,13 +163,13 @@ class FileServerService : Service() {
                 "PhoneStream",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows local IP, port, and pairing PIN while file sharing is active"
+                description = "Shows PhoneStream server status while file sharing is active"
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(ip: String, port: Int, pin: String): Notification {
+    private fun buildNotification(ip: String, port: Int, pin: String, connected: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -154,10 +182,15 @@ class FileServerService : Service() {
             Intent(this, FileServerService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val contentText = if (connected) {
+            "Connected — file sharing active"
+        } else {
+            "$ip:$port  •  PIN: $pin"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentTitle("PhoneStream Running")
-            .setContentText("$ip:$port  •  PIN: $pin")
+            .setContentText(contentText)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)

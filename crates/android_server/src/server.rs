@@ -1,6 +1,9 @@
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Query, Request, State},
@@ -11,19 +14,34 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use shared::{ApiErrorBody, FileEntry, FileExplorerError, AUTH_PIN_HEADER};
+use shared::{ApiErrorBody, FileEntry, FileExplorerError, MoveCopyRequest, AUTH_PIN_HEADER};
 use subtle::ConstantTimeEq;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tower_http::services::ServeFile;
 use uuid::Uuid;
 
-use crate::path_guard::{resolve_existing_path, resolve_upload_target, to_relative_posix};
+use crate::path_guard::{
+    resolve_existing_path, resolve_upload_target, to_relative_posix, unique_target_path,
+};
+
+const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB streaming buffer
+const UPLOAD_WRITE_BUF_SIZE: usize = 2 * 1024 * 1024; // 2 MiB buffered flash write
+const CLIENT_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone)]
 pub struct ServerState {
     pub canonical_root: Arc<PathBuf>,
     pub pin: Arc<String>,
     pub stream_token: Arc<String>,
+    pub client_connected: Arc<AtomicBool>,
+    pub last_client_ms: Arc<AtomicU64>,
 }
 
 impl ServerState {
@@ -33,7 +51,30 @@ impl ServerState {
             canonical_root: Arc::new(canonical_root),
             pin: Arc::new(pin),
             stream_token: Arc::new(token),
+            client_connected: Arc::new(AtomicBool::new(false)),
+            last_client_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn is_client_connected(&self) -> bool {
+        if !self.client_connected.load(Ordering::Relaxed) {
+            return false;
+        }
+        let last = self.last_client_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        now_ms().saturating_sub(last) < CLIENT_IDLE_TIMEOUT_MS
+    }
+
+    fn mark_connected(&self) {
+        self.last_client_ms.store(now_ms(), Ordering::Relaxed);
+        self.client_connected.store(true, Ordering::Relaxed);
+    }
+
+    fn mark_disconnected(&self) {
+        self.client_connected.store(false, Ordering::Relaxed);
+        self.last_client_ms.store(0, Ordering::Relaxed);
     }
 }
 
@@ -42,6 +83,7 @@ pub struct PathQuery {
     #[serde(default)]
     pub path: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub token: Option<String>,
 }
 
@@ -76,8 +118,8 @@ fn extract_query_token(uri_query: Option<&str>) -> Option<String> {
 }
 
 /// Constant-time `X-Auth-Pin` verification middleware protecting every `/api/*` endpoint.
-/// For `/api/download`, also permits the server's random `?token=` so HTML5 `<video>`/`<audio>`/`<img>`
-/// tags can stream with HTTP Range seeking without putting the 6-digit PIN in URLs.
+/// For `/api/download`, also permits the server's random `?token=` so media players / tags
+/// can stream with HTTP Range seeking without putting the 6-digit PIN in URLs.
 async fn auth_pin_middleware(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -90,8 +132,9 @@ async fn auth_pin_middleware(
         .map(str::trim)
         .unwrap_or("");
 
+    let path = req.uri().path();
     let pin_ok = ct_eq_str(&state.pin, supplied_pin);
-    let is_download = req.uri().path().ends_with("/download");
+    let is_download = path.ends_with("/download");
     let token_ok = is_download
         && extract_query_token(req.uri().query())
             .map(|t| ct_eq_str(&state.stream_token, &t))
@@ -101,6 +144,10 @@ async fn auth_pin_middleware(
         return error_response(FileExplorerError::Unauthorized(
             "Missing or invalid X-Auth-Pin header".into(),
         ));
+    }
+
+    if !path.ends_with("/disconnect") {
+        state.mark_connected();
     }
 
     next.run(req).await
@@ -114,6 +161,12 @@ async fn health() -> impl IntoResponse {
 /// `GET /api/stream-token` — returns the session's random streaming token (requires `X-Auth-Pin`).
 async fn get_stream_token(State(state): State<ServerState>) -> impl IntoResponse {
     Json(serde_json::json!({ "token": state.stream_token.as_str() }))
+}
+
+/// `POST /api/disconnect` — notifies host that the client disconnected cleanly.
+async fn disconnect(State(state): State<ServerState>) -> impl IntoResponse {
+    state.mark_disconnected();
+    Json(serde_json::json!({ "disconnected": true }))
 }
 
 /// `GET /api/files?path=<rel_path>` — list directory entries as JSON `Vec<FileEntry>`.
@@ -147,17 +200,23 @@ async fn list_files(
             continue;
         }
         let entry_path = item.path();
-        let Ok(meta) = item.metadata().await else {
-            continue;
+        let meta = match item.metadata().await {
+            Ok(m) => m,
+            Err(_) => match tokio::fs::metadata(&entry_path).await {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
         };
         // Skip symlinks that escape the root directory.
-        if meta.file_type().is_symlink() {
-            if let Ok(canon) = std::fs::canonicalize(&entry_path) {
-                if !canon.starts_with(state.canonical_root.as_ref()) {
+        if let Ok(sym) = tokio::fs::symlink_metadata(&entry_path).await {
+            if sym.file_type().is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(&entry_path) {
+                    if !canon.starts_with(state.canonical_root.as_ref()) {
+                        continue;
+                    }
+                } else {
                     continue;
                 }
-            } else {
-                continue;
             }
         }
         let is_dir = meta.is_dir();
@@ -212,7 +271,7 @@ async fn download_file(
 }
 
 /// `POST /api/upload?path=<rel_path>` — streams multipart file uploads directly to disk
-/// without buffering entire files in RAM.
+/// via a 2 MiB `BufWriter` without buffering entire files in RAM.
 async fn upload_files(
     State(state): State<ServerState>,
     Query(query): Query<PathQuery>,
@@ -250,7 +309,7 @@ async fn upload_files(
             .unwrap_or_else(|| state.canonical_root.as_ref())
             .join(temp_name);
 
-        let mut file = match tokio::fs::File::create(&temp_path).await {
+        let raw_file = match tokio::fs::File::create(&temp_path).await {
             Ok(f) => f,
             Err(e) => {
                 return error_response(FileExplorerError::Io(format!(
@@ -258,13 +317,14 @@ async fn upload_files(
                 )));
             }
         };
+        let mut writer = BufWriter::with_capacity(UPLOAD_WRITE_BUF_SIZE, raw_file);
 
         let mut written = 0u64;
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
-                    if let Err(e) = file.write_all(&chunk).await {
-                        drop(file);
+                    if let Err(e) = writer.write_all(&chunk).await {
+                        drop(writer);
                         let _ = tokio::fs::remove_file(&temp_path).await;
                         return error_response(FileExplorerError::Io(format!(
                             "Failed writing upload chunk: {e}"
@@ -274,7 +334,7 @@ async fn upload_files(
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    drop(file);
+                    drop(writer);
                     let _ = tokio::fs::remove_file(&temp_path).await;
                     return error_response(FileExplorerError::BadRequest(format!(
                         "Upload stream interrupted: {e}"
@@ -283,14 +343,14 @@ async fn upload_files(
             }
         }
 
-        if let Err(e) = file.flush().await {
-            drop(file);
+        if let Err(e) = writer.flush().await {
+            drop(writer);
             let _ = tokio::fs::remove_file(&temp_path).await;
             return error_response(FileExplorerError::Io(format!(
                 "Failed flushing upload file: {e}"
             )));
         }
-        drop(file);
+        drop(writer);
 
         if let Err(e) = tokio::fs::rename(&temp_path, &target_path).await {
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -308,7 +368,7 @@ async fn upload_files(
             path: to_relative_posix(&state.canonical_root, &target_path),
             is_dir: false,
             size: written,
-            modified_timestamp: std::time::SystemTime::now()
+            modified_timestamp: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
@@ -322,6 +382,204 @@ async fn upload_files(
     }
 
     (StatusCode::CREATED, Json(uploaded)).into_response()
+}
+
+fn fast_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create(dst)?;
+    let mut buf = vec![0u8; FAST_COPY_BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    writer.flush()?;
+    Ok(total)
+}
+
+fn copy_recursive_safe(root: &Path, src: &Path, dst: &Path) -> Result<u64, FileExplorerError> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| FileExplorerError::Io(format!("Failed reading source: {e}")))?;
+    if meta.file_type().is_symlink() {
+        let canon = fs::canonicalize(src)
+            .map_err(|e| FileExplorerError::InvalidPath(format!("Invalid symlink: {e}")))?;
+        if !canon.starts_with(root) {
+            return Err(FileExplorerError::InvalidPath(
+                "Refusing to copy symlink escaping shared root".into(),
+            ));
+        }
+        return copy_recursive_safe(root, &canon, dst);
+    }
+
+    if meta.is_file() {
+        let copied = fast_copy_file(src, dst)
+            .map_err(|e| FileExplorerError::Io(format!("Copy failed: {e}")))?;
+        return Ok(copied);
+    }
+
+    fs::create_dir_all(dst)
+        .map_err(|e| FileExplorerError::Io(format!("Failed creating destination folder: {e}")))?;
+    let mut total = 0u64;
+    for item in fs::read_dir(src)
+        .map_err(|e| FileExplorerError::Io(format!("Failed reading source folder: {e}")))?
+    {
+        let entry = item.map_err(|e| FileExplorerError::Io(e.to_string()))?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        total = total.saturating_add(copy_recursive_safe(root, &child_src, &child_dst)?);
+    }
+    Ok(total)
+}
+
+fn build_file_entry(root: &Path, abs: &Path) -> Result<FileEntry, FileExplorerError> {
+    let meta = fs::metadata(abs)
+        .map_err(|e| FileExplorerError::Io(format!("Failed reading entry metadata: {e}")))?;
+    let is_dir = meta.is_dir();
+    Ok(FileEntry {
+        name: abs
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: to_relative_posix(root, abs),
+        is_dir,
+        size: if is_dir { 0 } else { meta.len() },
+        modified_timestamp: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    })
+}
+
+/// `POST /api/move` — fast server-side move (instant rename when on same filesystem, 4 MiB buffered fallback).
+async fn move_entry(
+    State(state): State<ServerState>,
+    Json(body): Json<MoveCopyRequest>,
+) -> Response {
+    let src_abs = match resolve_existing_path(&state.canonical_root, &body.src) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if src_abs == *state.canonical_root {
+        return error_response(FileExplorerError::BadRequest(
+            "Cannot move the shared root directory".into(),
+        ));
+    }
+
+    let dest_dir_abs = match resolve_existing_path(&state.canonical_root, &body.dest_dir) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !dest_dir_abs.is_dir() {
+        return error_response(FileExplorerError::BadRequest(
+            "Destination path is not a directory".into(),
+        ));
+    }
+    if src_abs.is_dir() && dest_dir_abs.starts_with(&src_abs) {
+        return error_response(FileExplorerError::BadRequest(
+            "Cannot move a folder into itself or a subfolder".into(),
+        ));
+    }
+
+    if src_abs.parent() == Some(dest_dir_abs.as_path()) {
+        return match build_file_entry(&state.canonical_root, &src_abs) {
+            Ok(entry) => Json(entry).into_response(),
+            Err(e) => error_response(e),
+        };
+    }
+
+    let name = src_abs
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = match unique_target_path(&state.canonical_root, &dest_dir_abs, &name) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+
+    let root_c = state.canonical_root.clone();
+    let src_c = src_abs.clone();
+    let dst_c = target.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<FileEntry, FileExplorerError> {
+        if fs::rename(&src_c, &dst_c).is_err() {
+            copy_recursive_safe(&root_c, &src_c, &dst_c)?;
+            if src_c.is_dir() {
+                fs::remove_dir_all(&src_c)
+                    .map_err(|e| FileExplorerError::Io(format!("Failed removing source: {e}")))?;
+            } else {
+                fs::remove_file(&src_c)
+                    .map_err(|e| FileExplorerError::Io(format!("Failed removing source: {e}")))?;
+            }
+        }
+        build_file_entry(&root_c, &dst_c)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(entry)) => Json(entry).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(FileExplorerError::Server(format!("Move task failed: {e}"))),
+    }
+}
+
+/// `POST /api/copy` — fast server-side copy (4 MiB buffered I/O, supports files & recursive folders).
+async fn copy_entry(
+    State(state): State<ServerState>,
+    Json(body): Json<MoveCopyRequest>,
+) -> Response {
+    let src_abs = match resolve_existing_path(&state.canonical_root, &body.src) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if src_abs == *state.canonical_root {
+        return error_response(FileExplorerError::BadRequest(
+            "Cannot copy the shared root directory".into(),
+        ));
+    }
+
+    let dest_dir_abs = match resolve_existing_path(&state.canonical_root, &body.dest_dir) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !dest_dir_abs.is_dir() {
+        return error_response(FileExplorerError::BadRequest(
+            "Destination path is not a directory".into(),
+        ));
+    }
+    if src_abs.is_dir() && dest_dir_abs.starts_with(&src_abs) {
+        return error_response(FileExplorerError::BadRequest(
+            "Cannot copy a folder into itself or a subfolder".into(),
+        ));
+    }
+
+    let name = src_abs
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = match unique_target_path(&state.canonical_root, &dest_dir_abs, &name) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+
+    let root_c = state.canonical_root.clone();
+    let src_c = src_abs.clone();
+    let dst_c = target.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<FileEntry, FileExplorerError> {
+        copy_recursive_safe(&root_c, &src_c, &dst_c)?;
+        build_file_entry(&root_c, &dst_c)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(entry)) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(FileExplorerError::Server(format!("Copy task failed: {e}"))),
+    }
 }
 
 /// `DELETE /api/delete?path=<rel_path>` — deletes a file or an empty directory.
@@ -346,12 +604,13 @@ async fn delete_entry(
                 FileExplorerError::Conflict("Directory is not empty".into()),
             ),
             Err(e) => {
-                // On some filesystems ENOTEMPTY may report as Other; check message safely too.
                 let msg = e.to_string();
                 if msg.to_lowercase().contains("not empty") {
                     error_response(FileExplorerError::Conflict("Directory is not empty".into()))
                 } else {
-                    error_response(FileExplorerError::Io(format!("Failed to delete directory: {e}")))
+                    error_response(FileExplorerError::Io(format!(
+                        "Failed to delete directory: {e}"
+                    )))
                 }
             }
         }
@@ -367,9 +626,12 @@ async fn delete_entry(
 pub fn build_router(state: ServerState) -> Router {
     let api = Router::new()
         .route("/stream-token", get(get_stream_token))
+        .route("/disconnect", post(disconnect))
         .route("/files", get(list_files))
         .route("/download", get(download_file))
         .route("/upload", post(upload_files).layer(DefaultBodyLimit::disable()))
+        .route("/move", post(move_entry))
+        .route("/copy", post(copy_entry))
         .route("/delete", delete(delete_entry))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

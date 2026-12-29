@@ -187,3 +187,94 @@ async fn range_download_streaming_upload_and_delete_work() {
     assert_eq!(r.status(), StatusCode::OK);
     assert!(!tmp.path().join("EmptyDir").exists());
 }
+
+#[tokio::test]
+async fn move_copy_and_connection_tracking_work() {
+    let tmp = TempDir::new().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let state = ServerState::new(root, "556677".to_string());
+    let state_chk = state.clone();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+
+    assert!(!state_chk.is_client_connected());
+
+    tokio::fs::create_dir(tmp.path().join("SrcDir")).await.unwrap();
+    tokio::fs::create_dir(tmp.path().join("DestDir")).await.unwrap();
+    tokio::fs::write(tmp.path().join("SrcDir/photo.jpg"), b"JPEGDATA").await.unwrap();
+
+    let client = reqwest::Client::new();
+
+    // Auth'd call marks client connected
+    let r = client
+        .get(format!("{base}/api/files?path="))
+        .header(AUTH_PIN_HEADER, "556677")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(state_chk.is_client_connected());
+
+    // Copy file -> preserves source
+    let r = client
+        .post(format!("{base}/api/copy"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .json(&serde_json::json!({ "src": "SrcDir/photo.jpg", "dest_dir": "DestDir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let copied: FileEntry = r.json().await.unwrap();
+    assert_eq!(copied.path, "DestDir/photo.jpg");
+    assert!(tmp.path().join("SrcDir/photo.jpg").exists());
+
+    // Second copy auto-renames on collision
+    let r = client
+        .post(format!("{base}/api/copy"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .json(&serde_json::json!({ "src": "SrcDir/photo.jpg", "dest_dir": "DestDir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let copied2: FileEntry = r.json().await.unwrap();
+    assert_eq!(copied2.path, "DestDir/photo (1).jpg");
+
+    // Move file -> removes source, auto-renames since DestDir/photo.jpg exists
+    let r = client
+        .post(format!("{base}/api/move"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .json(&serde_json::json!({ "src": "SrcDir/photo.jpg", "dest_dir": "DestDir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let moved: FileEntry = r.json().await.unwrap();
+    assert_eq!(moved.path, "DestDir/photo (2).jpg");
+    assert!(!tmp.path().join("SrcDir/photo.jpg").exists());
+
+    // Moving a folder into itself -> 400
+    let r = client
+        .post(format!("{base}/api/move"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .json(&serde_json::json!({ "src": "DestDir", "dest_dir": "DestDir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit disconnect clears connected flag
+    let r = client
+        .post(format!("{base}/api/disconnect"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!state_chk.is_client_connected());
+}
