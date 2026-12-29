@@ -7,7 +7,7 @@ use crate::BeamshareError;
 
 pub const DEFAULT_TRANSFER_PORT: u16 = 47700;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 47701;
-pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
+pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB (peak cache-friendly TLS/SHA-256 speed)
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -134,10 +134,15 @@ pub struct SettingsStore {
 impl SettingsStore {
     pub fn load_or_default(config_dir: &Path) -> Self {
         let path = config_dir.join("settings.json");
-        let loaded = std::fs::read_to_string(&path)
+        let mut loaded = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
             .unwrap_or_default();
+        // Existing installs may persist legacy 64-256 KiB or cache-thrashing 4 MiB chunk sizes;
+        // normalize to the tuned 512 KiB chunk size for optimal pipelined LAN throughput.
+        if loaded.chunk_size < DEFAULT_CHUNK_SIZE || loaded.chunk_size > 2 * 1024 * 1024 {
+            loaded.chunk_size = DEFAULT_CHUNK_SIZE;
+        }
         Self {
             path: Some(path),
             current: RwLock::new(loaded),

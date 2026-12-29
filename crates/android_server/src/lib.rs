@@ -32,6 +32,35 @@ fn server_slot() -> &'static Mutex<Option<RunningServer>> {
     SERVER_HANDLE.get_or_init(|| Mutex::new(None))
 }
 
+struct TunedListener(TcpListener);
+
+impl axum::serve::Listener for TunedListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let sock = socket2::SockRef::from(&stream);
+                    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+                    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+                    return (stream, addr);
+                }
+                Err(e) => {
+                    error!("Accept error: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// Starts the Tokio multi-threaded Axum HTTP file explorer server and mDNS broadcaster.
 pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), FileExplorerError> {
     let trimmed_pin = pin.trim().to_string();
@@ -82,7 +111,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
                 info!("PhoneStream server listening on 0.0.0.0:{bound_port}");
                 let _ = ready_tx.send(Ok(bound_port));
 
-                let serve_res = axum::serve(listener, router)
+                let serve_res = axum::serve(TunedListener(listener), router)
                     .with_graceful_shutdown(async move {
                         shutdown_task.cancelled().await;
                     })
@@ -106,12 +135,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
         }
     };
 
-    let device_name = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("USER"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(detect_android_model)
-        .unwrap_or_else(|| "Android-Phone".to_string());
+    let device_name = detect_device_name();
     let mdns = register_mdns(&device_name, bound_port);
 
     if let Ok(mut guard) = server_slot().lock() {
@@ -207,17 +231,57 @@ pub fn canonicalize_root(path: &PathBuf) -> Result<PathBuf, FileExplorerError> {
         .map_err(|e| FileExplorerError::InvalidPath(format!("Invalid root: {e}")))
 }
 
-fn detect_android_model() -> Option<String> {
+/// Detects a friendly device name matching the host OS (never labels Windows/Linux PCs as Android).
+pub fn detect_device_name() -> String {
     #[cfg(target_os = "android")]
     {
-        let out = std::process::Command::new("getprop")
-            .arg("ro.product.model")
-            .output()
-            .ok()?;
-        let model = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !model.is_empty() {
-            return Some(model);
+        if let Some(model) = detect_android_model() {
+            return model;
         }
+    }
+
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(40).collect();
+            }
+        }
+    }
+
+    if let Ok(host) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(40).collect();
+        }
+    }
+
+    for var in ["USERNAME", "USER"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(40).collect();
+            }
+        }
+    }
+
+    match crate::mdns::current_platform() {
+        "windows" => "Windows-PC".to_string(),
+        "linux" => "Linux-PC".to_string(),
+        "macos" => "Mac-PC".to_string(),
+        _ => "Android-Phone".to_string(),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn detect_android_model() -> Option<String> {
+    let out = std::process::Command::new("getprop")
+        .arg("ro.product.model")
+        .output()
+        .ok()?;
+    let model = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !model.is_empty() {
+        return Some(model);
     }
     None
 }

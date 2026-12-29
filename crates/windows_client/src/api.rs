@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use shared::{ApiErrorBody, FileEntry, MoveCopyRequest, AUTH_PIN_HEADER};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
-const IO_BUF_SIZE: usize = 2 * 1024 * 1024;
+const IO_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct TransferProgress {
@@ -26,9 +26,19 @@ pub struct TransferProgress {
     pub eta_secs: Option<u64>,
 }
 
-fn update_progress(slot: &Arc<Mutex<Option<TransferProgress>>>, p: TransferProgress) {
+fn update_progress(
+    slot: &Arc<Mutex<Option<TransferProgress>>>,
+    gen_slot: &Arc<AtomicU64>,
+    my_gen: u64,
+    p: TransferProgress,
+) {
+    if gen_slot.load(Ordering::Acquire) != my_gen {
+        return;
+    }
     if let Ok(mut g) = slot.lock() {
-        *g = Some(p);
+        if gen_slot.load(Ordering::Acquire) == my_gen {
+            *g = Some(p);
+        }
     }
 }
 
@@ -57,6 +67,8 @@ struct CountingStream {
     last_update: Instant,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<TransferProgress>>>,
+    gen_slot: Arc<AtomicU64>,
+    my_gen: u64,
 }
 
 impl futures_util::Stream for CountingStream {
@@ -77,6 +89,8 @@ impl futures_util::Stream for CountingStream {
                 self.last_update = Instant::now();
                 update_progress(
                     &self.progress,
+                    &self.gen_slot,
+                    self.my_gen,
                     TransferProgress {
                         is_upload: true,
                         file_name: self.file_name.clone(),
@@ -154,6 +168,8 @@ impl ApiClient {
         is_stream: bool,
         cancel: Arc<AtomicBool>,
         progress: Arc<Mutex<Option<TransferProgress>>>,
+        gen_slot: Arc<AtomicU64>,
+        my_gen: u64,
     ) -> Result<PathBuf, String> {
         let dl_root = if is_stream {
             dirs::cache_dir()
@@ -198,6 +214,8 @@ impl ApiClient {
 
         update_progress(
             &progress,
+            &gen_slot,
+            my_gen,
             TransferProgress {
                 is_upload: false,
                 file_name: safe_name.clone(),
@@ -235,6 +253,8 @@ impl ApiClient {
                 last_update = Instant::now();
                 update_progress(
                     &progress,
+                    &gen_slot,
+                    my_gen,
                     TransferProgress {
                         is_upload: false,
                         file_name: safe_name.clone(),
@@ -257,6 +277,7 @@ impl ApiClient {
     }
 
     /// Streams a local file as a multipart upload with live speed/ETA progress and cancellation.
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_file(
         &self,
         target_dir_rel: &str,
@@ -265,6 +286,8 @@ impl ApiClient {
         total_files: usize,
         cancel: Arc<AtomicBool>,
         progress: Arc<Mutex<Option<TransferProgress>>>,
+        gen_slot: Arc<AtomicU64>,
+        my_gen: u64,
     ) -> Result<FileEntry, String> {
         let filename = local_path
             .file_name()
@@ -286,6 +309,8 @@ impl ApiClient {
         let started = Instant::now();
         update_progress(
             &progress,
+            &gen_slot,
+            my_gen,
             TransferProgress {
                 is_upload: true,
                 file_name: filename.clone(),
@@ -309,6 +334,8 @@ impl ApiClient {
             last_update: started,
             cancel: cancel.clone(),
             progress,
+            gen_slot,
+            my_gen,
         };
         let body = reqwest::Body::wrap_stream(stream);
         let part = Part::stream_with_length(body, total).file_name(filename.clone());

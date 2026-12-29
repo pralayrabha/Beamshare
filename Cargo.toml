@@ -21,3 +21,15 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.beamshare-core]
+opt-level = 3
+
+[profile.release.package.android_server]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3

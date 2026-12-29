@@ -192,12 +192,30 @@ pub(crate) fn resolve_selected_path(app: &AppHandle, raw: &str) -> Result<PathBu
         }
     }
 
+    let staging_root = staging_dir(app);
+    let item_dir = staging_root.join(Uuid::new_v4().to_string());
+
+    #[cfg(target_os = "android")]
+    let android_err = {
+        match crate::explorer::android_stage_content_uri(trimmed, &item_dir) {
+            Ok(resolved) => {
+                if !resolved.starts_with(&item_dir) {
+                    let _ = std::fs::remove_dir(&item_dir);
+                }
+                return Ok(resolved);
+            }
+            Err(e) => Some(e),
+        }
+    };
+    #[cfg(not(target_os = "android"))]
+    let android_err: Option<String> = None;
+
     let mut opts = OpenOptions::new();
     opts.read(true);
-    let mut src = app
-        .fs()
-        .open(fp, opts.clone())
-        .map_err(|e| format!("Could not open selected file: {e}"))?;
+    let mut src = app.fs().open(fp, opts.clone()).map_err(|e| match android_err {
+        Some(ref ae) => format!("Could not open selected file ({ae}; fallback: {e})"),
+        None => format!("Could not open selected file: {e}"),
+    })?;
 
     let mut header = [0u8; 32];
     let head_len = src
@@ -205,8 +223,6 @@ pub(crate) fn resolve_selected_path(app: &AppHandle, raw: &str) -> Result<PathBu
         .map_err(|e| format!("Could not read selected file: {e}"))?;
 
     let filename = filename_from_uri(trimmed, &header[..head_len]);
-    let staging_root = staging_dir(app);
-    let item_dir = staging_root.join(Uuid::new_v4().to_string());
     std::fs::create_dir_all(&item_dir)
         .map_err(|e| format!("Could not prepare temporary file area: {e}"))?;
     let dest_path = item_dir.join(&filename);

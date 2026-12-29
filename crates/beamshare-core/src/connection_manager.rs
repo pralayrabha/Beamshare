@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,7 +8,6 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use socket2::SockRef;
-use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -27,12 +27,14 @@ use crate::transfer_manager::{
     TransferState,
 };
 use crate::transfer_protocol::{
-    read_frame, recv_msg, send_msg, write_chunk_packet, ProtocolMessage, TransferFileSummary,
+    read_frame_into, recv_msg, send_msg, write_chunk_packet, ProtocolMessage, TransferFileSummary,
 };
 use crate::BeamshareError;
 
-const IN_FLIGHT_WINDOW: usize = 6;
-const TCP_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB SO_SNDBUF / SO_RCVBUF
+const IN_FLIGHT_WINDOW: usize = 32;
+const RECV_QUEUE_DEPTH: usize = 24;
+const SENDER_READ_DEPTH: usize = 6;
+const TCP_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB SO_SNDBUF / SO_RCVBUF
 
 fn tune_tcp_socket(tcp: &TcpStream) {
     let _ = tcp.set_nodelay(true);
@@ -309,10 +311,12 @@ impl ConnectionManager {
         }
 
         let (mut tls_rx, mut tls_tx) = tokio::io::split(tls);
-        let (work_tx, mut work_rx) = mpsc::channel::<RecvWork>(IN_FLIGHT_WINDOW);
+        let (work_tx, mut work_rx) = mpsc::channel::<RecvWork>(RECV_QUEUE_DEPTH);
+        let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(RECV_QUEUE_DEPTH + 2);
         let transfers_w = self.transfers.clone();
         let tid_w = transfer_id.clone();
         let cancel_w = cancel_tok.clone();
+        let free_tx_w = free_tx.clone();
 
         let session_tok_w = session_token.clone();
         let writer_task = tokio::spawn(async move {
@@ -337,15 +341,16 @@ impl ConnectionManager {
                         chunk_bytes,
                         chunk_sha256,
                     } => {
-                        let bytes_received = transfers_w
-                            .write_receive_chunk(
+                        let (bytes_received, recycled) = transfers_w
+                            .write_receive_chunk_owned(
                                 &tid_w,
                                 &file_id,
                                 chunk_index,
-                                &chunk_bytes,
+                                chunk_bytes,
                                 &chunk_sha256,
                             )
                             .await?;
+                        let _ = free_tx_w.try_send(recycled);
                         send_msg(
                             &mut tls_tx,
                             &ProtocolMessage::ChunkAck {
@@ -400,6 +405,7 @@ impl ConnectionManager {
         });
 
         let mut explicit_cancel = false;
+        let recv_chunk_cap = cfg.chunk_size;
         let read_result: Result<(), BeamshareError> = async {
             loop {
                 let msg = tokio::select! {
@@ -421,12 +427,15 @@ impl ConnectionManager {
                         if !self.pairing.verify_session_token(&tok, &transfer_id).await {
                             return Err(BeamshareError::Unauthorized("Invalid session token".into()));
                         }
-                        let chunk_bytes = tokio::select! {
+                        let mut chunk_bytes = free_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(chunk_len.max(recv_chunk_cap)));
+                        tokio::select! {
                             _ = cancel_tok.cancelled() => {
                                 explicit_cancel = true;
                                 return Err(BeamshareError::Cancelled("Cancelled by receiver".into()));
                             }
-                            b = read_frame(&mut tls_rx, Duration::from_secs(60)) => b?,
+                            r = read_frame_into(&mut tls_rx, Duration::from_secs(60), &mut chunk_bytes) => r?,
                         };
                         if chunk_bytes.len() != chunk_len {
                             return Err(BeamshareError::Protocol("Chunk size mismatch".into()));
@@ -479,6 +488,7 @@ impl ConnectionManager {
         }
         .await;
 
+        drop(free_tx);
         drop(work_tx);
         let write_result = match writer_task.await {
             Ok(r) => r,
@@ -822,7 +832,6 @@ impl ConnectionManager {
         let start = Instant::now();
         let mut bytes_sent = 0u64;
         let mut resumed_bytes = 0u64;
-        let mut buf = vec![0u8; chunk_size];
 
         let send_res: Result<(), BeamshareError> = async {
             for f in files {
@@ -838,24 +847,63 @@ impl ConnectionManager {
                 } else {
                     f.size.div_ceil(chunk_size as u64)
                 };
-                let mut file_hasher = Sha256::new();
-                let mut src_file = tokio::fs::File::open(&path)
-                    .await
-                    .map_err(|e| BeamshareError::Io(format!("open {:?}: {}", path, e)))?;
 
-                for chunk_index in 0..total_chunks {
-                    let offset = chunk_index * chunk_size as u64;
-                    let chunk_len = f.size.saturating_sub(offset).min(chunk_size as u64) as usize;
-                    let slice = &mut buf[..chunk_len];
-                    src_file
-                        .read_exact(slice)
-                        .await
-                        .map_err(|e| BeamshareError::Io(format!("read {:?}: {}", path, e)))?;
-                    file_hasher.update(&*slice);
+                // Dedicated blocking reader+hasher thread overlaps disk read + SHA-256 with TLS/TCP streaming.
+                let (chunk_tx, mut chunk_rx) =
+                    mpsc::channel::<Result<(u64, Vec<u8>), BeamshareError>>(SENDER_READ_DEPTH);
+                let (free_tx, free_rx) =
+                    mpsc::channel::<Vec<u8>>(SENDER_READ_DEPTH + 2);
+                for _ in 0..SENDER_READ_DEPTH {
+                    let _ = free_tx.try_send(Vec::with_capacity(chunk_size));
+                }
+
+                let file_size = f.size;
+                let reader_cancel = cancel_tok.clone();
+                let reader_fail = reader_failed.clone();
+                let reader_task = tokio::task::spawn_blocking(move || -> Result<String, BeamshareError> {
+                    let mut src_file = std::fs::File::open(&path)
+                        .map_err(|e| BeamshareError::Io(format!("open {:?}: {}", path, e)))?;
+                    let mut file_hasher = Sha256::new();
+                    let mut free_rx = free_rx;
+
+                    for chunk_index in 0..total_chunks {
+                        if reader_cancel.is_cancelled() || reader_fail.is_cancelled() {
+                            return Err(BeamshareError::Cancelled("Cancelled".into()));
+                        }
+                        let offset = chunk_index * chunk_size as u64;
+                        let chunk_len = file_size.saturating_sub(offset).min(chunk_size as u64) as usize;
+                        let mut buf = free_rx
+                            .blocking_recv()
+                            .unwrap_or_else(|| Vec::with_capacity(chunk_len));
+                        buf.clear();
+                        buf.resize(chunk_len, 0);
+                        src_file
+                            .read_exact(&mut buf)
+                            .map_err(|e| BeamshareError::Io(format!("read {:?}: {}", path, e)))?;
+                        file_hasher.update(&buf);
+
+                        if chunk_tx.blocking_send(Ok((chunk_index, buf))).is_err() {
+                            return Err(BeamshareError::Cancelled("Send loop closed".into()));
+                        }
+                    }
+                    Ok(hex::encode(file_hasher.finalize()))
+                });
+
+                let mut file_send_err: Option<BeamshareError> = None;
+                while let Some(item) = chunk_rx.recv().await {
+                    let (chunk_index, buf) = match item {
+                        Ok(v) => v,
+                        Err(e) => {
+                            file_send_err = Some(e);
+                            break;
+                        }
+                    };
+                    let chunk_len = buf.len();
 
                     if received_set.contains(&chunk_index) {
                         resumed_bytes += chunk_len as u64;
                         bytes_sent += chunk_len as u64;
+                        let _ = free_tx.try_send(buf);
                         continue;
                     }
 
@@ -869,15 +917,23 @@ impl ConnectionManager {
                                     reason: "Cancelled by sender".into(),
                                 },
                             ).await;
-                            return Err(BeamshareError::Cancelled("Cancelled by sender".into()));
+                            file_send_err = Some(BeamshareError::Cancelled("Cancelled by sender".into()));
+                            break;
                         }
                         _ = reader_failed.cancelled() => {
-                            return match ctrl_rx.try_recv() {
-                                Ok(Err(e)) => Err(e),
-                                _ => Err(BeamshareError::Io("Receiver disconnected during transfer".into())),
-                            };
+                            file_send_err = Some(match ctrl_rx.try_recv() {
+                                Ok(Err(e)) => e,
+                                _ => BeamshareError::Io("Receiver disconnected during transfer".into()),
+                            });
+                            break;
                         }
-                        p = sem.clone().acquire_owned() => p.map_err(|_| BeamshareError::Io("Window closed".into()))?,
+                        p = sem.clone().acquire_owned() => match p {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                file_send_err = Some(BeamshareError::Io("Window closed".into()));
+                                break;
+                            }
+                        },
                     };
                     // Permit is released asynchronously by `ack_reader` when the matching `ChunkAck` arrives.
                     permit.forget();
@@ -889,14 +945,18 @@ impl ConnectionManager {
                         chunk_len,
                         chunk_sha256: String::new(), // TLS 1.3 AEAD + full-file SHA-256 verify integrity
                     };
-                    if let Err(err) = write_chunk_packet(&mut tls_tx, &header, slice).await {
-                        if reader_failed.is_cancelled() {
-                            return match ctrl_rx.try_recv() {
-                                Ok(Err(e)) => Err(e),
-                                _ => Err(err),
-                            };
-                        }
-                        return Err(err);
+                    let write_res = write_chunk_packet(&mut tls_tx, &header, &buf).await;
+                    let _ = free_tx.try_send(buf);
+                    if let Err(err) = write_res {
+                        file_send_err = Some(if reader_failed.is_cancelled() {
+                            match ctrl_rx.try_recv() {
+                                Ok(Err(e)) => e,
+                                _ => err,
+                            }
+                        } else {
+                            err
+                        });
+                        break;
                     }
 
                     bytes_sent += chunk_len as u64;
@@ -913,8 +973,15 @@ impl ConnectionManager {
                         .await;
                 }
 
-                drop(src_file);
-                let full_sha = hex::encode(file_hasher.finalize());
+                drop(chunk_rx);
+                drop(free_tx);
+                let hash_res = reader_task
+                    .await
+                    .map_err(|e| BeamshareError::Io(format!("reader task failed: {e}")))?;
+                if let Some(err) = file_send_err {
+                    return Err(err);
+                }
+                let full_sha = hash_res?;
                 send_msg(
                     &mut tls_tx,
                     &ProtocolMessage::FileComplete {

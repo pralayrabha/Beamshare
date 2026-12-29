@@ -10,14 +10,22 @@ import {
   Eye,
   EyeOff,
   File as FileIcon,
+  FileArchive,
   FileAudio,
+  FileCode,
   FileImage,
+  FileText,
   FileVideo,
   Folder,
   FolderInput,
   FolderOpen,
   HardDrive,
+  Laptop,
+  LayoutGrid,
+  List,
   Loader2,
+  MoreVertical,
+  Package,
   Play,
   Radio,
   RefreshCw,
@@ -32,6 +40,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  buildStreamUrl,
   cancelExplorerTransfer,
   copyExplorerEntry,
   deleteExplorerEntry,
@@ -40,6 +49,7 @@ import {
   downloadExplorerFile,
   formatBytes,
   formatEtaSeconds,
+  getExplorerStreamToken,
   getFileServerStatus,
   isAndroidRuntime,
   isTauriRuntime,
@@ -58,27 +68,42 @@ import type {
   ExplorerProgressEvent,
   FileServerStatus,
   RemoteFileEntry,
+  SharedHistoryItem,
 } from "../types";
 
 type TabId = "browse" | "host";
-type MediaKind = "video" | "audio" | "image";
+type ViewMode = "grid" | "list";
+type FileCategory = "folder" | "video" | "audio" | "image" | "pdf" | "archive" | "code" | "doc" | "apk" | "other";
 
 const VIDEO_EXTS = new Set(["mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"]);
 const IMAGE_EXTS = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"]);
+const ARCHIVE_EXTS = new Set(["zip", "rar", "7z", "tar", "gz", "bz2", "xz"]);
+const CODE_EXTS = new Set(["rs", "ts", "tsx", "js", "jsx", "py", "kt", "java", "c", "cpp", "h", "go", "json", "yaml", "yml", "toml", "xml", "html", "css", "sh", "sql"]);
+const DOC_EXTS = new Set(["doc", "docx", "txt", "md", "rtf", "odt", "xls", "xlsx", "csv", "ppt", "pptx"]);
 
 function fileExt(name: string): string {
   const idx = name.lastIndexOf(".");
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
 }
 
-function getMediaKind(entry: RemoteFileEntry): MediaKind | null {
-  if (entry.is_dir) return null;
+function getFileCategory(entry: RemoteFileEntry): FileCategory {
+  if (entry.is_dir) return "folder";
   const ext = fileExt(entry.name);
   if (VIDEO_EXTS.has(ext)) return "video";
   if (AUDIO_EXTS.has(ext)) return "audio";
   if (IMAGE_EXTS.has(ext)) return "image";
-  return null;
+  if (ext === "pdf") return "pdf";
+  if (ext === "apk") return "apk";
+  if (ARCHIVE_EXTS.has(ext)) return "archive";
+  if (CODE_EXTS.has(ext)) return "code";
+  if (DOC_EXTS.has(ext)) return "doc";
+  return "other";
+}
+
+function isMediaKind(entry: RemoteFileEntry): boolean {
+  const c = getFileCategory(entry);
+  return c === "video" || c === "audio" || c === "image";
 }
 
 function formatModified(ts: number): string {
@@ -94,13 +119,144 @@ function formatModified(ts: number): string {
   }
 }
 
-function EntryIcon({ entry }: { entry: RemoteFileEntry }) {
-  if (entry.is_dir) return <Folder className="h-5 w-5 text-amber-500" />;
-  const kind = getMediaKind(entry);
-  if (kind === "video") return <FileVideo className="h-5 w-5 text-violet-500" />;
-  if (kind === "audio") return <FileAudio className="h-5 w-5 text-pink-500" />;
-  if (kind === "image") return <FileImage className="h-5 w-5 text-emerald-500" />;
-  return <FileIcon className="h-5 w-5 text-blue-500" />;
+function DeviceKindIcon({ platform, className = "h-5 w-5" }: { platform?: string; className?: string }) {
+  const p = (platform || "").toLowerCase();
+  if (p.includes("windows") || p.includes("linux") || p.includes("mac")) {
+    return <Laptop className={className} />;
+  }
+  return <Smartphone className={className} />;
+}
+
+function EntryIcon({ entry, className = "h-5 w-5" }: { entry: RemoteFileEntry; className?: string }) {
+  const cat = getFileCategory(entry);
+  if (cat === "folder") return <Folder className={`${className} text-amber-500`} />;
+  if (cat === "video") return <FileVideo className={`${className} text-violet-500`} />;
+  if (cat === "audio") return <FileAudio className={`${className} text-pink-500`} />;
+  if (cat === "image") return <FileImage className={`${className} text-emerald-500`} />;
+  if (cat === "pdf") return <FileText className={`${className} text-rose-500`} />;
+  if (cat === "apk") return <Package className={`${className} text-emerald-600`} />;
+  if (cat === "archive") return <FileArchive className={`${className} text-orange-500`} />;
+  if (cat === "code") return <FileCode className={`${className} text-indigo-500`} />;
+  if (cat === "doc") return <FileText className={`${className} text-sky-500`} />;
+  return <FileIcon className={`${className} text-blue-500`} />;
+}
+
+function categoryStyle(cat: FileCategory): { bg: string; badge: string; label: string } {
+  switch (cat) {
+    case "folder":
+      return { bg: "bg-amber-50 dark:bg-amber-500/15", badge: "bg-amber-100 text-amber-700 dark:bg-amber-500/25 dark:text-amber-300", label: "FOLDER" };
+    case "video":
+      return { bg: "bg-violet-50 dark:bg-violet-500/15", badge: "bg-violet-600 text-white", label: "VIDEO" };
+    case "audio":
+      return { bg: "bg-pink-50 dark:bg-pink-500/15", badge: "bg-pink-100 text-pink-700 dark:bg-pink-500/25 dark:text-pink-300", label: "AUDIO" };
+    case "image":
+      return { bg: "bg-emerald-50 dark:bg-emerald-500/15", badge: "bg-emerald-600 text-white", label: "IMAGE" };
+    case "pdf":
+      return { bg: "bg-rose-50 dark:bg-rose-500/15", badge: "bg-rose-600 text-white", label: "PDF" };
+    case "apk":
+      return { bg: "bg-emerald-50 dark:bg-emerald-500/15", badge: "bg-emerald-600 text-white", label: "APK" };
+    case "archive":
+      return { bg: "bg-orange-50 dark:bg-orange-500/15", badge: "bg-orange-100 text-orange-700 dark:bg-orange-500/25 dark:text-orange-300", label: "ZIP" };
+    case "code":
+      return { bg: "bg-indigo-50 dark:bg-indigo-500/15", badge: "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-300", label: "CODE" };
+    case "doc":
+      return { bg: "bg-sky-50 dark:bg-sky-500/15", badge: "bg-sky-100 text-sky-700 dark:bg-sky-500/25 dark:text-sky-300", label: "DOC" };
+    default:
+      return { bg: "bg-slate-100 dark:bg-slate-800", badge: "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200", label: "FILE" };
+  }
+}
+
+function FilePreviewThumb({
+  entry,
+  host,
+  port,
+  streamToken,
+  large = false,
+}: {
+  entry: RemoteFileEntry;
+  host: string;
+  port: number;
+  streamToken: string;
+  large?: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+  const cat = getFileCategory(entry);
+  const ext = fileExt(entry.name).toUpperCase().slice(0, 6);
+  const st = categoryStyle(cat);
+  const canStreamPreview =
+    isTauriRuntime() && streamToken.length > 0 && (cat === "image" || cat === "video");
+  const url = canStreamPreview ? buildStreamUrl(host, port, entry.path, streamToken) : "";
+
+  if (cat === "image" && canStreamPreview && !failed) {
+    return (
+      <div
+        className={`relative overflow-hidden ${st.bg} ${
+          large ? "h-28 w-full rounded-xl" : "h-11 w-11 shrink-0 rounded-xl"
+        }`}
+      >
+        <img
+          src={url}
+          alt={entry.name}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          className="h-full w-full object-cover"
+        />
+        {large && (
+          <span className="absolute bottom-1.5 left-1.5 rounded-md bg-slate-900/70 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-white">
+            {ext || "IMG"}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (cat === "video" && canStreamPreview && !failed) {
+    return (
+      <div
+        className={`relative overflow-hidden bg-slate-900 ${
+          large ? "h-28 w-full rounded-xl" : "h-11 w-11 shrink-0 rounded-xl"
+        }`}
+      >
+        <video
+          src={`${url}#t=0.5`}
+          preload="metadata"
+          muted
+          playsInline
+          onError={() => setFailed(true)}
+          className="h-full w-full object-cover opacity-90"
+        />
+        <div className="absolute inset-0 flex items-center justify-center bg-black/20">
+          <div
+            className={`flex items-center justify-center rounded-full bg-white/90 text-violet-700 shadow ${
+              large ? "h-9 w-9" : "h-5 w-5"
+            }`}
+          >
+            <Play className={large ? "h-4 w-4 fill-current pl-0.5" : "h-2.5 w-2.5 fill-current"} />
+          </div>
+        </div>
+        {large && (
+          <span className="absolute bottom-1.5 left-1.5 rounded-md bg-violet-600/90 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-white">
+            {ext || "VIDEO"}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`relative flex flex-col items-center justify-center gap-1.5 ${st.bg} ${
+        large ? "h-28 w-full rounded-xl" : "h-11 w-11 shrink-0 rounded-xl"
+      }`}
+    >
+      <EntryIcon entry={entry} className={large ? "h-9 w-9" : "h-5 w-5"} />
+      {large && !entry.is_dir && (
+        <span className={`rounded-md px-1.5 py-0.5 text-[9px] font-bold tracking-wider ${st.badge}`}>
+          {ext || st.label}
+        </span>
+      )}
+    </div>
+  );
 }
 
 function CircularProgress({ percent }: { percent: number | null }) {
@@ -147,13 +303,16 @@ export function AndroidFileAccessScreen({
   onBack,
   onNotify,
   onServerStatusChange,
+  onRecordHistory,
 }: {
   onBack: () => void;
   onNotify: (title: string, body?: string, level?: "info" | "success" | "warning" | "error") => void;
   onServerStatusChange?: (running: boolean) => void;
+  onRecordHistory?: (entries: Omit<SharedHistoryItem, "id" | "completed_at_ms">[]) => void;
 }) {
   const isAndroid = isAndroidRuntime();
   const [tab, setTab] = useState<TabId>("browse");
+  const [viewMode, setViewMode] = useState<ViewMode>("grid");
 
   // --- Client / Browser & Stream state ---
   const [devices, setDevices] = useState<ExplorerDevice[]>([]);
@@ -164,6 +323,8 @@ export function AndroidFileAccessScreen({
 
   const [connected, setConnected] = useState(false);
   const [connectedLabel, setConnectedLabel] = useState("");
+  const [connectedPlatform, setConnectedPlatform] = useState("");
+  const [streamToken, setStreamToken] = useState("");
   const [currentPath, setCurrentPath] = useState("");
   const [entries, setEntries] = useState<RemoteFileEntry[]>([]);
   const [filterQuery, setFilterQuery] = useState("");
@@ -195,25 +356,38 @@ export function AndroidFileAccessScreen({
 
   const copyTimerRef = useRef<number | null>(null);
   const activeTidRef = useRef<string | null>(null);
+  const closedTidsRef = useRef<Set<string>>(new Set());
 
-  // Subscribe to Rust upload/download progress events
+  const markTidClosed = useCallback((tid: string) => {
+    closedTidsRef.current.add(tid);
+    if (closedTidsRef.current.size > 60) {
+      const first = closedTidsRef.current.values().next().value;
+      if (first) closedTidsRef.current.delete(first);
+    }
+    if (activeTidRef.current === tid) {
+      activeTidRef.current = null;
+    }
+    setActiveTransfer((prev) => (prev && prev.transfer_id === tid ? null : prev));
+  }, []);
+
+  // Subscribe to Rust upload/download progress events (never resurrect closed/cancelled popups)
   useEffect(() => {
     let unsub: (() => void) | undefined;
     subscribeExplorerProgress((ev) => {
-      if (activeTidRef.current && ev.transfer_id !== activeTidRef.current) return;
+      if (closedTidsRef.current.has(ev.transfer_id)) return;
       if (ev.done) {
-        setActiveTransfer(null);
-        activeTidRef.current = null;
-      } else {
-        setActiveTransfer(ev);
+        markTidClosed(ev.transfer_id);
+        return;
       }
+      if (activeTidRef.current !== ev.transfer_id) return;
+      setActiveTransfer(ev);
     }).then((fn) => {
       unsub = fn;
     });
     return () => {
       if (unsub) unsub();
     };
-  }, []);
+  }, [markTidClosed]);
 
   // Poll mDNS explorer devices while browsing & disconnected
   useEffect(() => {
@@ -286,7 +460,8 @@ export function AndroidFileAccessScreen({
     e?: React.FormEvent,
     overrideHost?: string,
     overridePort?: number,
-    label?: string
+    label?: string,
+    platform?: string
   ) {
     if (e) e.preventDefault();
     const targetHost = (overrideHost ?? host).trim();
@@ -312,6 +487,11 @@ export function AndroidFileAccessScreen({
       await fetchDir(targetHost, targetPort, targetPin, "");
       setConnected(true);
       setConnectedLabel(label || "Remote Device");
+      setConnectedPlatform(platform || "");
+      // Fetch session token so folder image/video thumbnails load cleanly without PIN in URLs.
+      getExplorerStreamToken(targetHost, targetPort, targetPin)
+        .then((tok) => setStreamToken(tok))
+        .catch(() => setStreamToken(""));
       onNotify("Connected", "File access is ready", "success");
     } catch {
       setConnected(false);
@@ -319,14 +499,16 @@ export function AndroidFileAccessScreen({
   }
 
   async function handleDisconnect() {
-    if (activeTidRef.current) {
-      await cancelExplorerTransfer(activeTidRef.current).catch(() => {});
-      activeTidRef.current = null;
-      setActiveTransfer(null);
+    const tid = activeTidRef.current || activeTransfer?.transfer_id;
+    if (tid) {
+      markTidClosed(tid);
+      await cancelExplorerTransfer(tid).catch(() => {});
     }
     await disconnectExplorer(host, parsedPort, pin.trim());
     setConnected(false);
     setConnectedLabel("");
+    setConnectedPlatform("");
+    setStreamToken("");
     setEntries([]);
     setCurrentPath("");
     setActionEntry(null);
@@ -337,8 +519,15 @@ export function AndroidFileAccessScreen({
   }
 
   async function handleCancelActiveTransfer() {
-    if (!activeTidRef.current) return;
-    await cancelExplorerTransfer(activeTidRef.current).catch(() => {});
+    const tid = activeTidRef.current || activeTransfer?.transfer_id;
+    // Always dismiss the popup immediately so manual Cancel/X can never get stuck.
+    if (tid) {
+      markTidClosed(tid);
+      await cancelExplorerTransfer(tid).catch(() => {});
+    } else {
+      activeTidRef.current = null;
+      setActiveTransfer(null);
+    }
   }
 
   async function handleStreamOrSave(entry: RemoteFileEntry, mode: "stream" | "save") {
@@ -370,12 +559,25 @@ export function AndroidFileAccessScreen({
         mode === "stream" || !isAndroid,
         { transferId: tid, destMode: mode }
       );
+      markTidClosed(tid);
+      onRecordHistory?.([
+        {
+          transfer_id: tid,
+          direction: mode === "stream" ? "stream" : "download",
+          peer_name: connectedLabel || "Remote Device",
+          file_name: entry.name,
+          size: entry.size,
+          sha256_verified: false,
+          saved_path: saved,
+        },
+      ]);
       if (mode === "save") {
         onNotify("File saved", saved, "success");
       } else {
         onNotify("Opened in default player", entry.name, "success");
       }
     } catch (e) {
+      markTidClosed(tid);
       const msg = e instanceof Error ? e.message : String(e);
       if (/cancel/i.test(msg)) {
         onNotify("Cancelled", entry.name, "warning");
@@ -384,20 +586,18 @@ export function AndroidFileAccessScreen({
         onNotify(mode === "stream" ? "Could not open media" : "Download failed", msg, "error");
       }
     } finally {
-      if (activeTidRef.current === tid) {
-        activeTidRef.current = null;
-        setActiveTransfer(null);
-      }
+      markTidClosed(tid);
     }
   }
 
   async function handleUpload() {
     setClientErr(null);
+    let tid = "";
     try {
       const paths = await pickRawUploadPaths();
       if (paths.length === 0) return;
 
-      const tid = `ul-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      tid = `ul-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       activeTidRef.current = tid;
       setActiveTransfer({
         transfer_id: tid,
@@ -413,14 +613,36 @@ export function AndroidFileAccessScreen({
         cancelled: false,
       });
 
-      const count = await uploadExplorerFiles(host, parsedPort, pin.trim(), currentPath, paths, tid);
+      const uploadedFiles = await uploadExplorerFiles(
+        host,
+        parsedPort,
+        pin.trim(),
+        currentPath,
+        paths,
+        tid
+      );
+      markTidClosed(tid);
+      if (uploadedFiles.length > 0) {
+        onRecordHistory?.(
+          uploadedFiles.map((f) => ({
+            transfer_id: tid,
+            direction: "upload" as const,
+            peer_name: connectedLabel || "Remote Device",
+            file_name: f.name,
+            size: f.size,
+            sha256_verified: false,
+            saved_path: currentPath ? `/${currentPath}` : "/",
+          }))
+        );
+      }
       onNotify(
         "Upload complete",
-        `${count} file${count === 1 ? "" : "s"} uploaded`,
+        `${uploadedFiles.length} file${uploadedFiles.length === 1 ? "" : "s"} uploaded`,
         "success"
       );
       await fetchDir(host, parsedPort, pin.trim(), currentPath);
     } catch (e) {
+      if (tid) markTidClosed(tid);
       const msg = e instanceof Error ? e.message : String(e);
       if (/cancel/i.test(msg)) {
         onNotify("Upload cancelled", "Incomplete data cleaned up", "warning");
@@ -429,8 +651,12 @@ export function AndroidFileAccessScreen({
         onNotify("Upload failed", msg, "error");
       }
     } finally {
-      activeTidRef.current = null;
-      setActiveTransfer(null);
+      if (tid) {
+        markTidClosed(tid);
+      } else {
+        activeTidRef.current = null;
+        setActiveTransfer(null);
+      }
     }
   }
 
@@ -473,14 +699,26 @@ export function AndroidFileAccessScreen({
     if (!folderPicker) return;
     setOpBusy(true);
     setClientErr(null);
+    const destDisplay = folderPicker.path ? `/${folderPicker.path}` : "/";
     try {
       if (folderPicker.mode === "move") {
         await moveExplorerEntry(host, parsedPort, pin.trim(), folderPicker.item.path, folderPicker.path);
-        onNotify("Moved", `${folderPicker.item.name} → /${folderPicker.path}`, "success");
+        onNotify("Moved", `${folderPicker.item.name} → ${destDisplay}`, "success");
       } else {
         await copyExplorerEntry(host, parsedPort, pin.trim(), folderPicker.item.path, folderPicker.path);
-        onNotify("Copied", `${folderPicker.item.name} → /${folderPicker.path}`, "success");
+        onNotify("Copied", `${folderPicker.item.name} → ${destDisplay}`, "success");
       }
+      onRecordHistory?.([
+        {
+          transfer_id: `${folderPicker.mode}-${Date.now()}`,
+          direction: folderPicker.mode,
+          peer_name: connectedLabel || "Remote Device",
+          file_name: folderPicker.item.name,
+          size: folderPicker.item.is_dir ? 0 : folderPicker.item.size,
+          sha256_verified: false,
+          saved_path: destDisplay,
+        },
+      ]);
       setFolderPicker(null);
       await fetchDir(host, parsedPort, pin.trim(), currentPath);
     } catch (e) {
@@ -688,7 +926,7 @@ export function AndroidFileAccessScreen({
                             setHost(dev.host);
                             setPort(String(dev.port));
                             if (pin.trim().length >= 4) {
-                              handleConnect(undefined, dev.host, dev.port, dev.name);
+                              handleConnect(undefined, dev.host, dev.port, dev.name, dev.platform);
                             }
                           }}
                           className={`flex items-center gap-3 rounded-2xl border p-3.5 text-left transition ${
@@ -698,7 +936,7 @@ export function AndroidFileAccessScreen({
                           }`}
                         >
                           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-blue-600 shadow-xs dark:bg-slate-900 dark:text-blue-400">
-                            <Smartphone className="h-5 w-5" />
+                            <DeviceKindIcon platform={dev.platform} />
                           </div>
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
@@ -797,7 +1035,7 @@ export function AndroidFileAccessScreen({
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
                 <div className="flex items-center gap-2.5">
                   <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
-                    <Smartphone className="h-4 w-4" />
+                    <DeviceKindIcon platform={connectedPlatform} className="h-4 w-4" />
                   </div>
                   <div>
                     <p className="text-sm font-bold text-slate-900 dark:text-white">
@@ -811,6 +1049,34 @@ export function AndroidFileAccessScreen({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-full border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("grid")}
+                      className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition ${
+                        viewMode === "grid"
+                          ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white"
+                          : "text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                      }`}
+                      aria-label="Preview grid view"
+                      title="Grid previews"
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("list")}
+                      className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition ${
+                        viewMode === "list"
+                          ? "bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white"
+                          : "text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                      }`}
+                      aria-label="List view"
+                      title="List view"
+                    >
+                      <List className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                   <button
                     type="button"
                     disabled={Boolean(activeTransfer)}
@@ -926,7 +1192,7 @@ export function AndroidFileAccessScreen({
                 </div>
               )}
 
-              {/* Entries list */}
+              {/* Entries Grid (with visual previews) or List */}
               {busy && entries.length === 0 ? (
                 <div className="flex items-center justify-center py-12 text-slate-500">
                   <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -943,12 +1209,77 @@ export function AndroidFileAccessScreen({
                     </p>
                   )}
                 </div>
-              ) : (
-                <div className={`${isAndroid ? "max-h-[420px]" : "max-h-[60vh]"} space-y-2 overflow-y-auto pr-1`}>
+              ) : viewMode === "grid" ? (
+                <div
+                  className={`${
+                    isAndroid
+                      ? "max-h-[460px] grid-cols-2"
+                      : "max-h-[62vh] grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5"
+                  } grid gap-3 overflow-y-auto pr-1`}
+                >
                   {visibleEntries.map((entry) => (
                     <div
                       key={entry.path}
-                      className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
+                      className="group relative flex flex-col rounded-2xl border border-slate-200/80 bg-slate-50 p-2.5 transition hover:border-blue-300 hover:bg-white dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40 dark:hover:bg-slate-800"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (entry.is_dir) {
+                            fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
+                          } else {
+                            setActionEntry(entry);
+                          }
+                        }}
+                        className="w-full text-left"
+                      >
+                        <FilePreviewThumb
+                          entry={entry}
+                          host={host}
+                          port={parsedPort}
+                          streamToken={streamToken}
+                          large
+                        />
+                      </button>
+
+                      <div className="mt-2 flex items-start justify-between gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (entry.is_dir) {
+                              fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
+                            } else {
+                              setActionEntry(entry);
+                            }
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                            {entry.name}
+                          </p>
+                          <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                            {entry.is_dir ? "Folder" : formatBytes(entry.size)}
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActionEntry(entry)}
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
+                          aria-label={`Options for ${entry.name}`}
+                          title="Options"
+                        >
+                          <MoreVertical className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className={`${isAndroid ? "max-h-[460px]" : "max-h-[62vh]"} space-y-2 overflow-y-auto pr-1`}>
+                  {visibleEntries.map((entry) => (
+                    <div
+                      key={entry.path}
+                      className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-2.5 transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
                     >
                       <button
                         type="button"
@@ -961,9 +1292,12 @@ export function AndroidFileAccessScreen({
                         }}
                         className="flex min-w-0 flex-1 items-center gap-3 text-left"
                       >
-                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white shadow-xs dark:bg-slate-900">
-                          <EntryIcon entry={entry} />
-                        </div>
+                        <FilePreviewThumb
+                          entry={entry}
+                          host={host}
+                          port={parsedPort}
+                          streamToken={streamToken}
+                        />
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                             {entry.name}
@@ -980,9 +1314,11 @@ export function AndroidFileAccessScreen({
                       <button
                         type="button"
                         onClick={() => setActionEntry(entry)}
-                        className="shrink-0 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-700"
+                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-700"
+                        aria-label={`Options for ${entry.name}`}
+                        title="Options"
                       >
-                        Options
+                        <MoreVertical className="h-4 w-4" />
                       </button>
                     </div>
                   ))}
@@ -1265,7 +1601,7 @@ export function AndroidFileAccessScreen({
                     className="flex w-full items-center gap-3 rounded-2xl bg-violet-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-violet-700"
                   >
                     <Play className="h-4 w-4 fill-current" />
-                    {getMediaKind(actionEntry) ? "Stream (Open in Media Player)" : "Open with Default App"}
+                    {isMediaKind(actionEntry) ? "Stream (Open in Media Player)" : "Open with Default App"}
                   </button>
                   <button
                     type="button"

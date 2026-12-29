@@ -79,6 +79,21 @@ export function isAndroidRuntime(): boolean {
   return typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
 }
 
+function extractPickedPaths(picked: unknown): string[] {
+  if (!picked) return [];
+  const rawList = Array.isArray(picked) ? picked : [picked];
+  return rawList
+    .map((p) => {
+      if (typeof p === "string") return p;
+      if (p && typeof p === "object") {
+        const obj = p as { path?: string; uri?: string };
+        return obj.path || obj.uri || "";
+      }
+      return "";
+    })
+    .filter((p) => p.length > 0);
+}
+
 export async function pickFiles(directory = false): Promise<SelectedFile[]> {
   if (!isTauriRuntime()) {
     return new Promise((resolve) => {
@@ -113,7 +128,7 @@ export async function pickFiles(directory = false): Promise<SelectedFile[]> {
   }
 
   const useDirectory = directory && !isAndroidRuntime();
-  let picked: string | string[] | null;
+  let picked: unknown;
   try {
     picked = await open({
       multiple: !useDirectory,
@@ -127,11 +142,7 @@ export async function pickFiles(directory = false): Promise<SelectedFile[]> {
     throw e;
   }
 
-  if (!picked) return [];
-  const rawList = Array.isArray(picked) ? picked : [picked];
-  const paths = rawList
-    .map((p) => (typeof p === "string" ? p : (p as { path?: string })?.path || ""))
-    .filter((p) => p.length > 0);
+  const paths = extractPickedPaths(picked);
   if (paths.length === 0) return [];
   return invoke<SelectedFile[]>("inspect_files", { paths });
 }
@@ -405,11 +416,7 @@ export async function pickRawUploadPaths(): Promise<string[]> {
   if (!isTauriRuntime()) return [];
   try {
     const picked = await open({ multiple: true, directory: false });
-    if (!picked) return [];
-    const arr = Array.isArray(picked) ? picked : [picked];
-    return arr
-      .map((p) => (typeof p === "string" ? p : (p as { path?: string })?.path || ""))
-      .filter((p) => p.length > 0);
+    return extractPickedPaths(picked);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/cancel/i.test(msg)) return [];
@@ -424,11 +431,11 @@ export async function uploadExplorerFiles(
   remoteDir: string,
   localPaths: string[],
   transferId?: string
-): Promise<number> {
+): Promise<{ name: string; size: number }[]> {
   if (!isTauriRuntime()) {
     throw new Error("Open Beamshare app to upload files.");
   }
-  return invoke<number>("explorer_upload_files", {
+  return invoke<{ name: string; size: number }[]>("explorer_upload_files", {
     host,
     port,
     pin,

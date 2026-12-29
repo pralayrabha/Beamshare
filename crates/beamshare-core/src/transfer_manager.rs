@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
-use std::io::SeekFrom;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::RwLock;
 
 use crate::file_picker::{
@@ -17,8 +18,8 @@ use crate::transfer_protocol::{FileResumeInfo, TransferFileSummary};
 use crate::BeamshareError;
 
 const PARTIAL_DIR_NAME: &str = ".beamshare-partial";
-const STATE_FLUSH_INTERVAL_CHUNKS: usize = 8;
-const STATE_FLUSH_INTERVAL_MS: u64 = 500;
+const STATE_FLUSH_INTERVAL_CHUNKS: usize = 32;
+const STATE_FLUSH_INTERVAL_MS: u64 = 2500;
 const PROGRESS_EMIT_INTERVAL_MS: u64 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,6 +82,14 @@ struct PersistedPartialState {
     received_chunks: Vec<u64>,
 }
 
+struct ActiveFileIo {
+    part_path: PathBuf,
+    part_file: Option<std::fs::File>,
+    file_cursor: u64,
+    stream_hasher: Option<Sha256>,
+    next_hash_chunk: u64,
+}
+
 struct ActiveReceiveFile {
     rel_path: String,
     size: u64,
@@ -89,12 +98,9 @@ struct ActiveReceiveFile {
     received_chunks: BTreeSet<u64>,
     part_path: PathBuf,
     state_path: PathBuf,
-    part_file: Option<tokio::fs::File>,
-    file_cursor: u64,
+    io: Arc<std::sync::Mutex<ActiveFileIo>>,
     dirty_chunks: usize,
     last_state_flush_ms: u64,
-    stream_hasher: Option<Sha256>,
-    next_hash_chunk: u64,
     completed: bool,
 }
 
@@ -336,6 +342,13 @@ impl TransferManager {
                 state: TransferState::Transferring,
             });
             let fresh_start = received_chunks.is_empty();
+            let io_state = Arc::new(std::sync::Mutex::new(ActiveFileIo {
+                part_path: part_path.clone(),
+                part_file: None,
+                file_cursor: 0,
+                stream_hasher: if fresh_start { Some(Sha256::new()) } else { None },
+                next_hash_chunk: 0,
+            }));
             active_files.insert(
                 f.id.clone(),
                 ActiveReceiveFile {
@@ -346,12 +359,9 @@ impl TransferManager {
                     received_chunks,
                     part_path,
                     state_path,
-                    part_file: None,
-                    file_cursor: 0,
+                    io: io_state,
                     dirty_chunks: 0,
                     last_state_flush_ms: now_ms(),
-                    stream_hasher: if fresh_start { Some(Sha256::new()) } else { None },
-                    next_hash_chunk: 0,
                     completed: false,
                 },
             );
@@ -391,25 +401,93 @@ impl TransferManager {
         Ok((resume_infos, resumed_bytes))
     }
 
-    pub async fn write_receive_chunk(
+    /// Writes a received chunk using a dedicated blocking thread and returns `(bytes_received, buf)`
+    /// so callers can recycle the chunk buffer with zero heap allocation or zero-fill churn.
+    pub async fn write_receive_chunk_owned(
         &self,
         transfer_id: &str,
         file_id: &str,
         chunk_index: u64,
-        data: &[u8],
+        data: Vec<u8>,
         chunk_sha256: &str,
-    ) -> Result<u64, BeamshareError> {
-        // Skip per-chunk SHA-256 when sender leaves it empty (TLS 1.3 AEAD protects frames on the wire,
-        // and full-file SHA-256 is verified on completion). Still verify when explicitly supplied.
-        if !chunk_sha256.is_empty() {
-            let actual_sha = sha256_hex_bytes(data);
-            if !actual_sha.eq_ignore_ascii_case(chunk_sha256.trim()) {
-                return Err(BeamshareError::ChecksumMismatch {
-                    expected: chunk_sha256.to_string(),
-                    actual: actual_sha,
-                });
+    ) -> Result<(u64, Vec<u8>), BeamshareError> {
+        // Brief read lock to validate bounds and clone the per-file IO handle.
+        let (io_handle, offset) = {
+            let receives = self.receives.read().await;
+            let sess = receives
+                .get(transfer_id)
+                .ok_or_else(|| BeamshareError::NotFound("receive session missing".into()))?;
+            let file = sess
+                .files
+                .get(file_id)
+                .ok_or_else(|| BeamshareError::NotFound("file missing in receive session".into()))?;
+            if chunk_index >= file.total_chunks {
+                return Err(BeamshareError::BadRequest("chunk index out of range".into()));
             }
-        }
+            let offset = chunk_index * file.chunk_size as u64;
+            let expected_len = file.size.saturating_sub(offset).min(file.chunk_size as u64);
+            if data.len() as u64 != expected_len {
+                return Err(BeamshareError::BadRequest("chunk length mismatch".into()));
+            }
+            (file.io.clone(), offset)
+        };
+
+        let expected_sha = if chunk_sha256.is_empty() {
+            None
+        } else {
+            Some(chunk_sha256.trim().to_string())
+        };
+
+        // Run optional chunk SHA-256, direct std::fs write, and streaming full-file SHA-256 off the Tokio worker.
+        let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, BeamshareError> {
+            if let Some(ref exp) = expected_sha {
+                let actual_sha = sha256_hex_bytes(&data);
+                if !actual_sha.eq_ignore_ascii_case(exp) {
+                    return Err(BeamshareError::ChecksumMismatch {
+                        expected: exp.clone(),
+                        actual: actual_sha,
+                    });
+                }
+            }
+
+            let mut io = io_handle
+                .lock()
+                .map_err(|_| BeamshareError::Io("receive file lock poisoned".into()))?;
+            if io.part_file.is_none() {
+                let fh = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(&io.part_path)
+                    .map_err(|e| BeamshareError::Io(e.to_string()))?;
+                io.part_file = Some(fh);
+                io.file_cursor = 0;
+            }
+            let need_seek = io.file_cursor != offset;
+            if let Some(fh) = io.part_file.as_mut() {
+                if need_seek {
+                    fh.seek(SeekFrom::Start(offset))
+                        .map_err(|e| BeamshareError::Io(e.to_string()))?;
+                }
+                fh.write_all(&data)
+                    .map_err(|e| BeamshareError::Io(e.to_string()))?;
+            }
+            io.file_cursor = offset + data.len() as u64;
+
+            let should_hash = chunk_index == io.next_hash_chunk;
+            if should_hash {
+                if let Some(hasher) = io.stream_hasher.as_mut() {
+                    hasher.update(&data);
+                }
+                io.next_hash_chunk += 1;
+            } else if io.stream_hasher.is_some() {
+                io.stream_hasher = None;
+            }
+
+            Ok(data)
+        })
+        .await
+        .map_err(|e| BeamshareError::Io(format!("chunk write task failed: {e}")))??;
 
         let now = now_ms();
         let (pending_state, rel_path, file_bytes) = {
@@ -422,48 +500,6 @@ impl TransferManager {
                 .files
                 .get_mut(file_id)
                 .ok_or_else(|| BeamshareError::NotFound("file missing in receive session".into()))?;
-            if chunk_index >= file.total_chunks {
-                return Err(BeamshareError::BadRequest("chunk index out of range".into()));
-            }
-            let offset = chunk_index * file.chunk_size as u64;
-            let expected_len = file.size.saturating_sub(offset).min(file.chunk_size as u64);
-            if data.len() as u64 != expected_len {
-                return Err(BeamshareError::BadRequest("chunk length mismatch".into()));
-            }
-
-            // Keep `.part` file handle open across chunks to avoid NTFS/Android reopen overhead.
-            if file.part_file.is_none() {
-                let fh = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .open(&file.part_path)
-                    .await
-                    .map_err(|e| BeamshareError::Io(e.to_string()))?;
-                file.part_file = Some(fh);
-                file.file_cursor = 0;
-            }
-            if let Some(fh) = file.part_file.as_mut() {
-                if file.file_cursor != offset {
-                    fh.seek(SeekFrom::Start(offset))
-                        .await
-                        .map_err(|e| BeamshareError::Io(e.to_string()))?;
-                }
-                fh.write_all(data)
-                    .await
-                    .map_err(|e| BeamshareError::Io(e.to_string()))?;
-                file.file_cursor = offset + data.len() as u64;
-            }
-
-            // Maintain incremental full-file SHA-256 while chunks arrive sequentially.
-            if let Some(hasher) = file.stream_hasher.as_mut() {
-                if chunk_index == file.next_hash_chunk {
-                    hasher.update(data);
-                    file.next_hash_chunk += 1;
-                } else {
-                    file.stream_hasher = None;
-                }
-            }
 
             file.received_chunks.insert(chunk_index);
             file.dirty_chunks += 1;
@@ -534,7 +570,21 @@ impl TransferManager {
             self.notifier
                 .emit(BeamshareEvent::TransferProgress { transfer: s });
         }
-        Ok(file_bytes)
+        Ok((file_bytes, data))
+    }
+
+    pub async fn write_receive_chunk(
+        &self,
+        transfer_id: &str,
+        file_id: &str,
+        chunk_index: u64,
+        data: &[u8],
+        chunk_sha256: &str,
+    ) -> Result<u64, BeamshareError> {
+        let (bytes, _) = self
+            .write_receive_chunk_owned(transfer_id, file_id, chunk_index, data.to_vec(), chunk_sha256)
+            .await?;
+        Ok(bytes)
     }
 
     pub async fn finalize_receive_file(
@@ -543,24 +593,16 @@ impl TransferManager {
         file_id: &str,
         expected_sha256: &str,
     ) -> Result<(String, String), BeamshareError> {
-        let (download_dir, rel_path, size, total_chunks, got_count, part_path, state_path, part_file, stream_hash) = {
-            let mut receives = self.receives.write().await;
+        let (download_dir, rel_path, size, total_chunks, got_count, part_path, state_path, io_handle) = {
+            let receives = self.receives.read().await;
             let sess = receives
-                .get_mut(transfer_id)
+                .get(transfer_id)
                 .ok_or_else(|| BeamshareError::NotFound("receive session missing".into()))?;
             let download_dir = sess.download_dir.clone();
             let f = sess
                 .files
-                .get_mut(file_id)
+                .get(file_id)
                 .ok_or_else(|| BeamshareError::NotFound("file missing".into()))?;
-            // Take & drop handle BEFORE rename (required on Windows NTFS).
-            let part_file = f.part_file.take();
-            let stream_hash = if f.next_hash_chunk == f.total_chunks {
-                f.stream_hasher.take().map(|h| hex::encode(h.finalize()))
-            } else {
-                f.stream_hasher = None;
-                None
-            };
             (
                 download_dir,
                 f.rel_path.clone(),
@@ -569,15 +611,28 @@ impl TransferManager {
                 f.received_chunks.len() as u64,
                 f.part_path.clone(),
                 f.state_path.clone(),
-                part_file,
-                stream_hash,
+                f.io.clone(),
             )
         };
 
-        if let Some(mut fh) = part_file {
-            let _ = fh.flush().await;
-            drop(fh);
-        }
+        let stream_hash = tokio::task::spawn_blocking(move || {
+            let Ok(mut io) = io_handle.lock() else {
+                return None;
+            };
+            if let Some(mut fh) = io.part_file.take() {
+                let _ = fh.flush();
+                drop(fh);
+            }
+            if io.next_hash_chunk == total_chunks {
+                io.stream_hasher.take().map(|h| hex::encode(h.finalize()))
+            } else {
+                io.stream_hasher = None;
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten();
 
         if got_count != total_chunks {
             return Err(BeamshareError::BadRequest("file incomplete".into()));
@@ -647,10 +702,10 @@ impl TransferManager {
     pub async fn cleanup_cancelled_receive(&self, transfer_id: &str) {
         self.last_emit_ms.write().await.remove(transfer_id);
         if let Some(sess) = self.receives.write().await.remove(transfer_id) {
-            for (_, mut f) in sess.files {
+            for (_, f) in sess.files {
                 // Ensure file handle is closed before deleting (required on Windows NTFS).
-                if let Some(fh) = f.part_file.take() {
-                    drop(fh);
+                if let Ok(mut io) = f.io.lock() {
+                    let _ = io.part_file.take();
                 }
                 if !f.completed {
                     let _ = tokio::fs::remove_file(&f.part_path).await;
@@ -665,10 +720,11 @@ impl TransferManager {
         self.last_emit_ms.write().await.remove(transfer_id);
         if let Some(sess) = self.receives.write().await.remove(transfer_id) {
             let sender_id = sess.sender_id;
-            for (_, mut f) in sess.files {
-                if let Some(mut fh) = f.part_file.take() {
-                    let _ = fh.flush().await;
-                    drop(fh);
+            for (_, f) in sess.files {
+                if let Ok(mut io) = f.io.lock() {
+                    if let Some(mut fh) = io.part_file.take() {
+                        let _ = fh.flush();
+                    }
                 }
                 if !f.completed && f.dirty_chunks > 0 {
                     let payload = PersistedPartialState {

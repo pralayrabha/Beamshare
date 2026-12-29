@@ -10,9 +10,11 @@ pub struct DiscoveredPhone {
     pub name: String,
     pub host: String,
     pub port: u16,
+    pub platform: String,
 }
 
 impl DiscoveredPhone {
+    #[allow(dead_code)]
     pub fn addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
@@ -46,9 +48,13 @@ impl DiscoveryHandle {
                                         fullname
                                             .split('.')
                                             .next()
-                                            .unwrap_or("Android Phone")
+                                            .unwrap_or("Remote Device")
                                             .to_string()
                                     });
+                                let platform = info
+                                    .get_property_val_str("platform")
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .unwrap_or_default();
                                 // Prefer IPv4 addresses for reliability over local hotspots.
                                 let host = info
                                     .get_addresses()
@@ -58,7 +64,15 @@ impl DiscoveryHandle {
                                     .map(|a| a.to_string());
                                 if let Some(h) = host {
                                     if let Ok(mut g) = map.lock() {
-                                        g.insert(fullname, DiscoveredPhone { name, host: h, port });
+                                        g.insert(
+                                            fullname,
+                                            DiscoveredPhone {
+                                                name,
+                                                host: h,
+                                                port,
+                                                platform,
+                                            },
+                                        );
                                     }
                                 }
                             }

@@ -1,5 +1,6 @@
 import { ArrowUpRight, ArrowDownLeft, Laptop, Smartphone, Monitor, Radio, EyeOff, ChevronRight, Clock } from "lucide-react";
 import { formatBytes, isAndroidRuntime } from "../api/beamshare";
+import { historyActionMeta } from "./HistoryScreen";
 import type { DiscoveredDevice, EngineStatus, SharedHistoryItem } from "../types";
 
 function DeviceIcon({ platform, className = "h-5 w-5" }: { platform: string; className?: string }) {
@@ -199,7 +200,7 @@ export function MainScreen({
                 Recent History
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Completed shared files only
+                Completed shares &amp; file actions
               </p>
             </div>
           </div>
@@ -215,7 +216,7 @@ export function MainScreen({
 
         {recentHistory.length === 0 ? (
           <p className="mt-4 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-4 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
-            No completed transfers yet. Finished files will show up here.
+            No completed transfers yet. Finished files and actions will show up here.
           </p>
         ) : (
           <div
@@ -224,7 +225,8 @@ export function MainScreen({
             }`}
           >
             {recentHistory.map((item) => {
-              const isSent = item.direction === "send";
+              const meta = historyActionMeta(item.direction);
+              const Icon = meta.icon;
               return (
                 <button
                   key={item.id}
@@ -233,24 +235,17 @@ export function MainScreen({
                   className="flex w-full min-w-0 items-center gap-3 rounded-2xl border border-slate-200/80 bg-slate-50 p-3 text-left transition hover:border-blue-300 dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-blue-500/40"
                 >
                   <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                      isSent
-                        ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
-                        : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400"
-                    }`}
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${meta.boxClass}`}
                   >
-                    {isSent ? (
-                      <ArrowUpRight className="h-4 w-4" />
-                    ) : (
-                      <ArrowDownLeft className="h-4 w-4" />
-                    )}
+                    <Icon className="h-4 w-4" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                       {item.file_name}
                     </p>
                     <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                      {isSent ? "Sent to" : "Received from"} {item.peer_name} · {formatBytes(item.size)}
+                      {meta.label} {meta.preposition.toLowerCase()} {item.peer_name}
+                      {item.size > 0 ? ` · ${formatBytes(item.size)}` : ""}
                     </p>
                   </div>
                 </button>

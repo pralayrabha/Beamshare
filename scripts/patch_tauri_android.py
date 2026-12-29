@@ -57,14 +57,24 @@ JAVA_DIR.mkdir(parents=True, exist_ok=True)
 (JAVA_DIR / "BeamshareNative.java").write_text(
     """package app.beamshare;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.webkit.MimeTypeMap;
 import androidx.core.content.FileProvider;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.UUID;
 
 public class BeamshareNative {
     public static boolean hasAllFilesAccess() {
@@ -104,6 +114,131 @@ public class BeamshareNative {
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(intent);
+    }
+
+    private static String tryDirectPrimaryPath(Uri uri) {
+        try {
+            if (!"com.android.externalstorage.documents".equals(uri.getAuthority())) {
+                return null;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                String docId = DocumentsContract.getDocumentId(uri);
+                if (docId != null && docId.startsWith("primary:")) {
+                    String rel = docId.substring("primary:".length());
+                    File candidate = new File(Environment.getExternalStorageDirectory(), rel);
+                    if (candidate.isFile() && candidate.canRead()) {
+                        return candidate.getAbsolutePath();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static String sanitizeName(String raw, String fallbackExt) {
+        String base = (raw == null) ? "" : raw.trim();
+        base = base.replaceAll("[\\\\\\\\/:*?\\\"<>|\\\\p{Cntrl}]", "_").trim();
+        while (base.endsWith(".") || base.endsWith(" ")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base)) {
+            base = "file_" + UUID.randomUUID().toString().substring(0, 8);
+        }
+        int dot = base.lastIndexOf('.');
+        boolean hasExt = dot > 0 && dot < base.length() - 1 && (base.length() - dot - 1) <= 8;
+        if (!hasExt && fallbackExt != null && !fallbackExt.isEmpty()) {
+            base = base + "." + fallbackExt;
+        }
+        if (base.length() > 140) {
+            int d = base.lastIndexOf('.');
+            String ext = (d > 0 && (base.length() - d) <= 10) ? base.substring(d) : "";
+            int keep = Math.max(16, 135 - ext.length());
+            base = base.substring(0, Math.min(base.length(), keep)) + ext;
+        }
+        return base;
+    }
+
+    public static String resolveOrStageContentUri(Context ctx, String uriStr, String destDirStr) {
+        try {
+            Uri uri = Uri.parse(uriStr);
+            if (hasAllFilesAccess()) {
+                String direct = tryDirectPrimaryPath(uri);
+                if (direct != null) {
+                    return direct;
+                }
+            }
+
+            ContentResolver resolver = ctx.getContentResolver();
+            String displayName = null;
+            Cursor cursor = null;
+            try {
+                cursor = resolver.query(
+                    uri,
+                    new String[] { OpenableColumns.DISPLAY_NAME },
+                    null,
+                    null,
+                    null
+                );
+                if (cursor != null && cursor.moveToFirst()) {
+                    int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        displayName = cursor.getString(idx);
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (cursor != null) {
+                    try { cursor.close(); } catch (Exception ignored) {}
+                }
+            }
+
+            if (displayName == null || displayName.trim().isEmpty()) {
+                String last = uri.getLastPathSegment();
+                displayName = (last != null) ? last : "shared_file";
+            }
+
+            String mime = resolver.getType(uri);
+            String ext = (mime != null)
+                ? MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                : null;
+            String safeName = sanitizeName(displayName, ext);
+
+            File destDir = new File(destDirStr);
+            if (!destDir.exists() && !destDir.mkdirs()) {
+                return "ERR:Could not create staging directory";
+            }
+            File destFile = new File(destDir, safeName);
+
+            InputStream in = resolver.openInputStream(uri);
+            if (in == null) {
+                return "ERR:ContentResolver returned empty stream for selected file";
+            }
+            OutputStream out = null;
+            try {
+                out = new FileOutputStream(destFile);
+                byte[] buf = new byte[4 * 1024 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            } catch (IOException ioe) {
+                if (destFile.exists()) {
+                    destFile.delete();
+                }
+                throw ioe;
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}
+                if (out != null) {
+                    try { out.close(); } catch (Exception ignored) {}
+                }
+            }
+            return destFile.getAbsolutePath();
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            return "ERR:" + e.getClass().getSimpleName() + (msg != null ? ": " + msg : "");
+        }
     }
 }
 """,

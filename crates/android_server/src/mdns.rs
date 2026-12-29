@@ -44,7 +44,36 @@ pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
     fallback
 }
 
-/// Broadcasts `_phonestream._tcp.local.` via mDNS/DNS-SD so the Windows desktop client discovers it automatically.
+/// Returns the OS platform string advertised in mDNS TXT records.
+pub fn current_platform() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "android"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    )))]
+    {
+        std::env::consts::OS
+    }
+}
+
+/// Broadcasts `_phonestream._tcp.local.` via mDNS/DNS-SD so clients discover this device automatically.
 pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
     let daemon = match ServiceDaemon::new() {
         Ok(d) => d,
@@ -58,8 +87,14 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == ' ')
         .collect();
+    let fallback_name = match current_platform() {
+        "windows" => "Windows-PC",
+        "linux" => "Linux-PC",
+        "macos" => "Mac-PC",
+        _ => "Android-Phone",
+    };
     let instance_name = if safe_instance.trim().is_empty() {
-        "Android-Phone".to_string()
+        fallback_name.to_string()
     } else {
         safe_instance.trim().to_string()
     };
@@ -81,8 +116,10 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
         .unwrap_or_default();
 
     let port_str = port.to_string();
+    let platform = current_platform();
     let props = [
         ("device", instance_name.as_str()),
+        ("platform", platform),
         ("port", port_str.as_str()),
         ("v", "1"),
     ];
@@ -102,7 +139,7 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
             if let Err(e) = daemon.register(info) {
                 warn!("Failed to register mDNS service {SERVICE_TYPE}: {e}");
             } else {
-                info!("mDNS advertising {instance_name}.{SERVICE_TYPE} ({ip_str}:{port})");
+                info!("mDNS advertising {instance_name}.{SERVICE_TYPE} ({ip_str}:{port}, {platform})");
             }
         }
         Err(e) => {

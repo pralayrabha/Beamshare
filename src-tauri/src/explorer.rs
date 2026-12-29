@@ -22,9 +22,15 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-const DOWNLOAD_BUF_SIZE: usize = 2 * 1024 * 1024;
-const UPLOAD_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const DOWNLOAD_BUF_SIZE: usize = 4 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const PROGRESS_INTERVAL_MS: u128 = 80;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadedFileInfo {
+    pub name: String,
+    pub size: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileServerStatus {
@@ -60,6 +66,7 @@ pub struct ExplorerDevice {
     pub name: String,
     pub host: String,
     pub port: u16,
+    pub platform: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +122,10 @@ impl ExplorerState {
                                             .unwrap_or("PhoneStream Device")
                                             .to_string()
                                     });
+                                let platform = info
+                                    .get_property_val_str("platform")
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .unwrap_or_default();
                                 let host = info
                                     .get_addresses()
                                     .iter()
@@ -123,7 +134,15 @@ impl ExplorerState {
                                     .map(|a| a.to_string());
                                 if let Some(h) = host {
                                     if let Ok(mut g) = map.lock() {
-                                        g.insert(fullname, ExplorerDevice { name, host: h, port });
+                                        g.insert(
+                                            fullname,
+                                            ExplorerDevice {
+                                                name,
+                                                host: h,
+                                                port,
+                                                platform,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -276,6 +295,46 @@ mod android_native {
             Ok(())
         })
     }
+
+    pub fn stage_content_uri(uri: &str, dest_dir: &str) -> Result<String, String> {
+        with_bridge(|env, ctx, cls| {
+            let j_uri = env.new_string(uri).map_err(|e| e.to_string())?;
+            let j_dir = env.new_string(dest_dir).map_err(|e| e.to_string())?;
+            let out = env
+                .call_static_method(
+                    cls,
+                    "resolveOrStageContentUri",
+                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    &[
+                        JValue::Object(ctx),
+                        JValue::Object(&j_uri),
+                        JValue::Object(&j_dir),
+                    ],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("ContentResolver call failed: {e}")
+                })?
+                .l()
+                .map_err(|e| format!("ContentResolver return decode failed: {e}"))?;
+            let j_str = jni::objects::JString::from(out);
+            let res: String = env
+                .get_string(&j_str)
+                .map_err(|e| format!("Path UTF-8 decode failed: {e}"))?
+                .into();
+            if let Some(err) = res.strip_prefix("ERR:") {
+                return Err(err.to_string());
+            }
+            Ok(res)
+        })
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_stage_content_uri(uri: &str, dest_dir: &PathBuf) -> Result<PathBuf, String> {
+    let dir_str = dest_dir.display().to_string();
+    let out = android_native::stage_content_uri(uri, &dir_str)?;
+    Ok(PathBuf::from(out))
 }
 
 fn has_all_files_access() -> bool {
@@ -824,7 +883,10 @@ pub async fn explorer_download_file(
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string();
-            open_local_file(&dest, &mime)?;
+            let dest_clone = dest.clone();
+            std::thread::spawn(move || {
+                let _ = open_local_file(&dest_clone, &mime);
+            });
         }
 
         Ok(dest.display().to_string())
@@ -866,9 +928,9 @@ pub async fn explorer_upload_files(
     local_paths: Vec<String>,
     transfer_id: Option<String>,
     state: State<'_, ExplorerState>,
-) -> Result<usize, String> {
+) -> Result<Vec<UploadedFileInfo>, String> {
     if local_paths.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let tid = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let cancel = state.register_cancel(&tid);
@@ -876,7 +938,7 @@ pub async fn explorer_upload_files(
 
     let result = async {
         let base = build_base_url(&host, port);
-        let mut uploaded = 0usize;
+        let mut uploaded: Vec<UploadedFileInfo> = Vec::with_capacity(total_files);
 
         for (idx, raw) in local_paths.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -980,7 +1042,10 @@ pub async fn explorer_upload_files(
             if !resp.status().is_success() {
                 return Err(parse_error(resp).await);
             }
-            uploaded += 1;
+            uploaded.push(UploadedFileInfo {
+                name: name.clone(),
+                size: total_bytes,
+            });
 
             let (speed_bps, _) = compute_speed_eta(total_bytes, total_bytes, started);
             emit_progress(

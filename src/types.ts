@@ -127,16 +127,30 @@ export type BeamshareEvent =
     }
   | { type: "notification"; title: string; body: string; level: string };
 
+export type HistoryAction =
+  | "send"
+  | "receive"
+  | "stream"
+  | "download"
+  | "upload"
+  | "move"
+  | "copy";
+
 export interface SharedHistoryItem {
   id: string;
   transfer_id: string;
-  direction: "send" | "receive";
+  direction: HistoryAction;
   peer_name: string;
   file_name: string;
   size: number;
   sha256_verified: boolean;
   saved_path?: string | null;
   completed_at_ms: number;
+}
+
+export interface UploadedFileInfo {
+  name: string;
+  size: number;
 }
 
 export interface FileServerStatus {
@@ -154,6 +168,7 @@ export interface ExplorerDevice {
   name: string;
   host: string;
   port: number;
+  platform?: string;
 }
 
 export interface RemoteFileEntry {

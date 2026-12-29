@@ -63,6 +63,16 @@ function applyTheme(mode: ThemeMode) {
   root.classList.toggle("dark", dark);
 }
 
+const VALID_HISTORY_ACTIONS = new Set([
+  "send",
+  "receive",
+  "stream",
+  "download",
+  "upload",
+  "move",
+  "copy",
+]);
+
 function loadHistory(): SharedHistoryItem[] {
   try {
     const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
@@ -74,7 +84,7 @@ function loadHistory(): SharedHistoryItem[] {
         i &&
         typeof i.id === "string" &&
         typeof i.file_name === "string" &&
-        (i.direction === "send" || i.direction === "receive")
+        VALID_HISTORY_ACTIONS.has(i.direction)
     );
   } catch {
     return [];
@@ -140,6 +150,24 @@ export function App() {
     setSendError(null);
   }, []);
 
+  const recordHistory = useCallback(
+    (entries: Omit<SharedHistoryItem, "id" | "completed_at_ms">[]) => {
+      if (entries.length === 0) return;
+      const now = Date.now();
+      const additions: SharedHistoryItem[] = entries.map((e, idx) => ({
+        ...e,
+        id: `${e.direction}-${e.transfer_id}-${now}-${idx}`,
+        completed_at_ms: now + idx,
+      }));
+      setHistory((prev) =>
+        [...additions, ...prev]
+          .sort((a, b) => b.completed_at_ms - a.completed_at_ms)
+          .slice(0, MAX_HISTORY_ITEMS)
+      );
+    },
+    []
+  );
+
   const navigate = useCallback(
     (next: Screen) => {
       if (screen === "send" && next !== "send") {
@@ -153,7 +181,7 @@ export function App() {
     [screen, clearSendState]
   );
 
-  // Persist history to localStorage (only completed shared files are ever added).
+  // Persist history to localStorage (only completed shared files & explorer actions are added).
   useEffect(() => {
     try {
       window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
@@ -493,6 +521,7 @@ export function App() {
               onBack={() => navigate("main")}
               onNotify={pushToast}
               onServerStatusChange={setFileServerRunning}
+              onRecordHistory={recordHistory}
             />
           )}
 

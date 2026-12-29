@@ -112,15 +112,31 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Write a chunk header JSON frame and raw binary chunk frame together with a single flush.
+/// Write a chunk header JSON frame and raw binary chunk frame together with coalesced header framing.
 pub async fn write_chunk_packet<W: AsyncWrite + Unpin>(
     writer: &mut W,
     header: &ProtocolMessage,
     chunk: &[u8],
 ) -> Result<(), BeamshareError> {
+    if chunk.len() > MAX_FRAME_LEN {
+        return Err(BeamshareError::Protocol("frame exceeds max limit".into()));
+    }
     let json = serde_json::to_vec(header).map_err(|e| BeamshareError::Protocol(e.to_string()))?;
-    write_frame_no_flush(writer, &json).await?;
-    write_frame_no_flush(writer, chunk).await?;
+    if json.len() > MAX_FRAME_LEN {
+        return Err(BeamshareError::Protocol("header exceeds max limit".into()));
+    }
+    let mut head = Vec::with_capacity(8 + json.len());
+    head.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    head.extend_from_slice(&json);
+    head.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+    writer
+        .write_all(&head)
+        .await
+        .map_err(|e| BeamshareError::Io(e.to_string()))?;
+    writer
+        .write_all(chunk)
+        .await
+        .map_err(|e| BeamshareError::Io(e.to_string()))?;
     writer
         .flush()
         .await
@@ -128,10 +144,12 @@ pub async fn write_chunk_packet<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(
+/// Reads a length-prefixed frame into a caller-provided reusable buffer (avoids per-chunk mmap/zero-fill churn).
+pub async fn read_frame_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     timeout: Duration,
-) -> Result<Vec<u8>, BeamshareError> {
+    buf: &mut Vec<u8>,
+) -> Result<(), BeamshareError> {
     let mut len_buf = [0u8; 4];
     tokio::time::timeout(timeout, reader.read_exact(&mut len_buf))
         .await
@@ -141,11 +159,25 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     if len == 0 || len > MAX_FRAME_LEN {
         return Err(BeamshareError::Protocol(format!("invalid frame size {len}")));
     }
-    let mut buf = vec![0u8; len];
-    tokio::time::timeout(timeout, reader.read_exact(&mut buf))
+    buf.clear();
+    if buf.capacity() < len {
+        buf.reserve(len - buf.capacity());
+    }
+    // Safe: resize only extends with initialized bytes when growing; reuse existing capacity without page churn.
+    buf.resize(len, 0);
+    tokio::time::timeout(timeout, reader.read_exact(buf))
         .await
         .map_err(|_| BeamshareError::Timeout("frame read timed out".into()))?
         .map_err(|e| BeamshareError::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<Vec<u8>, BeamshareError> {
+    let mut buf = Vec::new();
+    read_frame_into(reader, timeout, &mut buf).await?;
     Ok(buf)
 }
 

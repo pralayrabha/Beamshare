@@ -2,9 +2,12 @@ package app.beamshare.explorer
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -32,7 +35,13 @@ data class RemoteEntry(
 data class DiscoveredHost(
     val name: String,
     val host: String,
-    val port: Int
+    val port: Int,
+    val platform: String = ""
+)
+
+data class UploadedMeta(
+    val name: String,
+    val size: Long
 )
 
 data class TransferProgressState(
@@ -64,6 +73,57 @@ object PhoneStreamClient {
             JSONObject(raw).optString("message").ifEmpty { "HTTP ${conn.responseCode}" }
         } catch (_: Exception) {
             if (conn.responseCode == 401) "Invalid PIN." else "HTTP ${conn.responseCode}"
+        }
+    }
+
+    fun getStreamToken(host: String, port: Int, pin: String): String {
+        val url = URL("${baseUrl(host, port)}/api/stream-token")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = 5000
+            readTimeout = 8000
+            requestMethod = "GET"
+            setRequestProperty(PIN_HEADER, pin.trim())
+        }
+        return try {
+            if (conn.responseCode !in 200..299) "" else {
+                JSONObject(conn.inputStream.bufferedReader().readText()).optString("token", "")
+            }
+        } catch (_: Exception) {
+            ""
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun buildStreamUrl(host: String, port: Int, remotePath: String, token: String): String {
+        return "${baseUrl(host, port)}/api/download?path=${encode(remotePath)}&token=${encode(token)}"
+    }
+
+    fun loadImageThumbnail(urlStr: String, maxDimPx: Int = 280): Bitmap? {
+        if (urlStr.isBlank()) return null
+        return try {
+            val url = URL(urlStr)
+            val bytes = (url.openConnection() as HttpURLConnection).let { conn ->
+                conn.connectTimeout = 4000
+                conn.readTimeout = 8000
+                try {
+                    if (conn.responseCode !in 200..299) return null
+                    if (conn.contentLengthLong > 18L * 1024L * 1024L) return null
+                    conn.inputStream.use { it.readBytes() }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > maxDimPx || bounds.outHeight / sample > maxDimPx) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -188,12 +248,12 @@ object PhoneStreamClient {
             val started = System.nanoTime()
             var lastEmit = 0L
             var received = 0L
-            val buf = ByteArray(512 * 1024)
+            val buf = ByteArray(1024 * 1024)
 
             onProgress(TransferProgressState(false, entry.name, 1, 1, 0L, total, 0.0, null))
 
-            BufferedInputStream(conn.inputStream, 512 * 1024).use { input ->
-                BufferedOutputStream(FileOutputStream(destFile), 512 * 1024).use { out ->
+            BufferedInputStream(conn.inputStream, 2 * 1024 * 1024).use { input ->
+                BufferedOutputStream(FileOutputStream(destFile), 2 * 1024 * 1024).use { out ->
                     while (true) {
                         if (cancel.get()) {
                             throw InterruptedException("Cancelled")
@@ -246,8 +306,8 @@ object PhoneStreamClient {
         uris: List<Uri>,
         cancel: AtomicBoolean,
         onProgress: (TransferProgressState) -> Unit
-    ): Int {
-        var uploaded = 0
+    ): List<UploadedMeta> {
+        val uploaded = ArrayList<UploadedMeta>(uris.size)
         val totalFiles = uris.size
         for ((index, uri) in uris.withIndex()) {
             if (cancel.get()) throw InterruptedException("Cancelled")
@@ -259,7 +319,7 @@ object PhoneStreamClient {
                 readTimeout = 60000
                 requestMethod = "POST"
                 doOutput = true
-                setChunkedStreamingMode(64 * 1024)
+                setChunkedStreamingMode(1024 * 1024)
                 setRequestProperty(PIN_HEADER, pin.trim())
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
@@ -267,10 +327,10 @@ object PhoneStreamClient {
                 val started = System.nanoTime()
                 var lastEmit = 0L
                 var sent = 0L
-                val buf = ByteArray(256 * 1024)
+                val buf = ByteArray(1024 * 1024)
                 onProgress(TransferProgressState(true, fileName, index + 1, totalFiles, 0L, totalBytes, 0.0, null))
 
-                DataOutputStream(BufferedOutputStream(conn.outputStream, 256 * 1024)).use { out ->
+                DataOutputStream(BufferedOutputStream(conn.outputStream, 1024 * 1024)).use { out ->
                     out.writeBytes("--$boundary\r\n")
                     out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n")
                     out.writeBytes("Content-Type: application/octet-stream\r\n\r\n")
@@ -297,7 +357,7 @@ object PhoneStreamClient {
                 if (conn.responseCode !in 200..299) {
                     throw RuntimeException(readError(conn))
                 }
-                uploaded++
+                uploaded.add(UploadedMeta(fileName, if (totalBytes > 0) totalBytes else sent))
             } finally {
                 conn.disconnect()
             }
@@ -332,8 +392,17 @@ object PhoneStreamClient {
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(info: NsdServiceInfo) {
                         val hostAddr = info.host?.hostAddress ?: return
+                        val plat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            try {
+                                info.attributes?.get("platform")?.decodeToString()?.lowercase().orEmpty()
+                            } catch (_: Exception) {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
                         synchronized(found) {
-                            found[info.serviceName] = DiscoveredHost(info.serviceName, hostAddr, info.port)
+                            found[info.serviceName] = DiscoveredHost(info.serviceName, hostAddr, info.port, plat)
                             onUpdated(found.values.toList().sortedBy { it.name.lowercase() })
                         }
                     }
