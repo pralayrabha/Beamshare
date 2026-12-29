@@ -58,13 +58,17 @@ JAVA_DIR.mkdir(parents=True, exist_ok=True)
     """package app.beamshare;
 
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.webkit.MimeTypeMap;
@@ -116,20 +120,137 @@ public class BeamshareNative {
         ctx.startActivity(intent);
     }
 
-    private static String tryDirectPrimaryPath(Uri uri) {
+    private static String checkReadableFile(String path) {
+        if (path == null || path.isEmpty()) {
+            return null;
+        }
         try {
-            if (!"com.android.externalstorage.documents".equals(uri.getAuthority())) {
+            File candidate = new File(path);
+            if (candidate.isFile() && candidate.canRead()) {
+                return candidate.getAbsolutePath();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static String queryDataColumn(ContentResolver resolver, Uri uri, String selection, String[] args) {
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(
+                uri,
+                new String[] { MediaStore.MediaColumns.DATA },
+                selection,
+                args,
+                null
+            );
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    return checkReadableFile(cursor.getString(idx));
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static String tryResolveDirectPath(Context ctx, Uri uri) {
+        try {
+            String scheme = uri.getScheme();
+            if ("file".equalsIgnoreCase(scheme)) {
+                return checkReadableFile(uri.getPath());
+            }
+            if (!"content".equalsIgnoreCase(scheme)) {
                 return null;
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            String auth = uri.getAuthority();
+            ContentResolver resolver = ctx.getContentResolver();
+
+            if ("com.android.externalstorage.documents".equals(auth)) {
                 String docId = DocumentsContract.getDocumentId(uri);
-                if (docId != null && docId.startsWith("primary:")) {
-                    String rel = docId.substring("primary:".length());
-                    File candidate = new File(Environment.getExternalStorageDirectory(), rel);
-                    if (candidate.isFile() && candidate.canRead()) {
-                        return candidate.getAbsolutePath();
+                if (docId != null) {
+                    int colon = docId.indexOf(':');
+                    if (colon > 0) {
+                        String vol = docId.substring(0, colon);
+                        String rel = docId.substring(colon + 1);
+                        if ("primary".equalsIgnoreCase(vol)) {
+                            String hit = checkReadableFile(new File(Environment.getExternalStorageDirectory(), rel).getAbsolutePath());
+                            if (hit != null) return hit;
+                        } else {
+                            String hit = checkReadableFile("/storage/" + vol + "/" + rel);
+                            if (hit != null) return hit;
+                        }
                     }
                 }
+            } else if ("com.android.providers.downloads.documents".equals(auth)) {
+                String docId = DocumentsContract.getDocumentId(uri);
+                if (docId != null) {
+                    if (docId.startsWith("raw:")) {
+                        String hit = checkReadableFile(docId.substring("raw:".length()));
+                        if (hit != null) return hit;
+                    } else if (docId.startsWith("msf:") || docId.startsWith("msd:")) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            String idPart = docId.substring(4);
+                            String hit = queryDataColumn(
+                                resolver,
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                MediaStore.MediaColumns._ID + "=?",
+                                new String[] { idPart }
+                            );
+                            if (hit != null) return hit;
+                        }
+                    } else {
+                        try {
+                            long numericId = Long.parseLong(docId);
+                            String[] prefixes = new String[] {
+                                "content://downloads/public_downloads",
+                                "content://downloads/my_downloads"
+                            };
+                            for (String prefix : prefixes) {
+                                Uri dlUri = ContentUris.withAppendedId(Uri.parse(prefix), numericId);
+                                String hit = queryDataColumn(resolver, dlUri, null, null);
+                                if (hit != null) return hit;
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            } else if ("com.android.providers.media.documents".equals(auth)) {
+                String docId = DocumentsContract.getDocumentId(uri);
+                if (docId != null) {
+                    int colon = docId.indexOf(':');
+                    if (colon > 0) {
+                        String kind = docId.substring(0, colon);
+                        String idPart = docId.substring(colon + 1);
+                        Uri mediaUri = null;
+                        if ("image".equals(kind)) {
+                            mediaUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                        } else if ("video".equals(kind)) {
+                            mediaUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                        } else if ("audio".equals(kind)) {
+                            mediaUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                        } else if ("document".equals(kind)) {
+                            mediaUri = MediaStore.Files.getContentUri("external");
+                        }
+                        if (mediaUri != null) {
+                            String hit = queryDataColumn(
+                                resolver,
+                                mediaUri,
+                                MediaStore.MediaColumns._ID + "=?",
+                                new String[] { idPart }
+                            );
+                            if (hit != null) return hit;
+                        }
+                    }
+                }
+            } else if ("media".equals(auth)) {
+                String hit = queryDataColumn(resolver, uri, null, null);
+                if (hit != null) return hit;
             }
         } catch (Exception ignored) {
         }
@@ -159,14 +280,109 @@ public class BeamshareNative {
         return base;
     }
 
+    /**
+     * Zero-copy metadata lookup for Android content:// URIs during file selection.
+     * Returns either:
+     *   - "PATH:<abs_path>" if readable directly on disk
+     *   - "URI:<safe_name>\\n<size_bytes>\\n<mime>" without copying any bytes
+     *   - "ERR:<reason>" on failure
+     */
+    public static String inspectContentUri(Context ctx, String uriStr) {
+        try {
+            Uri uri = Uri.parse(uriStr);
+            String direct = tryResolveDirectPath(ctx, uri);
+            if (direct != null) {
+                return "PATH:" + direct;
+            }
+
+            ContentResolver resolver = ctx.getContentResolver();
+            String displayName = null;
+            long size = -1L;
+            Cursor cursor = null;
+            try {
+                cursor = resolver.query(
+                    uri,
+                    new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE },
+                    null,
+                    null,
+                    null
+                );
+                if (cursor != null && cursor.moveToFirst()) {
+                    int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx);
+                    }
+                    int sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx);
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (cursor != null) {
+                    try { cursor.close(); } catch (Exception ignored) {}
+                }
+            }
+
+            if (size <= 0L) {
+                AssetFileDescriptor afd = null;
+                try {
+                    afd = resolver.openAssetFileDescriptor(uri, "r");
+                    if (afd != null) {
+                        long len = afd.getLength();
+                        if (len >= 0L) {
+                            size = len;
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (afd != null) {
+                        try { afd.close(); } catch (Exception ignored) {}
+                    }
+                }
+            }
+
+            if (displayName == null || displayName.trim().isEmpty()) {
+                String last = uri.getLastPathSegment();
+                displayName = (last != null) ? last : "shared_file";
+            }
+
+            String mime = resolver.getType(uri);
+            String ext = (mime != null)
+                ? MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                : null;
+            String safeName = sanitizeName(displayName, ext);
+            String cleanMime = (mime != null) ? mime.replace('\\n', ' ').replace('\\r', ' ').trim() : "";
+            return "URI:" + safeName + "\\n" + Math.max(0L, size) + "\\n" + cleanMime;
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            return "ERR:" + e.getClass().getSimpleName() + (msg != null ? ": " + msg : "");
+        }
+    }
+
+    /**
+     * Opens a content:// URI as a detached Linux file descriptor for zero-copy streaming in Rust.
+     * Ownership transfers to caller on return value >= 0. Returns -1 if unavailable.
+     */
+    public static int openContentUriFd(Context ctx, String uriStr) {
+        try {
+            Uri uri = Uri.parse(uriStr);
+            ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd == null) {
+                return -1;
+            }
+            return pfd.detachFd();
+        } catch (Exception ignored) {
+            return -1;
+        }
+    }
+
     public static String resolveOrStageContentUri(Context ctx, String uriStr, String destDirStr) {
         try {
             Uri uri = Uri.parse(uriStr);
-            if (hasAllFilesAccess()) {
-                String direct = tryDirectPrimaryPath(uri);
-                if (direct != null) {
-                    return direct;
-                }
+            String direct = tryResolveDirectPath(ctx, uri);
+            if (direct != null) {
+                return direct;
             }
 
             ContentResolver resolver = ctx.getContentResolver();

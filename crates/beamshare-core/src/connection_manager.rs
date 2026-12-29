@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -31,6 +31,8 @@ use crate::transfer_protocol::{
 };
 use crate::BeamshareError;
 
+pub type FileOpener = Arc<dyn Fn(&Path) -> Result<std::fs::File, BeamshareError> + Send + Sync>;
+
 const IN_FLIGHT_WINDOW: usize = 32;
 const RECV_QUEUE_DEPTH: usize = 24;
 const SENDER_READ_DEPTH: usize = 6;
@@ -52,6 +54,7 @@ pub struct ConnectionManager {
     transfers: Arc<TransferManager>,
     notifier: NotificationManager,
     active_cancellations: RwLock<HashMap<String, CancellationToken>>,
+    file_opener: OnceLock<FileOpener>,
 }
 
 impl ConnectionManager {
@@ -71,7 +74,13 @@ impl ConnectionManager {
             transfers,
             notifier,
             active_cancellations: RwLock::new(HashMap::new()),
+            file_opener: OnceLock::new(),
         }
+    }
+
+    /// Register a platform-specific source file opener (used on Android to stream content:// FDs directly).
+    pub fn set_file_opener(&self, opener: FileOpener) {
+        let _ = self.file_opener.set(opener);
     }
 
     pub async fn register_cancel(&self, id: &str) -> CancellationToken {
@@ -860,9 +869,13 @@ impl ConnectionManager {
                 let file_size = f.size;
                 let reader_cancel = cancel_tok.clone();
                 let reader_fail = reader_failed.clone();
+                let file_opener = self.file_opener.get().cloned();
                 let reader_task = tokio::task::spawn_blocking(move || -> Result<String, BeamshareError> {
-                    let mut src_file = std::fs::File::open(&path)
-                        .map_err(|e| BeamshareError::Io(format!("open {:?}: {}", path, e)))?;
+                    let mut src_file = match file_opener {
+                        Some(ref open_fn) => open_fn(&path)?,
+                        None => std::fs::File::open(&path)
+                            .map_err(|e| BeamshareError::Io(format!("open {:?}: {}", path, e)))?,
+                    };
                     let mut file_hasher = Sha256::new();
                     let mut free_rx = free_rx;
 

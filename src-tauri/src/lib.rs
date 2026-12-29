@@ -71,20 +71,79 @@ async fn inspect_files(
         return Ok(Vec::new());
     }
 
-    let resolved = tauri::async_runtime::spawn_blocking(move || {
+    enum InspectedItem {
+        LocalPath(PathBuf),
+        #[allow(dead_code)]
+        Ready(SelectedFile),
+    }
+
+    let items = tauri::async_runtime::spawn_blocking(move || {
         let mut out = Vec::with_capacity(paths.len());
         for raw in paths {
-            out.push(resolve_selected_path(&app, &raw)?);
+            #[cfg(target_os = "android")]
+            {
+                let trimmed = raw.trim();
+                if trimmed.to_ascii_lowercase().starts_with("content://") {
+                    if let Ok(info) = crate::explorer::android_inspect_content_uri(trimmed) {
+                        match info {
+                            crate::explorer::AndroidUriInfo::DirectPath(path) => {
+                                out.push(InspectedItem::LocalPath(path));
+                                continue;
+                            }
+                            crate::explorer::AndroidUriInfo::ContentUri { name, size, mime }
+                                if size > 0 =>
+                            {
+                                let mime_type = if mime.is_empty() {
+                                    "application/octet-stream".to_string()
+                                } else {
+                                    mime
+                                };
+                                let file_type =
+                                    beamshare_core::file_picker::friendly_file_type(&name, &mime_type);
+                                out.push(InspectedItem::Ready(SelectedFile {
+                                    id: Uuid::new_v4().to_string(),
+                                    rel_path: name.clone(),
+                                    name,
+                                    size,
+                                    mime_type,
+                                    file_type,
+                                    disk_path: trimmed.to_string(),
+                                }));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            out.push(InspectedItem::LocalPath(resolve_selected_path(&app, &raw)?));
         }
-        Ok::<Vec<PathBuf>, String>(out)
+        Ok::<Vec<InspectedItem>, String>(out)
     })
     .await
     .map_err(|e| format!("Failed to prepare selected files: {e}"))??;
 
-    state
-        .engine
-        .inspect_files(&resolved)
-        .map_err(|e| e.to_string())
+    let mut local_paths = Vec::new();
+    let mut ready = Vec::new();
+    for item in items {
+        match item {
+            InspectedItem::LocalPath(p) => local_paths.push(p),
+            InspectedItem::Ready(f) => ready.push(f),
+        }
+    }
+
+    if !local_paths.is_empty() {
+        let mut inspected = state
+            .engine
+            .inspect_files(&local_paths)
+            .map_err(|e| e.to_string())?;
+        ready.append(&mut inspected);
+    }
+
+    if ready.is_empty() {
+        return Err("No readable files selected".to_string());
+    }
+    Ok(ready)
 }
 
 #[tauri::command]
@@ -466,6 +525,37 @@ pub fn run() {
 
             let engine = tauri::async_runtime::block_on(BeamshareEngine::start(config_dir))
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+            #[cfg(target_os = "android")]
+            {
+                let opener_handle = handle.clone();
+                engine.connections.set_file_opener(Arc::new(move |path| {
+                    let raw = path.to_string_lossy();
+                    if raw.to_ascii_lowercase().starts_with("content://") {
+                        match crate::explorer::android_open_content_uri_fd(&raw) {
+                            Ok(file) => return Ok(file),
+                            Err(fd_err) => {
+                                let staged = resolve_selected_path(&opener_handle, &raw).map_err(
+                                    |e| {
+                                        beamshare_core::BeamshareError::Io(format!(
+                                            "{fd_err}; fallback: {e}"
+                                        ))
+                                    },
+                                )?;
+                                return std::fs::File::open(&staged).map_err(|e| {
+                                    beamshare_core::BeamshareError::Io(format!(
+                                        "open {:?}: {}",
+                                        staged, e
+                                    ))
+                                });
+                            }
+                        }
+                    }
+                    std::fs::File::open(path).map_err(|e| {
+                        beamshare_core::BeamshareError::Io(format!("open {:?}: {}", path, e))
+                    })
+                }));
+            }
 
             let mut rx = engine.subscribe();
             let emit_handle = handle.clone();

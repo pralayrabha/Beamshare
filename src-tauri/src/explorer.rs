@@ -328,6 +328,78 @@ mod android_native {
             Ok(res)
         })
     }
+    pub fn inspect_content_uri(uri: &str) -> Result<super::AndroidUriInfo, String> {
+        with_bridge(|env, ctx, cls| {
+            let j_uri = env.new_string(uri).map_err(|e| e.to_string())?;
+            let out = env
+                .call_static_method(
+                    cls,
+                    "inspectContentUri",
+                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(ctx), JValue::Object(&j_uri)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("inspectContentUri failed: {e}")
+                })?
+                .l()
+                .map_err(|e| format!("inspectContentUri return decode failed: {e}"))?;
+            let j_str = jni::objects::JString::from(out);
+            let res: String = env
+                .get_string(&j_str)
+                .map_err(|e| format!("Metadata UTF-8 decode failed: {e}"))?
+                .into();
+            if let Some(err) = res.strip_prefix("ERR:") {
+                return Err(err.to_string());
+            }
+            if let Some(path) = res.strip_prefix("PATH:") {
+                return Ok(super::AndroidUriInfo::DirectPath(PathBuf::from(path)));
+            }
+            if let Some(payload) = res.strip_prefix("URI:") {
+                let mut parts = payload.splitn(3, '\n');
+                let name = parts.next().unwrap_or("shared_file").to_string();
+                let size = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let mime = parts.next().unwrap_or("").to_string();
+                return Ok(super::AndroidUriInfo::ContentUri { name, size, mime });
+            }
+            Err(format!("Unexpected metadata response: {res}"))
+        })
+    }
+
+    pub fn open_content_uri_fd(uri: &str) -> Result<std::fs::File, String> {
+        use std::os::unix::io::FromRawFd;
+        with_bridge(|env, ctx, cls| {
+            let j_uri = env.new_string(uri).map_err(|e| e.to_string())?;
+            let fd = env
+                .call_static_method(
+                    cls,
+                    "openContentUriFd",
+                    "(Landroid/content/Context;Ljava/lang/String;)I",
+                    &[JValue::Object(ctx), JValue::Object(&j_uri)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("openContentUriFd failed: {e}")
+                })?
+                .i()
+                .map_err(|e| format!("openContentUriFd return decode failed: {e}"))?;
+            if fd < 0 {
+                return Err("ContentResolver could not open file descriptor".to_string());
+            }
+            // SAFETY: BeamshareNative.openContentUriFd calls ParcelFileDescriptor.detachFd(),
+            // transferring sole ownership of this valid descriptor to std::fs::File.
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        })
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) enum AndroidUriInfo {
+    DirectPath(PathBuf),
+    ContentUri { name: String, size: u64, mime: String },
 }
 
 #[cfg(target_os = "android")]
@@ -335,6 +407,16 @@ pub(crate) fn android_stage_content_uri(uri: &str, dest_dir: &PathBuf) -> Result
     let dir_str = dest_dir.display().to_string();
     let out = android_native::stage_content_uri(uri, &dir_str)?;
     Ok(PathBuf::from(out))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_inspect_content_uri(uri: &str) -> Result<AndroidUriInfo, String> {
+    android_native::inspect_content_uri(uri)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_open_content_uri_fd(uri: &str) -> Result<std::fs::File, String> {
+    android_native::open_content_uri_fd(uri)
 }
 
 fn has_all_files_access() -> bool {
