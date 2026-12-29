@@ -353,7 +353,7 @@ mod android_native {
                 return Err(err.to_string());
             }
             if let Some(path) = res.strip_prefix("PATH:") {
-                return Ok(super::AndroidUriInfo::DirectPath(PathBuf::from(path)));
+                return Ok(super::AndroidUriInfo::DirectPath(std::path::PathBuf::from(path)));
             }
             if let Some(payload) = res.strip_prefix("URI:") {
                 let mut parts = payload.splitn(3, '\n');
