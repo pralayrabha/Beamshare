@@ -120,6 +120,23 @@ public class BeamshareNative {
         ctx.startActivity(intent);
     }
 
+    public static void openStreamUrl(Context ctx, String url, String mime) {
+        Uri uri = Uri.parse(url);
+        String resolvedMime = (mime == null || mime.isEmpty()) ? "*/*" : mime;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, resolvedMime);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent chooser = Intent.createChooser(intent, "Stream with");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(chooser);
+        } catch (Exception e) {
+            Intent fallback = new Intent(Intent.ACTION_VIEW, uri);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(fallback);
+        }
+    }
+
     private static String checkReadableFile(String path) {
         if (path == null || path.isEmpty()) {
             return null;

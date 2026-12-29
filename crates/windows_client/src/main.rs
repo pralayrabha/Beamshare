@@ -366,6 +366,8 @@ struct FolderPickerState {
 
 enum AppMsg {
     DirectoryLoaded { path: String, entries: Vec<FileEntry> },
+    StreamTokenReady(String),
+    StreamUrlReady { name: String, size: u64, rel_path: String, url: String },
     ConnectFailed(String),
     OpError(String),
     DownloadFinished { name: String, size: u64, path: PathBuf, is_stream: bool },
@@ -391,6 +393,7 @@ struct PhoneStreamApp {
     pin_input: String,
     show_pin: bool,
     client: Option<ApiClient>,
+    stream_token: String,
     connected_name: String,
     connected_platform: String,
     current_path: String,
@@ -448,6 +451,7 @@ impl PhoneStreamApp {
             pin_input: String::new(),
             show_pin: false,
             client: None,
+            stream_token: String::new(),
             connected_name: String::new(),
             connected_platform: String::new(),
             current_path: String::new(),
@@ -512,9 +516,20 @@ impl PhoneStreamApp {
                     self.current_path = path;
                     self.entries = entries;
                 }
+                AppMsg::StreamTokenReady(tok) => {
+                    self.stream_token = tok;
+                }
+                AppMsg::StreamUrlReady { name, size, rel_path, url } => {
+                    self.record_history("stream", name.clone(), size, rel_path);
+                    self.status_note = Some(format!("Streaming directly: {name}"));
+                    std::thread::spawn(move || {
+                        let _ = open::that(&url);
+                    });
+                }
                 AppMsg::ConnectFailed(err) => {
                     self.busy = false;
                     self.client = None;
+                    self.stream_token.clear();
                     self.connected_name.clear();
                     self.connected_platform.clear();
                     self.error_banner = Some(err);
@@ -634,6 +649,9 @@ impl PhoneStreamApp {
                                 path: String::new(),
                                 entries,
                             });
+                            if let Ok(tok) = c_clone.get_stream_token().await {
+                                let _ = tx.send(AppMsg::StreamTokenReady(tok));
+                            }
                         }
                         Err(e) => {
                             let _ = tx.send(AppMsg::ConnectFailed(e));
@@ -654,6 +672,7 @@ impl PhoneStreamApp {
                 client.disconnect().await;
             });
         }
+        self.stream_token.clear();
         self.connected_name.clear();
         self.connected_platform.clear();
         self.current_path.clear();
@@ -685,6 +704,50 @@ impl PhoneStreamApp {
             match client.list_files(&rel_path).await {
                 Ok(entries) => {
                     let _ = tx.send(AppMsg::DirectoryLoaded { path: rel_path, entries });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::OpError(e));
+                }
+            }
+        });
+    }
+
+    fn start_direct_stream(&mut self, entry: FileEntry) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.error_banner = None;
+        if !self.stream_token.is_empty() {
+            match client.build_stream_url(&entry.path, &self.stream_token) {
+                Ok(url) => {
+                    self.record_history("stream", entry.name.clone(), entry.size, entry.path);
+                    self.status_note = Some(format!("Streaming directly: {}", entry.name));
+                    std::thread::spawn(move || {
+                        let _ = open::that(&url);
+                    });
+                }
+                Err(e) => self.error_banner = Some(e),
+            }
+            return;
+        }
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client.get_stream_token().await {
+                Ok(tok) => {
+                    let _ = tx.send(AppMsg::StreamTokenReady(tok.clone()));
+                    match client.build_stream_url(&entry.path, &tok) {
+                        Ok(url) => {
+                            let _ = tx.send(AppMsg::StreamUrlReady {
+                                name: entry.name,
+                                size: entry.size,
+                                rel_path: entry.path,
+                                url,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppMsg::OpError(e));
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = tx.send(AppMsg::OpError(e));
@@ -2031,11 +2094,11 @@ impl PhoneStreamApp {
                     ui.separator();
                     if !entry.is_dir {
                         if ui
-                            .add_sized([240.0, 32.0], egui::Button::new("▶  Stream (Open in Default Player)"))
+                            .add_sized([240.0, 32.0], egui::Button::new("▶  Stream (Direct — No Copy)"))
                             .clicked()
                         {
                             self.action_entry = None;
-                            self.start_download(entry.clone(), true, true);
+                            self.start_direct_stream(entry.clone());
                         }
                         if ui
                             .add_sized([240.0, 30.0], egui::Button::new("⬇  Download Copy"))

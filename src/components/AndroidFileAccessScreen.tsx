@@ -56,6 +56,7 @@ import {
   listExplorerFiles,
   moveExplorerEntry,
   openAllFilesAccess,
+  openStreamUrl,
   pickDownloadFolder,
   pickRawUploadPaths,
   startFileServer,
@@ -104,6 +105,36 @@ function getFileCategory(entry: RemoteFileEntry): FileCategory {
 function isMediaKind(entry: RemoteFileEntry): boolean {
   const c = getFileCategory(entry);
   return c === "video" || c === "audio" || c === "image";
+}
+
+function guessStreamMime(name: string): string {
+  const ext = fileExt(name);
+  const map: Record<string, string> = {
+    mp4: "video/mp4",
+    m4v: "video/mp4",
+    mkv: "video/x-matroska",
+    webm: "video/webm",
+    mov: "video/quicktime",
+    avi: "video/x-msvideo",
+    "3gp": "video/3gpp",
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    ogg: "audio/ogg",
+    flac: "audio/flac",
+    m4a: "audio/mp4",
+    aac: "audio/aac",
+    opus: "audio/opus",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    gif: "image/gif",
+    webp: "image/webp",
+    bmp: "image/bmp",
+    svg: "image/svg+xml",
+    pdf: "application/pdf",
+    txt: "text/plain",
+  };
+  return map[ext] || "*/*";
 }
 
 function formatModified(ts: number): string {
@@ -345,6 +376,13 @@ export function AndroidFileAccessScreen({
 
   // Upload & Stream/Download live progress popups
   const [activeTransfer, setActiveTransfer] = useState<ExplorerProgressEvent | null>(null);
+  const [streamPreview, setStreamPreview] = useState<{
+    entry: RemoteFileEntry;
+    url: string;
+    mime: string;
+    kind: "video" | "audio" | "image" | "pdf";
+    error?: string;
+  } | null>(null);
 
   // --- Host / Share This Device state ---
   const [serverStatus, setServerStatus] = useState<FileServerStatus | null>(null);
@@ -509,6 +547,7 @@ export function AndroidFileAccessScreen({
     setConnectedLabel("");
     setConnectedPlatform("");
     setStreamToken("");
+    setStreamPreview(null);
     setEntries([]);
     setCurrentPath("");
     setActionEntry(null);
@@ -534,6 +573,47 @@ export function AndroidFileAccessScreen({
     setActionEntry(null);
     setClientErr(null);
     const tid = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    if (mode === "stream") {
+      try {
+        let tok = streamToken;
+        if (!tok) {
+          tok = await getExplorerStreamToken(host, parsedPort, pin.trim());
+          setStreamToken(tok);
+        }
+        if (!tok) {
+          throw new Error("Could not initialize direct stream session.");
+        }
+        const url = buildStreamUrl(host, parsedPort, entry.path, tok);
+        const mime = guessStreamMime(entry.name);
+        const cat = getFileCategory(entry);
+
+        onRecordHistory?.([
+          {
+            transfer_id: tid,
+            direction: "stream",
+            peer_name: connectedLabel || "Remote Device",
+            file_name: entry.name,
+            size: entry.size,
+            sha256_verified: false,
+            saved_path: entry.path,
+          },
+        ]);
+
+        if (cat === "video" || cat === "audio" || cat === "image" || (cat === "pdf" && !isAndroid)) {
+          setStreamPreview({ entry, url, mime, kind: cat });
+        } else {
+          await openStreamUrl(url, mime);
+          onNotify("Streaming directly", entry.name, "success");
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setClientErr(msg);
+        onNotify("Could not stream file", msg, "error");
+      }
+      return;
+    }
+
     activeTidRef.current = tid;
     setActiveTransfer({
       transfer_id: tid,
@@ -556,14 +636,14 @@ export function AndroidFileAccessScreen({
         pin.trim(),
         entry.path,
         entry.name,
-        mode === "stream" || !isAndroid,
+        !isAndroid,
         { transferId: tid, destMode: mode }
       );
       markTidClosed(tid);
       onRecordHistory?.([
         {
           transfer_id: tid,
-          direction: mode === "stream" ? "stream" : "download",
+          direction: "download",
           peer_name: connectedLabel || "Remote Device",
           file_name: entry.name,
           size: entry.size,
@@ -571,11 +651,7 @@ export function AndroidFileAccessScreen({
           saved_path: saved,
         },
       ]);
-      if (mode === "save") {
-        onNotify("File saved", saved, "success");
-      } else {
-        onNotify("Opened in default player", entry.name, "success");
-      }
+      onNotify("File saved", saved, "success");
     } catch (e) {
       markTidClosed(tid);
       const msg = e instanceof Error ? e.message : String(e);
@@ -583,7 +659,7 @@ export function AndroidFileAccessScreen({
         onNotify("Cancelled", entry.name, "warning");
       } else {
         setClientErr(msg);
-        onNotify(mode === "stream" ? "Could not open media" : "Download failed", msg, "error");
+        onNotify("Download failed", msg, "error");
       }
     } finally {
       markTidClosed(tid);
@@ -1601,7 +1677,7 @@ export function AndroidFileAccessScreen({
                     className="flex w-full items-center gap-3 rounded-2xl bg-violet-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-violet-700"
                   >
                     <Play className="h-4 w-4 fill-current" />
-                    {isMediaKind(actionEntry) ? "Stream (Open in Media Player)" : "Open with Default App"}
+                    {isMediaKind(actionEntry) ? "Stream (Direct — No Copy)" : "Open Directly (No Copy)"}
                   </button>
                   <button
                     type="button"
@@ -1797,6 +1873,143 @@ export function AndroidFileAccessScreen({
               <X className="h-3.5 w-3.5" />
               Cancel
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* DIRECT ZERO-COPY STREAMING PLAYER MODAL */}
+      {streamPreview && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-6"
+          onClick={(e) => e.target === e.currentTarget && setStreamPreview(null)}
+        >
+          <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-3xl border border-slate-700 bg-slate-900 text-white shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-bold">{streamPreview.entry.name}</p>
+                <p className="text-[11px] text-emerald-400">
+                  Direct live stream · No download or cache copy
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    openStreamUrl(streamPreview.url, streamPreview.mime).catch((e) => {
+                      setClientErr(e instanceof Error ? e.message : String(e));
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-500"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  External Player
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStreamPreview(null)}
+                  className="rounded-full p-1.5 text-slate-300 transition hover:bg-slate-800 hover:text-white"
+                  aria-label="Close player"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-1 items-center justify-center overflow-auto bg-black p-2 sm:p-4">
+              {streamPreview.kind === "video" && !streamPreview.error && (
+                <video
+                  key={streamPreview.url}
+                  src={streamPreview.url}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-h-[72vh] w-full rounded-xl bg-black"
+                  onError={() =>
+                    setStreamPreview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            error:
+                              "This video format cannot play inline. Use External Player above (streams directly without downloading).",
+                          }
+                        : null
+                    )
+                  }
+                />
+              )}
+              {streamPreview.kind === "audio" && !streamPreview.error && (
+                <div className="flex w-full max-w-md flex-col items-center gap-4 rounded-2xl bg-slate-900/90 p-6">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-pink-500/20 text-pink-400">
+                    <FileAudio className="h-9 w-9" />
+                  </div>
+                  <p className="w-full truncate text-center text-sm font-semibold">
+                    {streamPreview.entry.name}
+                  </p>
+                  <audio
+                    key={streamPreview.url}
+                    src={streamPreview.url}
+                    controls
+                    autoPlay
+                    className="w-full"
+                    onError={() =>
+                      setStreamPreview((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              error:
+                                "This audio format cannot play inline. Use External Player above (streams directly without downloading).",
+                            }
+                          : null
+                      )
+                    }
+                  />
+                </div>
+              )}
+              {streamPreview.kind === "image" && !streamPreview.error && (
+                <img
+                  key={streamPreview.url}
+                  src={streamPreview.url}
+                  alt={streamPreview.entry.name}
+                  className="max-h-[75vh] max-w-full rounded-xl object-contain"
+                  onError={() =>
+                    setStreamPreview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            error:
+                              "Could not display image inline. Use External Player above to view directly.",
+                          }
+                        : null
+                    )
+                  }
+                />
+              )}
+              {streamPreview.kind === "pdf" && !streamPreview.error && (
+                <iframe
+                  key={streamPreview.url}
+                  src={streamPreview.url}
+                  title={streamPreview.entry.name}
+                  className="h-[74vh] w-full rounded-xl bg-white"
+                />
+              )}
+              {streamPreview.error && (
+                <div className="max-w-md space-y-4 rounded-2xl border border-slate-700 bg-slate-900 p-6 text-center">
+                  <p className="text-sm text-slate-200">{streamPreview.error}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openStreamUrl(streamPreview.url, streamPreview.mime).catch((e) => {
+                        setClientErr(e instanceof Error ? e.message : String(e));
+                      });
+                    }}
+                    className="inline-flex items-center gap-2 rounded-full bg-violet-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-violet-500"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    Open in External Player
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

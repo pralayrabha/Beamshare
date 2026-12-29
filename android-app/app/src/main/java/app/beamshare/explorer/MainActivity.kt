@@ -10,7 +10,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -50,6 +52,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -884,6 +889,7 @@ private fun BrowseAndStreamScreen(
     var progress by remember { mutableStateOf<TransferProgressState?>(null) }
     var transferGen by remember { mutableStateOf(0L) }
     var activeCancel by remember { mutableStateOf<AtomicBoolean?>(null) }
+    var streamPreview by remember { mutableStateOf<Triple<RemoteEntry, String, String>?>(null) }
 
     val portNum = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 8080
 
@@ -892,6 +898,44 @@ private fun BrowseAndStreamScreen(
         activeCancel?.set(true)
         activeCancel = null
         progress = null
+    }
+
+    fun startDirectStream(entry: RemoteEntry) {
+        actionEntry = null
+        errorMsg = null
+        scope.launch {
+            val tok = streamToken.ifBlank {
+                withContext(Dispatchers.IO) {
+                    PhoneStreamClient.getStreamToken(host, portNum, pin)
+                }.also { fetched ->
+                    if (fetched.isNotBlank()) streamToken = fetched
+                }
+            }
+            if (tok.isBlank()) {
+                errorMsg = "Could not start direct stream session."
+                return@launch
+            }
+            val url = PhoneStreamClient.buildStreamUrl(host, portNum, entry.path, tok)
+            onRecordHistory(
+                "stream",
+                entry.name,
+                connectedLabel.ifBlank { "Remote Device" },
+                entry.size,
+                entry.path
+            )
+            val ext = fileExt(entry.name)
+            val kind = when (ext) {
+                "mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp" -> "video"
+                "mp3", "wav", "ogg", "flac", "m4a", "aac", "opus" -> "audio"
+                "jpg", "jpeg", "png", "gif", "webp", "bmp" -> "image"
+                else -> "external"
+            }
+            if (kind == "external") {
+                PhoneStreamClient.openStreamUrl(context, url, entry.name)
+            } else {
+                streamPreview = Triple(entry, url, kind)
+            }
+        }
     }
 
     DisposableEffect(connected) {
@@ -967,17 +1011,17 @@ private fun BrowseAndStreamScreen(
     }
 
     fun startStreamOrDownload(entry: RemoteEntry, isStream: Boolean) {
+        if (isStream) {
+            startDirectStream(entry)
+            return
+        }
         actionEntry = null
         transferGen += 1L
         val myGen = transferGen
         val flag = AtomicBoolean(false)
         activeCancel = flag
         progress = TransferProgressState(false, entry.name, 1, 1, 0, entry.size, 0.0, null)
-        val destDir = if (isStream) {
-            File(context.cacheDir, "PhoneStreamCache")
-        } else {
-            File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir, "PhoneStream")
-        }
+        val destDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir, "PhoneStream")
         scope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
@@ -987,24 +1031,19 @@ private fun BrowseAndStreamScreen(
                         }
                     }
                 }
-                // Always clear loading dialog BEFORE launching external media player!
                 if (transferGen == myGen) {
                     transferGen += 1L
                     activeCancel = null
                     progress = null
                 }
                 onRecordHistory(
-                    if (isStream) "stream" else "download",
+                    "download",
                     entry.name,
                     connectedLabel.ifBlank { "Remote Device" },
                     entry.size,
                     file.absolutePath
                 )
-                if (isStream) {
-                    PhoneStreamClient.openFileInDefaultPlayer(context, file)
-                } else {
-                    Toast.makeText(context, "Saved: ${file.name}", Toast.LENGTH_SHORT).show()
-                }
+                Toast.makeText(context, "Saved: ${file.name}", Toast.LENGTH_SHORT).show()
             } catch (_: InterruptedException) {
                 Toast.makeText(context, "Cancelled", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -1160,6 +1199,7 @@ private fun BrowseAndStreamScreen(
                             scope.launch(Dispatchers.IO) { PhoneStreamClient.disconnect(h, p, k) }
                             connected = false
                             streamToken = ""
+                            streamPreview = null
                             entries = emptyList()
                             currentPath = ""
                             errorMsg = null
@@ -1298,7 +1338,7 @@ private fun BrowseAndStreamScreen(
                         Button(onClick = { startStreamOrDownload(item, true) }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Stream (Default Player)")
+                            Text("Stream (Direct — No Copy)")
                         }
                         OutlinedButton(onClick = { startStreamOrDownload(item, false) }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Rounded.Download, contentDescription = null)
@@ -1514,6 +1554,160 @@ private fun BrowseAndStreamScreen(
                 }
             }
         )
+    }
+
+    // Direct zero-copy streaming dialog (VideoView / Audio / in-memory Image) — no disk cache!
+    streamPreview?.let { (entry, url, kind) ->
+        var buffering by remember(url) { mutableStateOf(true) }
+        var streamError by remember(url) { mutableStateOf<String?>(null) }
+        var imageBmp by remember(url) { mutableStateOf<Bitmap?>(null) }
+
+        LaunchedEffect(url, kind) {
+            if (kind == "image") {
+                buffering = true
+                val loaded = withContext(Dispatchers.IO) {
+                    PhoneStreamClient.loadImageThumbnail(url, 1600)
+                }
+                if (loaded != null) {
+                    imageBmp = loaded
+                } else {
+                    streamError = "Could not load image inline. Use External Player below."
+                }
+                buffering = false
+            }
+        }
+
+        Dialog(
+            onDismissRequest = { streamPreview = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xFF0F172A),
+                modifier = Modifier
+                    .fillMaxWidth(0.95f)
+                    .wrapContentHeight()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                entry.name,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "Direct live stream · No download or cache copy",
+                                color = Color(0xFF34D399),
+                                fontSize = 11.sp
+                            )
+                        }
+                        IconButton(onClick = { streamPreview = null }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (kind == "audio") 180.dp else 300.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (streamError != null) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(streamError ?: "", color = Color(0xFFE2E8F0), fontSize = 13.sp)
+                                Button(onClick = { PhoneStreamClient.openStreamUrl(context, url, entry.name) }) {
+                                    Icon(Icons.Rounded.OpenInNew, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Open in External Player")
+                                }
+                            }
+                        } else if (kind == "image") {
+                            val bmp = imageBmp
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = entry.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else if (buffering) {
+                                CircularProgressIndicator(color = Color.White)
+                            }
+                        } else {
+                            var videoRef by remember(url) { mutableStateOf<VideoView?>(null) }
+                            DisposableEffect(url) {
+                                onDispose {
+                                    try {
+                                        videoRef?.stopPlayback()
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                            AndroidView(
+                                factory = { ctx ->
+                                    VideoView(ctx).apply {
+                                        val mc = MediaController(ctx)
+                                        mc.setAnchorView(this)
+                                        setMediaController(mc)
+                                        setOnPreparedListener { mp ->
+                                            buffering = false
+                                            mp.isLooping = false
+                                            start()
+                                        }
+                                        setOnErrorListener { _, _, _ ->
+                                            buffering = false
+                                            streamError = "This format cannot play inline. Use External Player below (streams directly without downloading)."
+                                            true
+                                        }
+                                        setVideoURI(Uri.parse(url))
+                                        videoRef = this
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            if (buffering) {
+                                CircularProgressIndicator(color = Color.White)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { PhoneStreamClient.openStreamUrl(context, url, entry.name) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(Icons.Rounded.OpenInNew, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("External Player")
+                        }
+                        OutlinedButton(
+                            onClick = { streamPreview = null },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text("Close", color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

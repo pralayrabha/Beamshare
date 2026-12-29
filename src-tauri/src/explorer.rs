@@ -296,6 +296,28 @@ mod android_native {
         })
     }
 
+    pub fn open_stream_url(url: &str, mime: &str) -> Result<(), String> {
+        with_bridge(|env, ctx, cls| {
+            let j_url = env.new_string(url).map_err(|e| e.to_string())?;
+            let j_mime = env.new_string(mime).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                cls,
+                "openStreamUrl",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(ctx),
+                    JValue::Object(&j_url),
+                    JValue::Object(&j_mime),
+                ],
+            )
+            .map_err(|e| {
+                let _ = env.exception_clear();
+                format!("Could not open stream URL: {e}")
+            })?;
+            Ok(())
+        })
+    }
+
     pub fn stage_content_uri(uri: &str, dest_dir: &str) -> Result<String, String> {
         with_bridge(|env, ctx, cls| {
             let j_uri = env.new_string(uri).map_err(|e| e.to_string())?;
@@ -598,6 +620,24 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
         open::that(trimmed).map_err(|e| format!("Failed opening link: {e}"))
+    }
+}
+
+#[tauri::command]
+pub fn open_stream_url(url: String, mime: Option<String>) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http/https URLs are allowed.".to_string());
+    }
+    #[cfg(target_os = "android")]
+    {
+        let m = mime.as_deref().unwrap_or("*/*");
+        android_native::open_stream_url(trimmed, m)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = mime;
+        open::that(trimmed).map_err(|e| format!("Failed opening stream: {e}"))
     }
 }
 

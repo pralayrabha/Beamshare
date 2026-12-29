@@ -592,6 +592,7 @@ pub fn run() {
             explorer::stop_file_server,
             explorer::explorer_open_all_files_access,
             explorer::open_external_url,
+            explorer::open_stream_url,
             explorer::explorer_discover_devices,
             explorer::explorer_list_files,
             explorer::explorer_disconnect,

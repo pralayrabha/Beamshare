@@ -297,6 +297,14 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 }
 
+export async function openStreamUrl(url: string, mime = "*/*"): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke("open_stream_url", { url, mime });
+}
+
 export async function startFileServer(opts?: {
   rootPath?: string;
   pin?: string;

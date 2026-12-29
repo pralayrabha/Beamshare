@@ -152,6 +152,35 @@ impl ApiClient {
             .map_err(|e| format!("Invalid directory response: {e}"))
     }
 
+    pub async fn get_stream_token(&self) -> Result<String, String> {
+        let resp = self
+            .http
+            .get(format!("{}/api/stream-token", self.base_url))
+            .header(AUTH_PIN_HEADER, &self.pin)
+            .send()
+            .await
+            .map_err(|e| format!("Stream session error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(parse_api_error(resp).await);
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid stream token response: {e}"))?;
+        body.get("token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "Server returned empty stream token".to_string())
+    }
+
+    pub fn build_stream_url(&self, rel_path: &str, token: &str) -> Result<String, String> {
+        let endpoint = format!("{}/api/download", self.base_url);
+        let url = reqwest::Url::parse_with_params(&endpoint, &[("path", rel_path), ("token", token)])
+            .map_err(|e| format!("Failed building stream URL: {e}"))?;
+        Ok(url.to_string())
+    }
+
     pub async fn disconnect(&self) {
         let _ = self
             .http
