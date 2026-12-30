@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
@@ -14,7 +14,10 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use shared::{ApiErrorBody, FileEntry, FileExplorerError, MoveCopyRequest, AUTH_PIN_HEADER};
+use shared::{
+    ActivityLogRequest, ApiErrorBody, FileEntry, FileExplorerError, MoveCopyRequest,
+    ServerHistoryEvent, AUTH_PIN_HEADER,
+};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tower_http::services::ServeFile;
@@ -27,6 +30,7 @@ use crate::path_guard::{
 const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB streaming buffer
 const UPLOAD_WRITE_BUF_SIZE: usize = 2 * 1024 * 1024; // 2 MiB buffered flash write
 const CLIENT_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+const MAX_SERVER_HISTORY: usize = 500;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -35,25 +39,98 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_secs() -> u64 {
+    now_ms() / 1000
+}
+
+fn random_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// Generates a random 6-digit PIN from OS entropy via UUIDv4 with rejection sampling.
+pub fn generate_random_pin(avoid: Option<&str>) -> String {
+    const LIMIT: u64 = (u64::MAX / 1_000_000) * 1_000_000;
+    loop {
+        let b = *Uuid::new_v4().as_bytes();
+        let val = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if val >= LIMIT {
+            continue;
+        }
+        let pin = format!("{:06}", val % 1_000_000);
+        if avoid.map(|old| old == pin).unwrap_or(false) {
+            continue;
+        }
+        return pin;
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerState {
     pub canonical_root: Arc<PathBuf>,
-    pub pin: Arc<String>,
-    pub stream_token: Arc<String>,
+    pub pin: Arc<RwLock<String>>,
+    pub stream_token: Arc<RwLock<String>>,
+    pub session_id: Arc<String>,
     pub client_connected: Arc<AtomicBool>,
     pub last_client_ms: Arc<AtomicU64>,
+    pub history: Arc<Mutex<Vec<ServerHistoryEvent>>>,
 }
 
 impl ServerState {
     pub fn new(canonical_root: PathBuf, pin: String) -> Self {
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         Self {
             canonical_root: Arc::new(canonical_root),
-            pin: Arc::new(pin),
-            stream_token: Arc::new(token),
+            pin: Arc::new(RwLock::new(pin)),
+            stream_token: Arc::new(RwLock::new(random_token())),
+            session_id: Arc::new(Uuid::new_v4().simple().to_string()),
             client_connected: Arc::new(AtomicBool::new(false)),
             last_client_ms: Arc::new(AtomicU64::new(0)),
+            history: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn current_pin(&self) -> String {
+        self.pin.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn current_stream_token(&self) -> String {
+        self.stream_token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn rotate_pin_and_disconnect(&self) -> String {
+        self.client_connected.store(false, Ordering::Relaxed);
+        self.last_client_ms.store(0, Ordering::Relaxed);
+        let next_pin = {
+            let old = self.current_pin();
+            let candidate = generate_random_pin(Some(&old));
+            if let Ok(mut g) = self.pin.write() {
+                *g = candidate.clone();
+            }
+            candidate
+        };
+        if let Ok(mut g) = self.stream_token.write() {
+            *g = random_token();
+        }
+        next_pin
+    }
+
+    pub fn record_history(&self, ev: ServerHistoryEvent) {
+        if let Ok(mut g) = self.history.lock() {
+            g.push(ev);
+            if g.len() > MAX_SERVER_HISTORY {
+                let extra = g.len() - MAX_SERVER_HISTORY;
+                g.drain(0..extra);
+            }
+        }
+    }
+
+    pub fn drain_history(&self) -> Vec<ServerHistoryEvent> {
+        self.history
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 
     pub fn is_client_connected(&self) -> bool {
@@ -73,8 +150,7 @@ impl ServerState {
     }
 
     fn mark_disconnected(&self) {
-        self.client_connected.store(false, Ordering::Relaxed);
-        self.last_client_ms.store(0, Ordering::Relaxed);
+        let _ = self.rotate_pin_and_disconnect();
     }
 }
 
@@ -133,12 +209,17 @@ async fn auth_pin_middleware(
         .unwrap_or("");
 
     let path = req.uri().path();
-    let pin_ok = ct_eq_str(&state.pin, supplied_pin);
+    let current_pin = state.current_pin();
+    let pin_ok = ct_eq_str(&current_pin, supplied_pin);
     let is_download = path.ends_with("/download");
-    let token_ok = is_download
-        && extract_query_token(req.uri().query())
-            .map(|t| ct_eq_str(&state.stream_token, &t))
-            .unwrap_or(false);
+    let token_ok = if is_download {
+        let current_tok = state.current_stream_token();
+        extract_query_token(req.uri().query())
+            .map(|t| ct_eq_str(&current_tok, &t))
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     if !pin_ok && !token_ok {
         return error_response(FileExplorerError::Unauthorized(
@@ -153,17 +234,61 @@ async fn auth_pin_middleware(
     next.run(req).await
 }
 
-/// `GET /health` — minimal unauthenticated liveness check (exposes no file info).
-async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
+/// `GET /health` — minimal unauthenticated liveness check exposing only server session_id.
+async fn health(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "session_id": state.session_id.as_str(),
+    }))
+}
+
+/// `GET /api/ping` — authenticated heartbeat used by clients to detect server stop / PIN rotation.
+async fn ping(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "session_id": state.session_id.as_str(),
+    }))
 }
 
 /// `GET /api/stream-token` — returns the session's random streaming token (requires `X-Auth-Pin`).
 async fn get_stream_token(State(state): State<ServerState>) -> impl IntoResponse {
-    Json(serde_json::json!({ "token": state.stream_token.as_str() }))
+    Json(serde_json::json!({ "token": state.current_stream_token() }))
 }
 
-/// `POST /api/disconnect` — notifies host that the client disconnected cleanly.
+/// `POST /api/activity` — records a Live / Download / Move / Upload event on the host's history.
+async fn record_activity(
+    State(state): State<ServerState>,
+    Json(body): Json<ActivityLogRequest>,
+) -> impl IntoResponse {
+    let action = match body.action.trim().to_ascii_lowercase().as_str() {
+        "live" | "stream" => "live",
+        "download" => "download",
+        "move" => "move",
+        "upload" => "upload",
+        _ => "action",
+    }
+    .to_string();
+    let peer_name = if body.client_name.trim().is_empty() {
+        "Remote Device".to_string()
+    } else {
+        body.client_name.trim().chars().take(60).collect()
+    };
+    let file_name: String = body.file_name.trim().chars().take(200).collect();
+    let detail: String = body.detail.trim().chars().take(300).collect();
+    if !file_name.is_empty() {
+        state.record_history(ServerHistoryEvent {
+            action,
+            file_name,
+            peer_name,
+            size: body.size,
+            detail,
+            ts_secs: now_secs(),
+        });
+    }
+    Json(serde_json::json!({ "recorded": true }))
+}
+
+/// `POST /api/disconnect` — disconnects the client and auto-rotates the 6-digit pairing PIN.
 async fn disconnect(State(state): State<ServerState>) -> impl IntoResponse {
     state.mark_disconnected();
     Json(serde_json::json!({ "disconnected": true }))
@@ -625,7 +750,9 @@ async fn delete_entry(
 /// Builds the Axum router with PIN auth middleware on `/api/*` and streaming upload limit disabled.
 pub fn build_router(state: ServerState) -> Router {
     let api = Router::new()
+        .route("/ping", get(ping))
         .route("/stream-token", get(get_stream_token))
+        .route("/activity", post(record_activity))
         .route("/disconnect", post(disconnect))
         .route("/files", get(list_files))
         .route("/download", get(download_file))

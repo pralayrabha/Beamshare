@@ -29,18 +29,70 @@ enum ActiveView {
     Browse,
     Share,
     History,
+    Settings,
     Privacy,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MoveCopyMode {
     Move,
+    #[allow(dead_code)]
     Copy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppSettings {
+    download_dir: String,
+}
+
+fn default_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PhoneStream")
+}
+
+fn settings_file_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PhoneStream")
+        .join("settings.json")
+}
+
+fn load_settings() -> AppSettings {
+    std::fs::read_to_string(settings_file_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .filter(|s| !s.download_dir.trim().is_empty())
+        .unwrap_or_else(|| AppSettings {
+            download_dir: default_download_dir().display().to_string(),
+        })
+}
+
+fn save_settings(settings: &AppSettings) {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(settings) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn folder_display_name(path: &std::path::Path) -> String {
+    let full = path.display().to_string();
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
+            return format!("{parent}/{name}");
+        }
+        return name.to_string();
+    }
+    full
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct HistoryEntry {
-    action: String, // "stream" | "download" | "upload" | "move" | "copy"
+    action: String, // "live" | "stream" | "download" | "upload" | "move" | "copy"
     file_name: String,
     peer_name: String,
     size: u64,
@@ -345,12 +397,44 @@ fn paint_more_vert(painter: &egui::Painter, rect: egui::Rect, hovered: bool, dot
     painter.circle_filled(egui::pos2(c.x, c.y + dy), r, dot_color);
 }
 
+/// Paints a crisp upper-right cross (X) button so modal close controls never render missing glyphs.
+fn close_x_button(ui: &mut egui::Ui, _id: impl std::hash::Hash, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tooltip);
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(220, 38, 38, 36),
+        );
+    }
+    let c = rect.center();
+    let d = 5.5_f32;
+    let color = if resp.hovered() {
+        Color32::from_rgb(220, 38, 38)
+    } else if ui.visuals().dark_mode {
+        Color32::from_rgb(203, 213, 225)
+    } else {
+        Color32::from_rgb(71, 85, 105)
+    };
+    let stroke = Stroke::new(1.9_f32, color);
+    painter.line_segment([egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)], stroke);
+    painter.line_segment([egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)], stroke);
+    resp
+}
+
+fn format_speed_mbps(bytes_per_sec: f64) -> String {
+    let mbps = bytes_per_sec / (1024.0 * 1024.0);
+    format!("{mbps:.1} MB/s")
+}
+
 fn action_meta(action: &str) -> (&'static str, &'static str, Color32) {
     match action {
-        "stream" => ("Streamed", "from", Color32::from_rgb(124, 58, 237)),
-        "download" => ("Downloaded", "from", Color32::from_rgb(13, 148, 136)),
+        "live" | "stream" => ("Live", "from", Color32::from_rgb(220, 38, 38)),
+        "download" => ("Downloaded", "from", Color32::from_rgb(5, 150, 105)),
         "upload" => ("Uploaded", "to", Color32::from_rgb(2, 132, 199)),
-        "move" => ("Moved", "on", Color32::from_rgb(217, 119, 6)),
+        "move" => ("Moved", "between", Color32::from_rgb(202, 138, 4)),
         "copy" => ("Copied", "on", Color32::from_rgb(79, 70, 229)),
         _ => ("Action", "on", Color32::GRAY),
     }
@@ -364,13 +448,22 @@ struct FolderPickerState {
     loading: bool,
 }
 
+struct LocalMovePickerState {
+    item: FileEntry,
+    dir: PathBuf,
+    subfolders: Vec<(String, PathBuf)>,
+}
+
 enum AppMsg {
     DirectoryLoaded { path: String, entries: Vec<FileEntry> },
     StreamTokenReady(String),
     StreamUrlReady { name: String, size: u64, rel_path: String, url: String },
+    PingOk(String),
+    PingFailed(bool), // true = unauthorized/rotated PIN, false = unreachable
     ConnectFailed(String),
     OpError(String),
-    DownloadFinished { name: String, size: u64, path: PathBuf, is_stream: bool },
+    DownloadFinished { name: String, size: u64, path: PathBuf, dest_label: String },
+    LocalMoveFinished { name: String, size: u64, dest_path: PathBuf, dest_label: String, remote_del_err: Option<String> },
     UploadBatchFinished(Vec<(String, u64)>),
     PickerLoaded { path: String, folders: Vec<FileEntry> },
     MoveCopyFinished { mode: MoveCopyMode, name: String, size: u64, dest_dir: String },
@@ -386,6 +479,8 @@ struct PhoneStreamApp {
     view: ActiveView,
     menu_open: bool,
     view_grid: bool,
+    settings: AppSettings,
+    own_name: String,
 
     // Client / Browse & Stream state
     host_input: String,
@@ -394,6 +489,11 @@ struct PhoneStreamApp {
     show_pin: bool,
     client: Option<ApiClient>,
     stream_token: String,
+    session_id: Option<String>,
+    ping_inflight: bool,
+    ping_fail_count: u8,
+    last_ping_at: std::time::Instant,
+    last_host_poll_at: std::time::Instant,
     connected_name: String,
     connected_platform: String,
     current_path: String,
@@ -406,9 +506,11 @@ struct PhoneStreamApp {
     // Context / action modals
     action_entry: Option<FileEntry>,
     pending_delete: Option<FileEntry>,
+    move_system_choice: Option<FileEntry>,
     folder_picker: Option<FolderPickerState>,
+    local_picker: Option<LocalMovePickerState>,
 
-    // Active upload / stream-download progress modal
+    // Active upload / download / move progress modal
     progress: Arc<Mutex<Option<TransferProgress>>>,
     progress_gen: Arc<AtomicU64>,
     active_cancel: Option<Arc<AtomicBool>>,
@@ -432,11 +534,14 @@ impl PhoneStreamApp {
         let rt = Runtime::new().expect("Failed to initialize Tokio runtime");
         let discovery = DiscoveryHandle::start();
         let (tx, rx) = mpsc::channel();
+        let settings = load_settings();
         let default_root = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."))
             .display()
             .to_string();
+        let own_name = android_server::detect_device_name();
+        let now = std::time::Instant::now();
 
         Self {
             rt,
@@ -446,12 +551,19 @@ impl PhoneStreamApp {
             view: ActiveView::Home,
             menu_open: false,
             view_grid: true,
+            settings,
+            own_name,
             host_input: String::new(),
             port_input: DEFAULT_PORT.to_string(),
             pin_input: String::new(),
             show_pin: false,
             client: None,
             stream_token: String::new(),
+            session_id: None,
+            ping_inflight: false,
+            ping_fail_count: 0,
+            last_ping_at: now,
+            last_host_poll_at: now,
             connected_name: String::new(),
             connected_platform: String::new(),
             current_path: String::new(),
@@ -462,7 +574,9 @@ impl PhoneStreamApp {
             status_note: None,
             action_entry: None,
             pending_delete: None,
+            move_system_choice: None,
             folder_picker: None,
+            local_picker: None,
             progress: Arc::new(Mutex::new(None)),
             progress_gen: Arc::new(AtomicU64::new(0)),
             active_cancel: None,
@@ -484,12 +598,24 @@ impl PhoneStreamApp {
         } else {
             self.connected_name.clone()
         };
+        let label_pair = format!("{} ↔ {}", peer, self.own_name);
+        self.push_history_entry(action, file_name.clone(), label_pair, size, detail.clone());
+        if let Some(client) = self.client.clone() {
+            let act = action.to_string();
+            let own = self.own_name.clone();
+            self.rt.spawn(async move {
+                client.report_activity(&act, &file_name, size, &own, &detail).await;
+            });
+        }
+    }
+
+    fn push_history_entry(&mut self, action: &str, file_name: String, peer_name: String, size: u64, detail: String) {
         self.history.insert(
             0,
             HistoryEntry {
                 action: action.to_string(),
                 file_name,
-                peer_name: peer,
+                peer_name,
                 size,
                 detail,
                 ts_secs: now_secs(),
@@ -507,6 +633,76 @@ impl PhoneStreamApp {
         }
     }
 
+    fn poll_background(&mut self) {
+        // Host: refresh auto-rotated PIN & drain client-reported history events.
+        if self.share_running && self.last_host_poll_at.elapsed().as_millis() >= 1200 {
+            self.last_host_poll_at = std::time::Instant::now();
+            let live_pin = android_server::current_pin();
+            if !live_pin.is_empty() && live_pin != self.share_pin {
+                self.share_pin = live_pin;
+            }
+            let incoming = android_server::drain_history_events();
+            if !incoming.is_empty() {
+                for ev in incoming {
+                    let pair = format!("{} → {}", ev.peer_name, self.own_name);
+                    self.history.insert(
+                        0,
+                        HistoryEntry {
+                            action: ev.action,
+                            file_name: ev.file_name,
+                            peer_name: pair,
+                            size: ev.size,
+                            detail: ev.detail,
+                            ts_secs: ev.ts_secs,
+                        },
+                    );
+                }
+                self.history.truncate(MAX_HISTORY_ITEMS);
+                save_history(&self.history);
+            }
+        }
+
+        // Client: heartbeat ping every 2s to detect host stopping server or rotating PIN.
+        if let Some(client) = self.client.clone() {
+            if !self.ping_inflight && self.last_ping_at.elapsed().as_millis() >= 2000 {
+                self.last_ping_at = std::time::Instant::now();
+                self.ping_inflight = true;
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    match client.ping().await {
+                        Ok(sid) => {
+                            let _ = tx.send(AppMsg::PingOk(sid));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppMsg::PingFailed(err == "UNAUTHORIZED"));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn force_disconnected(&mut self, reason: &str) {
+        self.cancel_active_transfer();
+        self.client = None;
+        self.stream_token.clear();
+        self.session_id = None;
+        self.ping_inflight = false;
+        self.ping_fail_count = 0;
+        self.connected_name.clear();
+        self.connected_platform.clear();
+        self.current_path.clear();
+        self.entries.clear();
+        self.filter_query.clear();
+        self.action_entry = None;
+        self.pending_delete = None;
+        self.move_system_choice = None;
+        self.folder_picker = None;
+        self.local_picker = None;
+        self.busy = false;
+        self.error_banner = Some(reason.to_string());
+    }
+
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -520,16 +716,39 @@ impl PhoneStreamApp {
                     self.stream_token = tok;
                 }
                 AppMsg::StreamUrlReady { name, size, rel_path, url } => {
-                    self.record_history("stream", name.clone(), size, rel_path);
-                    self.status_note = Some(format!("Streaming directly: {name}"));
+                    self.record_history("live", name.clone(), size, rel_path);
+                    self.status_note = Some(format!("Live stream opened: {name}"));
                     std::thread::spawn(move || {
                         let _ = open::that(&url);
                     });
+                }
+                AppMsg::PingOk(sid) => {
+                    self.ping_inflight = false;
+                    self.ping_fail_count = 0;
+                    if let Some(ref expected) = self.session_id {
+                        if !sid.is_empty() && sid != *expected {
+                            self.force_disconnected("Disconnected — host restarted the server.");
+                        }
+                    } else if !sid.is_empty() {
+                        self.session_id = Some(sid);
+                    }
+                }
+                AppMsg::PingFailed(unauthorized) => {
+                    self.ping_inflight = false;
+                    if self.client.is_some() {
+                        self.ping_fail_count = self.ping_fail_count.saturating_add(1);
+                        if unauthorized || self.ping_fail_count >= 2 {
+                            self.force_disconnected("Disconnected — host stopped the server.");
+                        }
+                    }
                 }
                 AppMsg::ConnectFailed(err) => {
                     self.busy = false;
                     self.client = None;
                     self.stream_token.clear();
+                    self.session_id = None;
+                    self.ping_inflight = false;
+                    self.ping_fail_count = 0;
                     self.connected_name.clear();
                     self.connected_platform.clear();
                     self.error_banner = Some(err);
@@ -543,19 +762,29 @@ impl PhoneStreamApp {
                         self.status_note = Some("Cancelled.".to_string());
                     }
                 }
-                AppMsg::DownloadFinished { name, size, path, is_stream } => {
+                AppMsg::DownloadFinished { name, size, path, dest_label } => {
                     self.clear_progress_ui();
-                    let detail = path.display().to_string();
-                    self.record_history(
-                        if is_stream { "stream" } else { "download" },
-                        name.clone(),
-                        size,
-                        detail.clone(),
-                    );
-                    if is_stream {
-                        self.status_note = Some(format!("Opened in default player: {name}"));
+                    let detail = format!("Saved to {dest_label}");
+                    self.record_history("download", name.clone(), size, detail);
+                    self.status_note = Some(format!("Downloaded '{name}' to {}", path.display()));
+                }
+                AppMsg::LocalMoveFinished { name, size, dest_path, dest_label, remote_del_err } => {
+                    self.clear_progress_ui();
+                    let host_lbl = if self.connected_name.is_empty() {
+                        "Host"
                     } else {
-                        self.status_note = Some(format!("Saved to {detail}"));
+                        self.connected_name.as_str()
+                    };
+                    let detail = format!("{} → {} ({})", host_lbl, self.own_name, dest_label);
+                    self.record_history("move", name.clone(), size, detail);
+                    if let Some(del_err) = remote_del_err {
+                        self.error_banner = Some(format!(
+                            "Saved to {}, but could not delete original on host: {del_err}",
+                            dest_path.display()
+                        ));
+                    } else {
+                        self.status_note = Some(format!("Moved '{name}' to {}", dest_path.display()));
+                        self.refresh_dir(self.current_path.clone());
                     }
                 }
                 AppMsg::UploadBatchFinished(items) => {
@@ -567,7 +796,7 @@ impl PhoneStreamApp {
                     };
                     let count = items.len();
                     for (name, size) in items {
-                        self.record_history("upload", name, size, dest.clone());
+                        self.record_history("upload", name, size, format!("Uploaded to {dest}"));
                     }
                     self.status_note = Some(format!(
                         "Uploaded {count} file{}.",
@@ -585,17 +814,22 @@ impl PhoneStreamApp {
                 AppMsg::MoveCopyFinished { mode, name, size, dest_dir } => {
                     self.busy = false;
                     self.folder_picker = None;
-                    let (verb, act) = if mode == MoveCopyMode::Move {
-                        ("Moved", "move")
-                    } else {
-                        ("Copied", "copy")
-                    };
                     let target = if dest_dir.is_empty() {
                         "/".to_string()
                     } else {
                         format!("/{dest_dir}")
                     };
-                    self.record_history(act, name.clone(), size, target.clone());
+                    let host_lbl = if self.connected_name.is_empty() {
+                        "Host".to_string()
+                    } else {
+                        self.connected_name.clone()
+                    };
+                    let (verb, act, detail) = if mode == MoveCopyMode::Move {
+                        ("Moved", "move", format!("On {host_lbl}: {target}"))
+                    } else {
+                        ("Copied", "copy", format!("On {host_lbl}: {target}"))
+                    };
+                    self.record_history(act, name.clone(), size, detail);
                     self.status_note = Some(format!("{verb} '{name}' → {target}"));
                     self.refresh_dir(self.current_path.clone());
                 }
@@ -637,6 +871,10 @@ impl PhoneStreamApp {
                 self.error_banner = None;
                 self.status_note = None;
                 self.busy = true;
+                self.session_id = None;
+                self.ping_inflight = false;
+                self.ping_fail_count = 0;
+                self.last_ping_at = std::time::Instant::now();
                 self.connected_name = label;
                 self.connected_platform = platform;
                 let tx = self.tx.clone();
@@ -649,6 +887,9 @@ impl PhoneStreamApp {
                                 path: String::new(),
                                 entries,
                             });
+                            if let Ok(sid) = c_clone.ping().await {
+                                let _ = tx.send(AppMsg::PingOk(sid));
+                            }
                             if let Ok(tok) = c_clone.get_stream_token().await {
                                 let _ = tx.send(AppMsg::StreamTokenReady(tok));
                             }
@@ -673,6 +914,9 @@ impl PhoneStreamApp {
             });
         }
         self.stream_token.clear();
+        self.session_id = None;
+        self.ping_inflight = false;
+        self.ping_fail_count = 0;
         self.connected_name.clear();
         self.connected_platform.clear();
         self.current_path.clear();
@@ -680,7 +924,9 @@ impl PhoneStreamApp {
         self.filter_query.clear();
         self.action_entry = None;
         self.pending_delete = None;
+        self.move_system_choice = None;
         self.folder_picker = None;
+        self.local_picker = None;
         self.error_banner = None;
         self.status_note = Some("Disconnected.".to_string());
     }
@@ -689,7 +935,7 @@ impl PhoneStreamApp {
         if let Some(ref flag) = self.active_cancel {
             flag.store(true, Ordering::Relaxed);
         }
-        // Dismiss popup immediately so manual Cancel/X never sticks waiting for I/O timeout.
+        // Dismiss popup immediately so manual cross (X) never sticks waiting for I/O timeout.
         self.clear_progress_ui();
     }
 
@@ -720,8 +966,8 @@ impl PhoneStreamApp {
         if !self.stream_token.is_empty() {
             match client.build_stream_url(&entry.path, &self.stream_token) {
                 Ok(url) => {
-                    self.record_history("stream", entry.name.clone(), entry.size, entry.path);
-                    self.status_note = Some(format!("Streaming directly: {}", entry.name));
+                    self.record_history("live", entry.name.clone(), entry.size, entry.path);
+                    self.status_note = Some(format!("Live stream opened: {}", entry.name));
                     std::thread::spawn(move || {
                         let _ = open::that(&url);
                     });
@@ -756,11 +1002,18 @@ impl PhoneStreamApp {
         });
     }
 
-    fn start_download(&mut self, entry: FileEntry, is_stream: bool, open_after: bool) {
+    fn start_download(&mut self, entry: FileEntry) {
         let Some(client) = self.client.clone() else {
             return;
         };
         self.cancel_active_transfer();
+        let dest_dir = PathBuf::from(self.settings.download_dir.trim());
+        let dest_dir = if dest_dir.as_os_str().is_empty() {
+            default_download_dir()
+        } else {
+            dest_dir
+        };
+        let dest_label = folder_display_name(&dest_dir);
         let cancel = Arc::new(AtomicBool::new(false));
         let my_gen = self.progress_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_cancel = Some(cancel.clone());
@@ -770,27 +1023,182 @@ impl PhoneStreamApp {
         self.error_banner = None;
         self.rt.spawn(async move {
             match client
-                .download_file(&entry, is_stream, cancel, progress, gen_slot, my_gen)
+                .download_file(
+                    &entry,
+                    &dest_dir,
+                    false,
+                    &dest_label,
+                    1,
+                    1,
+                    cancel,
+                    progress,
+                    gen_slot,
+                    my_gen,
+                )
                 .await
             {
                 Ok(path) => {
-                    if open_after {
-                        let open_path = path.clone();
-                        std::thread::spawn(move || {
-                            let _ = open::that(&open_path);
-                        });
-                    }
                     let _ = tx.send(AppMsg::DownloadFinished {
                         name: entry.name,
                         size: entry.size,
                         path,
-                        is_stream,
+                        dest_label,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(AppMsg::OpError(e));
                 }
             }
+        });
+    }
+
+    fn open_local_move_picker(&mut self, item: FileEntry) {
+        let start = PathBuf::from(self.settings.download_dir.trim());
+        let dir = if start.is_dir() {
+            start
+        } else {
+            dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."))
+        };
+        let subfolders = list_local_subfolders(&dir);
+        self.local_picker = Some(LocalMovePickerState { item, dir, subfolders });
+    }
+
+    fn start_move_to_local(&mut self, item: FileEntry, dest_dir: PathBuf) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.cancel_active_transfer();
+        let dest_label = folder_display_name(&dest_dir);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let my_gen = self.progress_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active_cancel = Some(cancel.clone());
+        let progress = self.progress.clone();
+        let gen_slot = self.progress_gen.clone();
+        let tx = self.tx.clone();
+        self.error_banner = None;
+        self.rt.spawn(async move {
+            if !item.is_dir {
+                match client
+                    .download_file(
+                        &item,
+                        &dest_dir,
+                        true,
+                        &dest_label,
+                        1,
+                        1,
+                        cancel.clone(),
+                        progress,
+                        gen_slot,
+                        my_gen,
+                    )
+                    .await
+                {
+                    Ok(saved) => {
+                        let del_err = client.delete_entry(&item.path).await.err();
+                        let _ = tx.send(AppMsg::LocalMoveFinished {
+                            name: item.name,
+                            size: item.size,
+                            dest_path: saved,
+                            dest_label,
+                            remote_del_err: del_err,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::OpError(e));
+                    }
+                }
+                return;
+            }
+
+            // Recursive folder move: collect files & dirs first, download all, then remove remote bottom-up.
+            let mut files_to_move: Vec<(FileEntry, PathBuf)> = Vec::new();
+            let mut dirs_to_remove: Vec<String> = vec![item.path.clone()];
+            let root_local = dest_dir.join(&item.name);
+            let mut stack = vec![(item.path.clone(), root_local.clone())];
+            while let Some((remote_p, local_p)) = stack.pop() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(AppMsg::OpError("Cancelled".to_string()));
+                    return;
+                }
+                if let Err(e) = tokio::fs::create_dir_all(&local_p).await {
+                    let _ = tx.send(AppMsg::OpError(format!("Cannot create local folder: {e}")));
+                    return;
+                }
+                match client.list_files(&remote_p).await {
+                    Ok(children) => {
+                        for child in children {
+                            if child.is_dir {
+                                dirs_to_remove.push(child.path.clone());
+                                stack.push((child.path, local_p.join(&child.name)));
+                            } else {
+                                files_to_move.push((child, local_p.clone()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::OpError(e));
+                        return;
+                    }
+                }
+            }
+
+            let total_files = files_to_move.len().max(1);
+            let mut total_size = 0u64;
+            for (idx, (fe, target_parent)) in files_to_move.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(AppMsg::OpError("Cancelled".to_string()));
+                    return;
+                }
+                total_size = total_size.saturating_add(fe.size);
+                match client
+                    .download_file(
+                        &fe,
+                        &target_parent,
+                        true,
+                        &dest_label,
+                        idx + 1,
+                        total_files,
+                        cancel.clone(),
+                        progress.clone(),
+                        gen_slot.clone(),
+                        my_gen,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        if let Err(e) = client.delete_entry(&fe.path).await {
+                            let _ = tx.send(AppMsg::LocalMoveFinished {
+                                name: item.name,
+                                size: total_size,
+                                dest_path: root_local,
+                                dest_label,
+                                remote_del_err: Some(e),
+                            });
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::OpError(e));
+                        return;
+                    }
+                }
+            }
+            let mut del_err = None;
+            for d in dirs_to_remove.into_iter().rev() {
+                if let Err(e) = client.delete_entry(&d).await {
+                    del_err = Some(e);
+                    break;
+                }
+            }
+            let _ = tx.send(AppMsg::LocalMoveFinished {
+                name: item.name,
+                size: total_size,
+                dest_path: root_local,
+                dest_label,
+                remote_del_err: del_err,
+            });
         });
     }
 
@@ -1042,6 +1450,13 @@ impl PhoneStreamApp {
                     self.view = ActiveView::History;
                     self.menu_open = false;
                 }
+                if ui
+                    .selectable_label(self.view == ActiveView::Settings, "⚙  Settings")
+                    .clicked()
+                {
+                    self.view = ActiveView::Settings;
+                    self.menu_open = false;
+                }
                 ui.separator();
                 if ui
                     .selectable_label(self.view == ActiveView::Privacy, "🛡  Privacy & Policy")
@@ -1222,7 +1637,7 @@ impl PhoneStreamApp {
             });
         });
         ui.label(
-            RichText::new("Tracks streamed, downloaded, uploaded, moved, and copied files.")
+            RichText::new("Shows Live streams, Downloads (with folder), Moves, and Uploads for both devices.")
                 .color(Color32::GRAY),
         );
         ui.add_space(10.0);
@@ -1230,11 +1645,10 @@ impl PhoneStreamApp {
         ui.horizontal(|ui| {
             for (id, label) in [
                 ("all", "All"),
-                ("stream", "Streamed"),
-                ("upload", "Uploaded"),
+                ("live", "Live"),
                 ("download", "Downloaded"),
                 ("move", "Moved"),
-                ("copy", "Copied"),
+                ("upload", "Uploaded"),
             ] {
                 let active = self.history_filter == id;
                 if ui.selectable_label(active, label).clicked() {
@@ -1256,10 +1670,16 @@ impl PhoneStreamApp {
             .history
             .iter()
             .filter(|h| {
-                (self.history_filter == "all" || h.action == self.history_filter)
+                let action_ok = match self.history_filter.as_str() {
+                    "all" => true,
+                    "live" => h.action == "live" || h.action == "stream",
+                    other => h.action == other,
+                };
+                action_ok
                     && (q.is_empty()
                         || h.file_name.to_lowercase().contains(&q)
-                        || h.peer_name.to_lowercase().contains(&q))
+                        || h.peer_name.to_lowercase().contains(&q)
+                        || h.detail.to_lowercase().contains(&q))
             })
             .collect();
 
@@ -2038,6 +2458,62 @@ impl PhoneStreamApp {
             });
     }
 
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.heading(RichText::new("Settings").size(22.0).strong());
+        ui.label(
+            RichText::new(format!("This device: {}", self.own_name)).color(Color32::GRAY),
+        );
+        ui.add_space(12.0);
+
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(16))
+            .corner_radius(egui::CornerRadius::same(12))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Download Folder").size(16.0).strong());
+                ui.label(
+                    RichText::new("Downloaded files are saved here automatically.")
+                        .small()
+                        .color(Color32::GRAY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(&self.settings.download_dir)
+                        .monospace()
+                        .color(Color32::from_rgb(5, 150, 105)),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Choose Folder…").color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(5, 150, 105)),
+                        )
+                        .clicked()
+                    {
+                        let initial = PathBuf::from(&self.settings.download_dir);
+                        let mut dialog = rfd::FileDialog::new();
+                        if initial.is_dir() {
+                            dialog = dialog.set_directory(&initial);
+                        }
+                        if let Some(dir) = dialog.pick_folder() {
+                            self.settings.download_dir = dir.display().to_string();
+                            save_settings(&self.settings);
+                            self.status_note = Some(format!(
+                                "Download folder updated: {}",
+                                self.settings.download_dir
+                            ));
+                        }
+                    }
+                    if ui.button("Reset to Default").clicked() {
+                        self.settings.download_dir = default_download_dir().display().to_string();
+                        save_settings(&self.settings);
+                        self.status_note = Some("Download folder reset to default.".to_string());
+                    }
+                });
+            });
+    }
+
     fn render_privacy(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.heading(RichText::new("Privacy & Policy").size(22.0).strong());
@@ -2075,107 +2551,252 @@ impl PhoneStreamApp {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
-        // 1. File Action Modal (Windows File Explorer-style)
+        // 1. File Action Modal (Live=red, Download=green, Move to=yellow, NO Copy to, upper-right X only)
         if let Some(entry) = self.action_entry.clone() {
-            egui::Window::new(&entry.name)
+            let mut close_action = false;
+            egui::Window::new("action_menu_modal")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
+                .fixed_size([290.0, 0.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(if entry.is_dir {
-                            "Folder".to_string()
-                        } else {
-                            format!("{} • {}", format_size(entry.size), format_ts(entry.modified_timestamp))
-                        })
-                        .small()
-                        .color(Color32::GRAY),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(235.0);
+                            ui.add(egui::Label::new(RichText::new(&entry.name).size(15.0).strong()).truncate());
+                            ui.label(
+                                RichText::new(if entry.is_dir {
+                                    "Folder".to_string()
+                                } else {
+                                    format!("{} • {}", format_size(entry.size), format_ts(entry.modified_timestamp))
+                                })
+                                .small()
+                                .color(Color32::GRAY),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if close_x_button(ui, "action_close", "Close").clicked() {
+                                close_action = true;
+                            }
+                        });
+                    });
                     ui.separator();
+                    ui.add_space(4.0);
                     if !entry.is_dir {
                         if ui
-                            .add_sized([240.0, 32.0], egui::Button::new("▶  Stream (Direct — No Copy)"))
+                            .add_sized(
+                                [268.0, 34.0],
+                                egui::Button::new(RichText::new("▶  Live").color(Color32::WHITE).strong())
+                                    .fill(Color32::from_rgb(220, 38, 38)),
+                            )
                             .clicked()
                         {
                             self.action_entry = None;
                             self.start_direct_stream(entry.clone());
                         }
+                        ui.add_space(4.0);
                         if ui
-                            .add_sized([240.0, 30.0], egui::Button::new("⬇  Download Copy"))
+                            .add_sized(
+                                [268.0, 34.0],
+                                egui::Button::new(RichText::new("⬇  Download").color(Color32::WHITE).strong())
+                                    .fill(Color32::from_rgb(5, 150, 105)),
+                            )
                             .clicked()
                         {
                             self.action_entry = None;
-                            self.start_download(entry.clone(), false, false);
+                            self.start_download(entry.clone());
                         }
+                        ui.add_space(4.0);
                     }
                     if ui
-                        .add_sized([240.0, 30.0], egui::Button::new("📁  Move to…"))
+                        .add_sized(
+                            [268.0, 34.0],
+                            egui::Button::new(
+                                RichText::new("Move to…")
+                                    .color(Color32::from_rgb(15, 23, 42))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(234, 179, 8)),
+                        )
                         .clicked()
                     {
                         self.action_entry = None;
-                        self.open_folder_picker(MoveCopyMode::Move, entry.clone());
+                        self.move_system_choice = Some(entry.clone());
                     }
+                    ui.add_space(6.0);
                     if ui
-                        .add_sized([240.0, 30.0], egui::Button::new("📋  Copy to…"))
-                        .clicked()
-                    {
-                        self.action_entry = None;
-                        self.open_folder_picker(MoveCopyMode::Copy, entry.clone());
-                    }
-                    if ui
-                        .add_sized([240.0, 30.0], egui::Button::new(RichText::new("🗑  Remove").color(Color32::from_rgb(220, 38, 38))))
+                        .add_sized(
+                            [268.0, 30.0],
+                            egui::Button::new(
+                                RichText::new("Remove").color(Color32::from_rgb(220, 38, 38)),
+                            ),
+                        )
                         .clicked()
                     {
                         self.action_entry = None;
                         self.pending_delete = Some(entry.clone());
                     }
-                    ui.separator();
-                    if ui.add_sized([240.0, 28.0], egui::Button::new("Close")).clicked() {
-                        self.action_entry = None;
-                    }
                 });
+            if close_action {
+                self.action_entry = None;
+            }
         }
 
-        // 2. Delete confirmation modal
+        // 2. Delete confirmation modal (upper-right X, no bottom Cancel)
         if let Some(target) = self.pending_delete.clone() {
-            egui::Window::new("Confirm Remove")
+            let mut close_del = false;
+            egui::Window::new("confirm_remove_modal")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("Remove '{}'?", target.name));
-                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(Color32::from_rgb(225, 29, 72)))
-                            .clicked()
-                        {
-                            self.pending_delete = None;
-                            self.delete_entry(target);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending_delete = None;
-                        }
+                        ui.label(RichText::new("Confirm Remove").size(15.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if close_x_button(ui, "del_close", "Close").clicked() {
+                                close_del = true;
+                            }
+                        });
                     });
+                    ui.separator();
+                    ui.label(format!("Remove '{}' from host device?", target.name));
+                    ui.add_space(10.0);
+                    if ui
+                        .add_sized(
+                            [220.0, 32.0],
+                            egui::Button::new(RichText::new("Remove").color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(220, 38, 38)),
+                        )
+                        .clicked()
+                    {
+                        self.pending_delete = None;
+                        self.delete_entry(target);
+                    }
                 });
+            if close_del {
+                self.pending_delete = None;
+            }
         }
 
-        // 3. Move / Copy folder picker modal
+        // 3. Move Step 1: Choose destination system (This Device vs Host Device), upper-right X
+        if let Some(item) = self.move_system_choice.clone() {
+            let mut close_choice = false;
+            let mut pick_local = false;
+            let mut pick_host = false;
+            let host_lbl = if self.connected_name.is_empty() {
+                "Host Device".to_string()
+            } else {
+                self.connected_name.clone()
+            };
+            egui::Window::new("move_system_choice_modal")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size([340.0, 0.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Move to which system?").size(15.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if close_x_button(ui, "mv_choice_close", "Close").clicked() {
+                                close_choice = true;
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(format!("Item: {}", item.name)).small().color(Color32::GRAY));
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if ui
+                        .add_sized(
+                            [316.0, 42.0],
+                            egui::Button::new(
+                                RichText::new(format!("This Device ({})", self.own_name))
+                                    .color(Color32::from_rgb(15, 23, 42))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(234, 179, 8)),
+                        )
+                        .clicked()
+                    {
+                        pick_local = true;
+                    }
+                    ui.label(
+                        RichText::new("Moves the file off the host into a folder on this computer.")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .add_sized(
+                            [316.0, 42.0],
+                            egui::Button::new(
+                                RichText::new(format!("Host Device ({host_lbl})"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        pick_host = true;
+                    }
+                    ui.label(
+                        RichText::new("Moves the item into another folder on the host device.")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                });
+            if close_choice {
+                self.move_system_choice = None;
+            } else if pick_local {
+                self.move_system_choice = None;
+                self.open_local_move_picker(item);
+            } else if pick_host {
+                self.move_system_choice = None;
+                self.open_folder_picker(MoveCopyMode::Move, item);
+            }
+        }
+
+        // 4. Move Step 2A: Remote Host folder picker modal (upper-right X, no bottom Cancel)
         let mut picker_nav: Option<String> = None;
         let mut picker_confirm = false;
         let mut picker_cancel = false;
         if let Some(ref fp) = self.folder_picker {
-            let title = if fp.mode == MoveCopyMode::Move {
-                format!("Move '{}'", fp.item.name)
+            let host_lbl = if self.connected_name.is_empty() {
+                "Host Device".to_string()
             } else {
-                format!("Copy '{}'", fp.item.name)
+                self.connected_name.clone()
             };
-            egui::Window::new(title)
+            egui::Window::new("remote_move_picker_modal")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(360.0)
+                .fixed_size([390.0, 0.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(330.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Move on {host_lbl}")).size(15.0).strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(&fp.item.name).small().color(Color32::GRAY))
+                                    .truncate(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if close_x_button(ui, "rem_mv_close", "Close").clicked() {
+                                picker_cancel = true;
+                            }
+                        });
+                    });
+                    ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Root").clicked() {
                             picker_nav = Some(String::new());
@@ -2197,7 +2818,7 @@ impl PhoneStreamApp {
                     } else if fp.folders.is_empty() {
                         ui.label(RichText::new("No subfolders here.").color(Color32::GRAY));
                     } else {
-                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
                             for f in &fp.folders {
                                 if ui.button(format!("📁  {}", f.name)).clicked() {
                                     picker_nav = Some(f.path.clone());
@@ -2206,22 +2827,20 @@ impl PhoneStreamApp {
                         });
                     }
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        let btn_label = if fp.mode == MoveCopyMode::Move {
-                            "Move Here"
-                        } else {
-                            "Copy Here"
-                        };
-                        if ui
-                            .add(egui::Button::new(RichText::new(btn_label).color(Color32::WHITE)).fill(Color32::from_rgb(37, 99, 235)))
-                            .clicked()
-                        {
-                            picker_confirm = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            picker_cancel = true;
-                        }
-                    });
+                    if ui
+                        .add_sized(
+                            [366.0, 34.0],
+                            egui::Button::new(
+                                RichText::new(format!("Move Here on {host_lbl}"))
+                                    .color(Color32::from_rgb(15, 23, 42))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(234, 179, 8)),
+                        )
+                        .clicked()
+                    {
+                        picker_confirm = true;
+                    }
                 });
         }
         if let Some(p) = picker_nav {
@@ -2232,75 +2851,183 @@ impl PhoneStreamApp {
             self.folder_picker = None;
         }
 
-        // 4. Upload / Stream-loading live progress pop-up with circular spinner, speed, ETA & Cancel (✕)
-        let active_prog = self.progress.lock().ok().and_then(|g| g.clone());
-        if let Some(prog) = active_prog {
-            let mut cancel_clicked = false;
-            let title = if prog.is_upload {
-                if prog.total_files > 1 {
-                    format!("Uploading ({}/{})", prog.file_index, prog.total_files)
-                } else {
-                    "Uploading…".to_string()
-                }
-            } else {
-                "Loading media…".to_string()
-            };
-            egui::Window::new(title)
+        // 5. Move Step 2B: Local Device folder picker modal (upper-right X, no bottom Cancel)
+        let mut local_nav: Option<PathBuf> = None;
+        let mut local_confirm: Option<(FileEntry, PathBuf)> = None;
+        let mut local_cancel = false;
+        if let Some(ref lp) = self.local_picker {
+            egui::Window::new("local_move_picker_modal")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(340.0)
+                .fixed_size([410.0, 0.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&prog.file_name).strong());
+                        ui.vertical(|ui| {
+                            ui.set_max_width(350.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Move to This Device ({})", self.own_name))
+                                        .size(15.0)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(&lp.item.name).small().color(Color32::GRAY))
+                                    .truncate(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if close_x_button(ui, "loc_mv_close", "Close").clicked() {
+                                local_cancel = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if let Some(parent) = lp.dir.parent() {
+                            if ui.button("⬆ Up").clicked() {
+                                local_nav = Some(parent.to_path_buf());
+                            }
+                        }
+                        if ui.button("Browse…").clicked() {
+                            if let Some(picked) = rfd::FileDialog::new().set_directory(&lp.dir).pick_folder() {
+                                local_nav = Some(picked);
+                            }
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(lp.dir.display().to_string()).small().monospace())
+                                .truncate(),
+                        );
+                    });
+                    ui.separator();
+                    if lp.subfolders.is_empty() {
+                        ui.label(RichText::new("No subfolders here.").color(Color32::GRAY));
+                    } else {
+                        egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                            for (name, path) in &lp.subfolders {
+                                if ui.button(format!("📁  {name}")).clicked() {
+                                    local_nav = Some(path.clone());
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui
+                        .add_sized(
+                            [386.0, 34.0],
+                            egui::Button::new(
+                                RichText::new("Move Here")
+                                    .color(Color32::from_rgb(15, 23, 42))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(234, 179, 8)),
+                        )
+                        .clicked()
+                    {
+                        local_confirm = Some((lp.item.clone(), lp.dir.clone()));
+                    }
+                });
+        }
+        if let Some(dir) = local_nav {
+            let subfolders = list_local_subfolders(&dir);
+            if let Some(ref mut lp) = self.local_picker {
+                lp.dir = dir;
+                lp.subfolders = subfolders;
+            }
+        } else if let Some((item, dir)) = local_confirm {
+            self.local_picker = None;
+            self.start_move_to_local(item, dir);
+        } else if local_cancel {
+            self.local_picker = None;
+        }
+
+        // 6. Classic Windows File Explorer-style Progress Popup (NO spinner, %, MB/s, ETA, upper-right X only)
+        let active_prog = self.progress.lock().ok().and_then(|g| g.clone());
+        if let Some(prog) = active_prog {
+            let mut cancel_clicked = false;
+            let verb = if prog.is_upload {
+                "Uploading"
+            } else if prog.is_move {
+                "Moving"
+            } else {
+                "Downloading"
+            };
+            let title = if prog.total_files > 1 {
+                format!("{verb} ({} of {})", prog.file_index, prog.total_files)
+            } else if !prog.dest_label.is_empty() {
+                format!("{verb} to {}", prog.dest_label)
+            } else {
+                format!("{verb}…")
+            };
+            let frac = if prog.total_bytes > 0 {
+                (prog.bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (frac * 100.0).round() as u32;
+
+            egui::Window::new("transfer_progress_classic")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size([420.0, 0.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&title).size(14.5).strong()).truncate(),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("✕").on_hover_text("Cancel").clicked() {
+                            if close_x_button(ui, "prog_cancel_x", "Cancel").clicked() {
                                 cancel_clicked = true;
                             }
                         });
                     });
-                    ui.add_space(10.0);
-                    ui.vertical_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(44.0));
-                    });
-                    ui.add_space(10.0);
-                    let frac = if prog.total_bytes > 0 {
-                        (prog.bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{pct}% complete"))
+                            .size(20.0)
+                            .strong()
+                            .color(Color32::from_rgb(5, 150, 105)),
+                    );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{} / {}", format_size(prog.bytes), format_size(prog.total_bytes)))
-                                .small()
-                                .monospace(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let speed_str = if prog.speed_bps > 0.0 {
-                                format!("{}/s", format_size(prog.speed_bps as u64))
-                            } else {
-                                "Starting…".to_string()
-                            };
-                            let eta_str = match prog.eta_secs {
-                                Some(0) => " • Almost done".to_string(),
-                                Some(s) if s < 60 => format!(" • {s}s left"),
-                                Some(s) => format!(" • {}m {}s left", s / 60, s % 60),
-                                None => String::new(),
-                            };
-                            ui.label(RichText::new(format!("{speed_str}{eta_str}")).small().monospace());
-                        });
-                    });
-                    ui.add_space(10.0);
-                    ui.vertical_centered(|ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("✕  Cancel").color(Color32::WHITE)).fill(Color32::from_rgb(225, 29, 72)))
-                            .clicked()
-                        {
-                            cancel_clicked = true;
-                        }
-                    });
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(Color32::from_rgb(16, 185, 129))
+                            .desired_height(18.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(format!("Name: {}", prog.file_name)).small())
+                            .truncate(),
+                    );
+                    let speed_str = if prog.speed_bps > 0.0 {
+                        format_speed_mbps(prog.speed_bps)
+                    } else {
+                        "Calculating…".to_string()
+                    };
+                    let eta_str = match prog.eta_secs {
+                        Some(0) => "Less than 1 second".to_string(),
+                        Some(s) if s < 60 => format!("About {s} seconds"),
+                        Some(s) => format!("About {}m {}s", s / 60, s % 60),
+                        None => "Calculating…".to_string(),
+                    };
+                    ui.label(RichText::new(format!("Speed: {speed_str}")).small().monospace());
+                    ui.label(RichText::new(format!("Time remaining: {eta_str}")).small().monospace());
+                    ui.label(
+                        RichText::new(format!(
+                            "Transferred: {} / {}",
+                            format_size(prog.bytes),
+                            format_size(prog.total_bytes)
+                        ))
+                        .small()
+                        .monospace()
+                        .color(Color32::GRAY),
+                    );
                 });
             if cancel_clicked {
                 self.cancel_active_transfer();
@@ -2311,6 +3038,7 @@ impl PhoneStreamApp {
 
 impl eframe::App for PhoneStreamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background();
         self.drain_messages();
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
 
@@ -2350,6 +3078,7 @@ impl eframe::App for PhoneStreamApp {
                 }
                 ActiveView::Share => self.render_share_panel(ui),
                 ActiveView::History => self.render_history(ui),
+                ActiveView::Settings => self.render_settings(ui),
                 ActiveView::Privacy => self.render_privacy(ui),
             }
         });
@@ -2362,6 +3091,25 @@ impl eframe::App for PhoneStreamApp {
             android_server::stop_server();
         }
     }
+}
+
+fn list_local_subfolders(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                if !name.starts_with('.') {
+                    out.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
 }
 
 fn parent_posix(path: &str) -> String {

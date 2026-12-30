@@ -268,7 +268,40 @@ async fn move_copy_and_connection_tracking_work() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 
-    // Explicit disconnect clears connected flag
+    // Ping returns ok + session_id while connected
+    let ping_r = client
+        .get(format!("{base}/api/ping"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ping_r.status(), StatusCode::OK);
+    let ping_json: serde_json::Value = ping_r.json().await.unwrap();
+    assert_eq!(ping_json["ok"], true);
+    assert!(!ping_json["session_id"].as_str().unwrap_or("").is_empty());
+
+    // Activity endpoint records event for host history
+    let act_r = client
+        .post(format!("{base}/api/activity"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .json(&serde_json::json!({
+            "action": "download",
+            "file_name": "photo.jpg",
+            "size": 8,
+            "client_name": "Test-PC",
+            "detail": "Saved to Downloads/PhoneStream"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act_r.status(), StatusCode::OK);
+    let drained = state_chk.drain_history();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].action, "download");
+    assert_eq!(drained[0].peer_name, "Test-PC");
+    assert_eq!(drained[0].detail, "Saved to Downloads/PhoneStream");
+
+    // Explicit disconnect clears connected flag AND auto-rotates 6-digit PIN
     let r = client
         .post(format!("{base}/api/disconnect"))
         .header(AUTH_PIN_HEADER, "556677")
@@ -277,4 +310,23 @@ async fn move_copy_and_connection_tracking_work() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert!(!state_chk.is_client_connected());
+    let rotated = state_chk.current_pin();
+    assert_eq!(rotated.len(), 6);
+    assert_ne!(rotated, "556677");
+
+    // Old PIN must be rejected after disconnect; rotated PIN must succeed
+    let old_r = client
+        .get(format!("{base}/api/ping"))
+        .header(AUTH_PIN_HEADER, "556677")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_r.status(), StatusCode::UNAUTHORIZED);
+    let new_r = client
+        .get(format!("{base}/api/ping"))
+        .header(AUTH_PIN_HEADER, &rotated)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_r.status(), StatusCode::OK);
 }

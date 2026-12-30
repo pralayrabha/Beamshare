@@ -23,6 +23,7 @@ data class ServerStatus(
     val running: Boolean = false,
     val pin: String = "",
     val port: Int = 8080,
+    val rootPath: String = "",
     val clientConnected: Boolean = false,
     val error: String? = null
 )
@@ -38,9 +39,22 @@ class FileServerService : Service() {
         const val ACTION_STOP = "app.beamshare.explorer.STOP"
         const val EXTRA_PIN = "pin"
         const val EXTRA_PORT = "port"
+        const val EXTRA_ROOT_PATH = "root_path"
 
         private val _status = MutableStateFlow(ServerStatus())
         val status: StateFlow<ServerStatus> = _status.asStateFlow()
+
+        private val pendingHistoryLock = Any()
+        private val pendingHistoryJson = ArrayList<String>()
+        private val _historyTick = MutableStateFlow(0L)
+        val historyTick: StateFlow<Long> = _historyTick.asStateFlow()
+
+        fun drainPendingHistoryJson(): List<String> = synchronized(pendingHistoryLock) {
+            if (pendingHistoryJson.isEmpty()) return emptyList()
+            val copy = ArrayList(pendingHistoryJson)
+            pendingHistoryJson.clear()
+            copy
+        }
     }
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -63,26 +77,42 @@ class FileServerService : Service() {
 
         val pin = intent?.getStringExtra(EXTRA_PIN) ?: NetworkUtils.generatePin()
         val port = intent?.getIntExtra(EXTRA_PORT, 8080) ?: 8080
+        val defaultRoot = Environment.getExternalStorageDirectory().absolutePath
+        val requestedRoot = intent?.getStringExtra(EXTRA_ROOT_PATH)?.trim().orEmpty()
+        val rootPath = requestedRoot.ifEmpty { defaultRoot }
 
         val ip = NetworkUtils.getLocalIpv4()
         startForeground(NOTIFICATION_ID, buildNotification(ip, port, pin, false))
-        _status.value = ServerStatus(running = false, pin = pin, port = port, clientConnected = false, error = null)
+        _status.value = ServerStatus(
+            running = false,
+            pin = pin,
+            port = port,
+            rootPath = rootPath,
+            clientConnected = false,
+            error = null
+        )
 
         acquireMulticastLock()
-        val rootPath = Environment.getExternalStorageDirectory().absolutePath
 
         executor.execute {
             val (ok, err) = try {
                 val started = RustServerBridge.startServer(rootPath, pin, port)
-                if (started) true to null else false to "Could not start server on port $port (check permissions or port conflict)."
+                if (started) true to null else false to "Could not start server on port $port (check folder permissions or port conflict)."
             } catch (e: UnsatisfiedLinkError) {
                 false to "Native library failed to load: ${e.message}"
             } catch (e: Throwable) {
                 false to "Server error: ${e.message}"
             }
-            _status.value = ServerStatus(running = ok, pin = pin, port = port, clientConnected = false, error = err)
+            _status.value = ServerStatus(
+                running = ok,
+                pin = pin,
+                port = port,
+                rootPath = rootPath,
+                clientConnected = false,
+                error = err
+            )
             if (ok) {
-                startConnectionPolling(ip, port, pin)
+                startConnectionPolling(ip, port)
             } else {
                 releaseMulticastLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -93,7 +123,7 @@ class FileServerService : Service() {
         return START_STICKY
     }
 
-    private fun startConnectionPolling(ip: String, port: Int, pin: String) {
+    private fun startConnectionPolling(ip: String, port: Int) {
         pollTask?.cancel(false)
         pollTask = scheduler.scheduleAtFixedRate({
             val cur = _status.value
@@ -103,12 +133,28 @@ class FileServerService : Service() {
             } catch (_: Throwable) {
                 false
             }
-            if (connected != cur.clientConnected) {
-                _status.value = cur.copy(clientConnected = connected)
-                val nm = getSystemService(NotificationManager::class.java)
-                nm?.notify(NOTIFICATION_ID, buildNotification(ip, port, pin, connected))
+            val livePin = try {
+                RustServerBridge.getCurrentPin().takeIf { it.length >= 4 } ?: cur.pin
+            } catch (_: Throwable) {
+                cur.pin
             }
-        }, 1, 1500, TimeUnit.MILLISECONDS)
+            if (connected != cur.clientConnected || livePin != cur.pin) {
+                _status.value = cur.copy(clientConnected = connected, pin = livePin)
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.notify(NOTIFICATION_ID, buildNotification(ip, port, livePin, connected))
+            }
+            val rawHistory = try {
+                RustServerBridge.drainHistoryJson()
+            } catch (_: Throwable) {
+                "[]"
+            }
+            if (rawHistory.length > 2) {
+                synchronized(pendingHistoryLock) {
+                    pendingHistoryJson.add(rawHistory)
+                }
+                _historyTick.value = _historyTick.value + 1L
+            }
+        }, 1, 1200, TimeUnit.MILLISECONDS)
     }
 
     override fun onDestroy() {
@@ -129,7 +175,9 @@ class FileServerService : Service() {
         } catch (_: Throwable) {
             // Library may not have loaded yet.
         }
-        _status.value = current.copy(running = false, clientConnected = false)
+        // Generate a fresh PIN whenever the server stops so old PINs cannot be reused.
+        val nextPin = NetworkUtils.generatePin()
+        _status.value = current.copy(running = false, clientConnected = false, pin = nextPin)
         releaseMulticastLock()
     }
 

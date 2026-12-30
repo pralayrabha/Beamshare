@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.widget.MediaController
 import android.widget.Toast
@@ -57,6 +58,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -70,12 +72,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val GITHUB_REPO_URL = "https://github.com/pralayrabha/Beamshare"
 private const val HISTORY_PREFS = "phonestream_history_prefs"
 private const val HISTORY_KEY = "phonestream_history_v1"
+private const val SETTINGS_PREFS = "phonestream_settings_prefs"
+private const val KEY_DOWNLOAD_DIR = "download_dir_or_uri"
+private const val KEY_SHARE_ROOT = "share_root_path"
 private const val MAX_HISTORY = 300
 
-private enum class AppPage { HOME, SHARE, BROWSE, HISTORY, PRIVACY }
+private enum class AppPage { HOME, SHARE, BROWSE, HISTORY, SETTINGS, PRIVACY }
+
+private fun loadDownloadDirSetting(ctx: Context): String =
+    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).getString(KEY_DOWNLOAD_DIR, "").orEmpty()
+
+private fun saveDownloadDirSetting(ctx: Context, value: String) {
+    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).edit().putString(KEY_DOWNLOAD_DIR, value).apply()
+}
+
+private fun loadShareRootSetting(ctx: Context): String =
+    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).getString(KEY_SHARE_ROOT, "").orEmpty()
+
+private fun saveShareRootSetting(ctx: Context, value: String) {
+    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SHARE_ROOT, value).apply()
+}
 
 private data class HistoryEntry(
-    val action: String, // "stream" | "download" | "upload" | "move" | "copy"
+    val action: String, // "live" | "stream" | "download" | "upload" | "move" | "copy"
     val fileName: String,
     val peerName: String,
     val size: Long,
@@ -93,7 +112,7 @@ private fun loadHistory(ctx: Context): List<HistoryEntry> {
             val o = arr.getJSONObject(i)
             out.add(
                 HistoryEntry(
-                    action = o.optString("action", "stream"),
+                    action = o.optString("action", "live"),
                     fileName = o.optString("file_name"),
                     peerName = o.optString("peer_name", "Remote Device"),
                     size = o.optLong("size", 0L),
@@ -178,13 +197,15 @@ private fun deviceIcon(platform: String): ImageVector {
 }
 
 private fun actionMeta(action: String): Triple<String, String, Color> = when (action) {
-    "stream" -> Triple("Streamed", "from", Color(0xFF7C3AED))
-    "download" -> Triple("Downloaded", "from", Color(0xFF0D9488))
+    "live", "stream" -> Triple("Live", "from", Color(0xFFDC2626))
+    "download" -> Triple("Downloaded", "from", Color(0xFF059669))
     "upload" -> Triple("Uploaded", "to", Color(0xFF0284C7))
-    "move" -> Triple("Moved", "on", Color(0xFFD97706))
+    "move" -> Triple("Moved", "between", Color(0xFFCA8A04))
     "copy" -> Triple("Copied", "on", Color(0xFF4F46E5))
     else -> Triple("Action", "on", Color(0xFF64748B))
 }
+
+private fun ownDeviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android-Phone"
 
 class MainActivity : ComponentActivity() {
     private var hasAllFilesAccessState by mutableStateOf(checkAllFilesAccess())
@@ -205,7 +226,7 @@ class MainActivity : ComponentActivity() {
                     serviceStatus = serviceStatus,
                     hasAllFilesAccess = hasAllFilesAccessState,
                     onRequestAllFilesAccess = { openAllFilesAccessSettings() },
-                    onStartServer = { pin, port ->
+                    onStartServer = { pin, port, rootPath ->
                         if (!checkAllFilesAccess()) {
                             openAllFilesAccessSettings()
                             Toast.makeText(this, "Grant All Files Access first", Toast.LENGTH_LONG).show()
@@ -214,6 +235,7 @@ class MainActivity : ComponentActivity() {
                                 action = FileServerService.ACTION_START
                                 putExtra(FileServerService.EXTRA_PIN, pin)
                                 putExtra(FileServerService.EXTRA_PORT, port)
+                                putExtra(FileServerService.EXTRA_ROOT_PATH, rootPath)
                             }
                             ContextCompat.startForegroundService(this, intent)
                         }
@@ -262,7 +284,7 @@ private fun PhoneStreamRoot(
     serviceStatus: ServerStatus,
     hasAllFilesAccess: Boolean,
     onRequestAllFilesAccess: () -> Unit,
-    onStartServer: (String, Int) -> Unit,
+    onStartServer: (String, Int, String) -> Unit,
     onStopServer: () -> Unit
 ) {
     val context = LocalContext.current
@@ -270,12 +292,48 @@ private fun PhoneStreamRoot(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var currentPage by remember { mutableStateOf(AppPage.HOME) }
     var history by remember { mutableStateOf(loadHistory(context)) }
+    var downloadDirOrUri by remember { mutableStateOf(loadDownloadDirSetting(context)) }
+    var shareRootPath by remember { mutableStateOf(loadShareRootSetting(context)) }
+    val historyTick by FileServerService.historyTick.collectAsState()
 
     val recordHistory: (String, String, String, Long, String) -> Unit = { action, fileName, peerName, size, detail ->
         val updated = (listOf(HistoryEntry(action, fileName, peerName, size, detail, System.currentTimeMillis())) + history)
             .take(MAX_HISTORY)
         history = updated
         saveHistory(context, updated)
+    }
+
+    LaunchedEffect(historyTick) {
+        val batches = FileServerService.drainPendingHistoryJson()
+        if (batches.isNotEmpty()) {
+            val hostName = ownDeviceName()
+            val added = ArrayList<HistoryEntry>()
+            batches.forEach { raw ->
+                try {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val clientName = o.optString("peer_name", "Remote Device")
+                        added.add(
+                            HistoryEntry(
+                                action = o.optString("action", "live"),
+                                fileName = o.optString("file_name"),
+                                peerName = "$clientName → $hostName",
+                                size = o.optLong("size", 0L),
+                                detail = o.optString("detail"),
+                                tsMs = o.optLong("ts_secs", 0L) * 1000L
+                            )
+                        )
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            if (added.isNotEmpty()) {
+                val updated = (added.reversed() + history).take(MAX_HISTORY)
+                history = updated
+                saveHistory(context, updated)
+            }
+        }
     }
 
     ModalNavigationDrawer(
@@ -343,6 +401,16 @@ private fun PhoneStreamRoot(
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
                 )
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                    label = { Text("Settings") },
+                    selected = currentPage == AppPage.SETTINGS,
+                    onClick = {
+                        currentPage = AppPage.SETTINGS
+                        scope.launch { drawerState.close() }
+                    },
+                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
                 NavigationDrawerItem(
                     icon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
@@ -382,6 +450,7 @@ private fun PhoneStreamRoot(
                                 AppPage.SHARE -> "Share Device"
                                 AppPage.BROWSE -> "Stream Device"
                                 AppPage.HISTORY -> "History"
+                                AppPage.SETTINGS -> "Settings"
                                 AppPage.PRIVACY -> "Privacy & Policy"
                             },
                             fontWeight = FontWeight.Bold
@@ -406,16 +475,38 @@ private fun PhoneStreamRoot(
                     AppPage.SHARE -> SharePhoneScreen(
                         serviceStatus = serviceStatus,
                         hasAllFilesAccess = hasAllFilesAccess,
+                        shareRootPath = shareRootPath,
+                        onUpdateShareRoot = { next ->
+                            shareRootPath = next
+                            saveShareRootSetting(context, next)
+                        },
                         onRequestAllFilesAccess = onRequestAllFilesAccess,
                         onStartServer = onStartServer,
                         onStopServer = onStopServer
                     )
-                    AppPage.BROWSE -> BrowseAndStreamScreen(onRecordHistory = recordHistory)
+                    AppPage.BROWSE -> BrowseAndStreamScreen(
+                        downloadDirOrUri = downloadDirOrUri,
+                        hasAllFilesAccess = hasAllFilesAccess,
+                        onRecordHistory = recordHistory
+                    )
                     AppPage.HISTORY -> HistoryScreen(
                         items = history,
                         onClear = {
                             history = emptyList()
                             saveHistory(context, emptyList())
+                        }
+                    )
+                    AppPage.SETTINGS -> SettingsScreen(
+                        downloadDirOrUri = downloadDirOrUri,
+                        shareRootPath = shareRootPath,
+                        serverRunning = serviceStatus.running,
+                        onUpdateDownloadDir = { next ->
+                            downloadDirOrUri = next
+                            saveDownloadDirSetting(context, next)
+                        },
+                        onUpdateShareRoot = { next ->
+                            shareRootPath = next
+                            saveShareRootSetting(context, next)
                         }
                     )
                     AppPage.PRIVACY -> PrivacyPolicyPage()
@@ -563,7 +654,13 @@ private fun HomeScreen(
 @Composable
 private fun HistoryScreen(items: List<HistoryEntry>, onClear: () -> Unit) {
     var filter by remember { mutableStateOf("all") }
-    val filtered = items.filter { filter == "all" || it.action == filter }
+    val filtered = items.filter {
+        when (filter) {
+            "all" -> true
+            "live" -> it.action == "live" || it.action == "stream"
+            else -> it.action == filter
+        }
+    }
     val fmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -572,13 +669,13 @@ private fun HistoryScreen(items: List<HistoryEntry>, onClear: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Streamed, uploaded, moved & copied files", fontSize = 13.sp, color = Color(0xFF64748B))
+            Text("Live, downloaded (with folder), moved & uploaded files", fontSize = 12.sp, color = Color(0xFF64748B), modifier = Modifier.weight(1f))
             if (items.isNotEmpty()) {
                 TextButton(onClick = onClear) { Text("Clear", color = Color(0xFFE11D48)) }
             }
         }
         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("all" to "All", "stream" to "Streamed", "upload" to "Uploaded", "download" to "Downloaded", "move" to "Moved", "copy" to "Copied").forEach { (id, lbl) ->
+            listOf("all" to "All", "live" to "Live", "download" to "Downloaded", "move" to "Moved", "upload" to "Uploaded").forEach { (id, lbl) ->
                 FilterChip(
                     selected = filter == id,
                     onClick = { filter = id },
@@ -622,11 +719,133 @@ private fun HistoryScreen(items: List<HistoryEntry>, onClear: () -> Unit) {
 }
 
 @Composable
+private fun SettingsScreen(
+    downloadDirOrUri: String,
+    shareRootPath: String,
+    serverRunning: Boolean,
+    onUpdateDownloadDir: (String) -> Unit,
+    onUpdateShareRoot: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val downloadFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            val direct = PhoneStreamClient.resolveTreeUriToPath(uri)
+            val saved = direct?.takeIf { File(it).canWrite() } ?: uri.toString()
+            onUpdateDownloadDir(saved)
+            Toast.makeText(context, "Download folder: ${PhoneStreamClient.folderDisplayLabel(saved)}", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val shareFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            val resolved = PhoneStreamClient.resolveTreeUriToPath(uri)
+            if (resolved != null && File(resolved).isDirectory) {
+                onUpdateShareRoot(resolved)
+                Toast.makeText(context, "Shared folder: ${PhoneStreamClient.folderDisplayLabel(resolved)}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Choose a folder on internal storage or SD card.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("This device: ${ownDeviceName()}", fontSize = 13.sp, color = Color(0xFF64748B))
+
+        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Download Folder", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(
+                    "Downloaded files save here instead of Android/data.",
+                    fontSize = 12.sp,
+                    color = Color(0xFF64748B)
+                )
+                Text(
+                    text = PhoneStreamClient.folderDisplayLabel(downloadDirOrUri),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    color = Color(0xFF059669),
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { downloadFolderPicker.launch(null) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text("Choose Folder", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onUpdateDownloadDir("")
+                            Toast.makeText(context, "Reset to Downloads/PhoneStream", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text("Default")
+                    }
+                }
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Live Shared Folder", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(
+                    "Choose which folder other devices can browse when Share Device is running (default: whole storage).",
+                    fontSize = 12.sp,
+                    color = Color(0xFF64748B)
+                )
+                Text(
+                    text = if (shareRootPath.isBlank()) "Whole Device Storage (/storage/emulated/0)" else shareRootPath,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = Color(0xFF2563EB),
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !serverRunning,
+                        onClick = { shareFolderPicker.launch(null) },
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text("Choose Folder", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        enabled = !serverRunning,
+                        onClick = {
+                            onUpdateShareRoot("")
+                            Toast.makeText(context, "Reset to whole storage", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text("Whole Storage")
+                    }
+                }
+                if (serverRunning) {
+                    Text("Stop the server before changing the shared folder.", fontSize = 11.sp, color = Color(0xFFD97706))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SharePhoneScreen(
     serviceStatus: ServerStatus,
     hasAllFilesAccess: Boolean,
+    shareRootPath: String,
+    onUpdateShareRoot: (String) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
-    onStartServer: (String, Int) -> Unit,
+    onStartServer: (String, Int, String) -> Unit,
     onStopServer: () -> Unit
 ) {
     val context = LocalContext.current
@@ -635,6 +854,18 @@ private fun SharePhoneScreen(
     val port = 8080
     val running = serviceStatus.running
     val clientConnected = running && serviceStatus.clientConnected
+
+    val shareFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            val resolved = PhoneStreamClient.resolveTreeUriToPath(uri)
+            if (resolved != null && File(resolved).isDirectory) {
+                onUpdateShareRoot(resolved)
+                Toast.makeText(context, "Sharing: ${PhoneStreamClient.folderDisplayLabel(resolved)}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Choose a folder on internal storage or SD card.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     LaunchedEffect(serviceStatus.pin) {
         if (serviceStatus.pin.isNotEmpty()) pin = serviceStatus.pin
@@ -701,7 +932,7 @@ private fun SharePhoneScreen(
                     }
                     Text("Connected — File Sharing Active", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF065F46))
                     Text(
-                        "Connection address and PIN are hidden while a device is connected.",
+                        "Connection address and PIN are hidden while a device is connected. PIN rotates automatically after disconnect.",
                         fontSize = 13.sp,
                         color = Color(0xFF047857)
                     )
@@ -724,7 +955,7 @@ private fun SharePhoneScreen(
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -742,9 +973,34 @@ private fun SharePhoneScreen(
 
                     InfoRow("LOCAL IP & PORT", "$localIp:$port") { copyText(context, "Address", "$localIp:$port") }
                     HorizontalDivider(color = Color(0xFFE2E8F0))
-                    InfoRow("6-DIGIT PAIRING PIN", pin, large = true) { copyText(context, "PIN", pin) }
+                    InfoRow("6-DIGIT PAIRING PIN (AUTO-CHANGES)", pin, large = true) { copyText(context, "PIN", pin) }
+                    HorizontalDivider(color = Color(0xFFE2E8F0))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("SHARED FOLDER", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+                        Text(
+                            text = if (shareRootPath.isBlank()) "Whole Device Storage (/storage/emulated/0)" else shareRootPath,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF0F172A)
+                        )
+                        if (!running) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { shareFolderPicker.launch(null) },
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text("Choose Folder", fontSize = 12.sp)
+                                }
+                                if (shareRootPath.isNotBlank()) {
+                                    TextButton(onClick = { onUpdateShareRoot("") }) {
+                                        Text("Whole Storage", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Text(
-                        "mDNS: _phonestream._tcp.local. • Address and PIN hide automatically once a device connects.",
+                        "mDNS: _phonestream._tcp.local. • PIN changes automatically after every connection.",
                         fontSize = 12.sp,
                         color = Color(0xFF64748B)
                     )
@@ -756,7 +1012,7 @@ private fun SharePhoneScreen(
                     Button(
                         onClick = {
                             localIp = NetworkUtils.getLocalIpv4()
-                            onStartServer(pin, port)
+                            onStartServer(pin, port, shareRootPath)
                         },
                         modifier = Modifier.weight(1f).height(52.dp),
                         shape = RoundedCornerShape(999.dp)
@@ -857,8 +1113,53 @@ private fun EntryPreviewBox(
     }
 }
 
+private data class LocalMovePickerState(
+    val item: RemoteEntry,
+    val dirPath: String,
+    val treeUri: String
+)
+
+private fun uniqueLocalDir(parent: File, name: String): File {
+    val clean = name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim()
+        .ifEmpty { "folder_${System.currentTimeMillis()}" }
+    val first = File(parent, clean)
+    if (!first.exists()) return first
+    for (n in 1..9999) {
+        val candidate = File(parent, "$clean ($n)")
+        if (!candidate.exists()) return candidate
+    }
+    return File(parent, "$clean-${System.currentTimeMillis()}")
+}
+
+private fun createSafFileInDir(
+    context: Context,
+    treeUri: Uri,
+    parentDocId: String,
+    fileName: String,
+    displayLabel: String
+): DownloadTarget {
+    val cleanName = fileName.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim()
+        .ifEmpty { "file_${System.currentTimeMillis()}" }
+    val mime = PhoneStreamClient.guessStreamMime(cleanName).let { if (it == "*/*") "application/octet-stream" else it }
+    val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+    val createdUri = DocumentsContract.createDocument(context.contentResolver, parentUri, mime, cleanName)
+        ?: throw RuntimeException("Could not create '$cleanName' in chosen folder.")
+    val out = context.contentResolver.openOutputStream(createdUri)
+        ?: throw RuntimeException("Could not open stream for '$cleanName'.")
+    return DownloadTarget(
+        outputStream = out,
+        displayLabel = displayLabel,
+        fullPathLabel = "$displayLabel/$cleanName",
+        onAbort = {
+            try { DocumentsContract.deleteDocument(context.contentResolver, createdUri) } catch (_: Exception) {}
+        }
+    )
+}
+
 @Composable
 private fun BrowseAndStreamScreen(
+    downloadDirOrUri: String,
+    hasAllFilesAccess: Boolean,
     onRecordHistory: (String, String, String, Long, String) -> Unit
 ) {
     val context = LocalContext.current
@@ -873,6 +1174,7 @@ private fun BrowseAndStreamScreen(
     var connected by remember { mutableStateOf(false) }
     var connectedLabel by remember { mutableStateOf("") }
     var connectedPlatform by remember { mutableStateOf("") }
+    var sessionId by remember { mutableStateOf("") }
     var streamToken by remember { mutableStateOf("") }
     var viewGrid by remember { mutableStateOf(true) }
     var currentPath by remember { mutableStateOf("") }
@@ -882,7 +1184,9 @@ private fun BrowseAndStreamScreen(
 
     var actionEntry by remember { mutableStateOf<RemoteEntry?>(null) }
     var confirmDelete by remember { mutableStateOf<RemoteEntry?>(null) }
-    var moveCopyState by remember { mutableStateOf<Triple<Boolean, RemoteEntry, String>?>(null) }
+    var moveSystemChoice by remember { mutableStateOf<RemoteEntry?>(null) }
+    var moveHostState by remember { mutableStateOf<Pair<RemoteEntry, String>?>(null) }
+    var localMoveState by remember { mutableStateOf<LocalMovePickerState?>(null) }
     var pickerFolders by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var pickerBusy by remember { mutableStateOf(false) }
 
@@ -892,12 +1196,95 @@ private fun BrowseAndStreamScreen(
     var streamPreview by remember { mutableStateOf<Triple<RemoteEntry, String, String>?>(null) }
 
     val portNum = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 8080
+    val hostLbl = connectedLabel.ifBlank { "Remote Device" }
 
     fun dismissActiveTransfer() {
         transferGen += 1L
         activeCancel?.set(true)
         activeCancel = null
         progress = null
+    }
+
+    fun forceDisconnected(message: String?) {
+        dismissActiveTransfer()
+        connected = false
+        sessionId = ""
+        streamToken = ""
+        streamPreview = null
+        actionEntry = null
+        confirmDelete = null
+        moveSystemChoice = null
+        moveHostState = null
+        localMoveState = null
+        entries = emptyList()
+        currentPath = ""
+        pin = ""
+        errorMsg = message
+    }
+
+    fun recordAndReport(action: String, fileName: String, size: Long, detail: String) {
+        val h = host
+        val p = portNum
+        val k = pin
+        val remoteLabel = connectedLabel.ifBlank { "Remote Device" }
+        val selfName = ownDeviceName()
+        onRecordHistory(action, fileName, "$remoteLabel ↔ $selfName", size, detail)
+        if (h.isNotBlank() && k.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+                PhoneStreamClient.reportActivity(h, p, k, action, fileName, size, selfName, detail)
+            }
+        }
+    }
+
+    val localMoveTreePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val current = localMoveState ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        } catch (_: Exception) {
+        }
+        val resolved = PhoneStreamClient.resolveTreeUriToPath(uri)
+        val resolvedDir = resolved?.let { File(it) }
+        localMoveState = if (resolvedDir != null && (resolvedDir.exists() || resolvedDir.mkdirs()) && resolvedDir.canWrite()) {
+            current.copy(dirPath = resolvedDir.absolutePath, treeUri = "")
+        } else {
+            current.copy(dirPath = "", treeUri = uri.toString())
+        }
+    }
+
+    LaunchedEffect(connected, host, portNum, pin) {
+        if (!connected) return@LaunchedEffect
+        var failCount = 0
+        while (connected) {
+            delay(2000L)
+            val res = withContext(Dispatchers.IO) {
+                PhoneStreamClient.ping(host, portNum, pin)
+            }
+            when (res) {
+                is PingResult.Ok -> {
+                    if (sessionId.isNotBlank() && res.sessionId.isNotBlank() && res.sessionId != sessionId) {
+                        forceDisconnected("Disconnected — host restarted or stopped the server.")
+                        return@LaunchedEffect
+                    }
+                    if (res.sessionId.isNotBlank() && sessionId.isBlank()) {
+                        sessionId = res.sessionId
+                    }
+                    failCount = 0
+                }
+                is PingResult.Failed -> {
+                    if (res.unauthorized) {
+                        forceDisconnected("Disconnected — host stopped the server.")
+                        return@LaunchedEffect
+                    }
+                    failCount += 1
+                    if (failCount >= 2) {
+                        forceDisconnected("Disconnected — host stopped the server.")
+                        return@LaunchedEffect
+                    }
+                }
+            }
+        }
     }
 
     fun startDirectStream(entry: RemoteEntry) {
@@ -912,17 +1299,11 @@ private fun BrowseAndStreamScreen(
                 }
             }
             if (tok.isBlank()) {
-                errorMsg = "Could not start direct stream session."
+                errorMsg = "Could not start live stream session."
                 return@launch
             }
             val url = PhoneStreamClient.buildStreamUrl(host, portNum, entry.path, tok)
-            onRecordHistory(
-                "stream",
-                entry.name,
-                connectedLabel.ifBlank { "Remote Device" },
-                entry.size,
-                entry.path
-            )
+            recordAndReport("live", entry.name, entry.size, "Live stream • ${entry.path}")
             val ext = fileExt(entry.name)
             val kind = when (ext) {
                 "mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp" -> "video"
@@ -975,13 +1356,18 @@ private fun BrowseAndStreamScreen(
         val myGen = transferGen
         val flag = AtomicBoolean(false)
         activeCancel = flag
-        progress = TransferProgressState(true, "${uris.size} file(s)", 1, uris.size, 0, 0, 0.0, null)
+        val h = host
+        val p = portNum
+        val k = pin
+        val destPathSnapshot = currentPath
+        val destDisplay = if (destPathSnapshot.isEmpty()) "/" else "/$destPathSnapshot"
+        progress = TransferProgressState(true, "${uris.size} file(s)", 1, uris.size, 0, 0, 0.0, null, destLabel = "$hostLbl: $destDisplay")
         scope.launch {
             try {
                 val uploaded = withContext(Dispatchers.IO) {
-                    PhoneStreamClient.uploadWithProgress(context, host, portNum, pin, currentPath, uris, flag) { p ->
+                    PhoneStreamClient.uploadWithProgress(context, h, p, k, destPathSnapshot, uris, flag) { pr ->
                         scope.launch(Dispatchers.Main) {
-                            if (transferGen == myGen) progress = p
+                            if (transferGen == myGen) progress = pr.copy(destLabel = "$hostLbl: $destDisplay")
                         }
                     }
                 }
@@ -990,12 +1376,11 @@ private fun BrowseAndStreamScreen(
                     activeCancel = null
                     progress = null
                 }
-                val destDisplay = if (currentPath.isEmpty()) "/" else "/$currentPath"
                 uploaded.forEach { u ->
-                    onRecordHistory("upload", u.name, connectedLabel.ifBlank { "Remote Device" }, u.size, destDisplay)
+                    recordAndReport("upload", u.name, u.size, "Uploaded to $hostLbl: $destDisplay")
                 }
                 Toast.makeText(context, "Uploaded ${uploaded.size} file(s)", Toast.LENGTH_SHORT).show()
-                loadDir(host, portNum, pin, currentPath)
+                if (connected) loadDir(h, p, k, currentPath)
             } catch (_: InterruptedException) {
                 Toast.makeText(context, "Upload cancelled", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
@@ -1010,25 +1395,229 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    fun startStreamOrDownload(entry: RemoteEntry, isStream: Boolean) {
-        if (isStream) {
-            startDirectStream(entry)
-            return
-        }
+    fun startDownload(entry: RemoteEntry) {
         actionEntry = null
         transferGen += 1L
         val myGen = transferGen
         val flag = AtomicBoolean(false)
         activeCancel = flag
-        progress = TransferProgressState(false, entry.name, 1, 1, 0, entry.size, 0.0, null)
-        val destDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir, "PhoneStream")
+        val h = host
+        val p = portNum
+        val k = pin
+        val destSetting = downloadDirOrUri
+        val destLabel = PhoneStreamClient.folderDisplayLabel(destSetting)
+        progress = TransferProgressState(false, entry.name, 1, 1, 0, entry.size, 0.0, null, isMove = false, destLabel = destLabel)
         scope.launch {
             try {
-                val file = withContext(Dispatchers.IO) {
-                    PhoneStreamClient.downloadWithProgress(host, portNum, pin, entry, destDir, flag) { p ->
+                val savedLabel = withContext(Dispatchers.IO) {
+                    val target = PhoneStreamClient.openDownloadTarget(context, destSetting, entry.name)
+                    PhoneStreamClient.downloadToTarget(
+                        host = h,
+                        port = p,
+                        pin = k,
+                        entry = entry,
+                        target = target,
+                        fileIndex = 1,
+                        totalFiles = 1,
+                        isMove = false,
+                        cancel = flag
+                    ) { pr ->
                         scope.launch(Dispatchers.Main) {
-                            if (transferGen == myGen) progress = p
+                            if (transferGen == myGen) progress = pr
                         }
+                    }
+                    target.displayLabel
+                }
+                if (transferGen == myGen) {
+                    transferGen += 1L
+                    activeCancel = null
+                    progress = null
+                }
+                recordAndReport("download", entry.name, entry.size, "Saved to ${ownDeviceName()}: $savedLabel")
+                Toast.makeText(context, "Saved to $savedLabel", Toast.LENGTH_SHORT).show()
+            } catch (_: InterruptedException) {
+                Toast.makeText(context, "Download cancelled", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                errorMsg = e.message ?: "Download failed"
+            } finally {
+                if (transferGen == myGen) {
+                    transferGen += 1L
+                    activeCancel = null
+                    progress = null
+                }
+            }
+        }
+    }
+
+    fun startMoveToLocal(item: RemoteEntry, destDirOrUri: String) {
+        localMoveState = null
+        errorMsg = null
+        transferGen += 1L
+        val myGen = transferGen
+        val flag = AtomicBoolean(false)
+        activeCancel = flag
+        val h = host
+        val p = portNum
+        val k = pin
+        val selfName = ownDeviceName()
+        val destLabel = PhoneStreamClient.folderDisplayLabel(destDirOrUri)
+        progress = TransferProgressState(false, item.name, 1, 1, 0, if (item.isDir) 0L else item.size, 0.0, null, isMove = true, destLabel = "$selfName: $destLabel")
+        scope.launch {
+            try {
+                val (finalLabel, totalSize) = withContext(Dispatchers.IO) {
+                    if (!item.isDir) {
+                        val target = PhoneStreamClient.openDownloadTarget(context, destDirOrUri, item.name)
+                        PhoneStreamClient.downloadToTarget(
+                            host = h,
+                            port = p,
+                            pin = k,
+                            entry = item,
+                            target = target,
+                            fileIndex = 1,
+                            totalFiles = 1,
+                            isMove = true,
+                            cancel = flag
+                        ) { pr ->
+                            scope.launch(Dispatchers.Main) {
+                                if (transferGen == myGen) progress = pr.copy(destLabel = "$selfName: ${target.displayLabel}")
+                            }
+                        }
+                        if (flag.get()) throw InterruptedException("Cancelled")
+                        PhoneStreamClient.deleteEntry(h, p, k, item.path)
+                        target.displayLabel to item.size
+                    } else {
+                        // Collect all remote files and directories post-order (delete children before parents).
+                        val files = ArrayList<Pair<RemoteEntry, String>>() // (entry, relParent)
+                        val relDirs = ArrayList<String>()
+                        val dirsToDelete = ArrayList<String>()
+                        fun walk(remoteDir: String, relPrefix: String) {
+                            if (flag.get()) throw InterruptedException("Cancelled")
+                            val children = PhoneStreamClient.listFiles(h, p, k, remoteDir)
+                            for (child in children) {
+                                if (child.isDir) {
+                                    val subRel = if (relPrefix.isEmpty()) child.name else "$relPrefix/${child.name}"
+                                    relDirs.add(subRel)
+                                    walk(child.path, subRel)
+                                } else {
+                                    files.add(child to relPrefix)
+                                }
+                            }
+                            dirsToDelete.add(remoteDir)
+                        }
+                        walk(item.path, "")
+
+                        val totalCount = files.size.coerceAtLeast(1)
+                        var sumBytes = 0L
+                        val directRootPath = if (destDirOrUri.startsWith("content://")) {
+                            PhoneStreamClient.resolveTreeUriToPath(Uri.parse(destDirOrUri))
+                                ?.takeIf { val f = File(it); (f.exists() || f.mkdirs()) && f.canWrite() }
+                        } else if (destDirOrUri.isNotBlank()) {
+                            destDirOrUri.takeIf { val f = File(it); (f.exists() || f.mkdirs()) && f.canWrite() }
+                        } else {
+                            null
+                        }
+
+                        val chosenLabel: String
+                        if (directRootPath != null || destDirOrUri.isBlank()) {
+                            val baseDir = if (directRootPath != null) {
+                                File(directRootPath)
+                            } else {
+                                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PhoneStream").also {
+                                    if (!it.exists() && !it.mkdirs()) {
+                                        throw RuntimeException("Cannot create Downloads/PhoneStream. Choose a folder in Move picker.")
+                                    }
+                                    if (!it.canWrite()) {
+                                        throw RuntimeException("Cannot write to Downloads/PhoneStream. Choose a folder in Move picker.")
+                                    }
+                                }
+                            }
+                            val targetRoot = uniqueLocalDir(baseDir, item.name)
+                            if (!targetRoot.mkdirs() && !targetRoot.exists()) {
+                                throw RuntimeException("Could not create folder '${targetRoot.name}'.")
+                            }
+                            relDirs.forEach { rel ->
+                                val sub = File(targetRoot, rel)
+                                if (!sub.exists() && !sub.mkdirs()) {
+                                    throw RuntimeException("Could not create subfolder '$rel'.")
+                                }
+                            }
+                            chosenLabel = "${PhoneStreamClient.folderDisplayLabel(baseDir.absolutePath)}/${targetRoot.name}"
+                            files.forEachIndexed { idx, (fEntry, relParent) ->
+                                if (flag.get()) throw InterruptedException("Cancelled")
+                                val parentDir = if (relParent.isEmpty()) targetRoot else File(targetRoot, relParent)
+                                val target = PhoneStreamClient.openDownloadTarget(context, parentDir.absolutePath, fEntry.name)
+                                PhoneStreamClient.downloadToTarget(
+                                    host = h,
+                                    port = p,
+                                    pin = k,
+                                    entry = fEntry,
+                                    target = target,
+                                    fileIndex = idx + 1,
+                                    totalFiles = totalCount,
+                                    isMove = true,
+                                    cancel = flag
+                                ) { pr ->
+                                    scope.launch(Dispatchers.Main) {
+                                        if (transferGen == myGen) progress = pr.copy(destLabel = "$selfName: $chosenLabel")
+                                    }
+                                }
+                                sumBytes += fEntry.size
+                            }
+                        } else {
+                            val treeUri = Uri.parse(destDirOrUri)
+                            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                            val rootUri = DocumentsContract.createDocument(
+                                context.contentResolver,
+                                DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId),
+                                DocumentsContract.Document.MIME_TYPE_DIR,
+                                item.name
+                            ) ?: throw RuntimeException("Could not create folder '${item.name}' in chosen destination.")
+                            val docMap = HashMap<String, String>()
+                            docMap[""] = DocumentsContract.getDocumentId(rootUri)
+                            relDirs.forEach { rel ->
+                                val parentRel = rel.substringBeforeLast('/', "")
+                                val leaf = rel.substringAfterLast('/')
+                                val parentDocId = docMap[parentRel] ?: docMap[""]!!
+                                val subUri = DocumentsContract.createDocument(
+                                    context.contentResolver,
+                                    DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId),
+                                    DocumentsContract.Document.MIME_TYPE_DIR,
+                                    leaf
+                                ) ?: throw RuntimeException("Could not create subfolder '$leaf'.")
+                                docMap[rel] = DocumentsContract.getDocumentId(subUri)
+                            }
+                            chosenLabel = "${PhoneStreamClient.folderDisplayLabel(destDirOrUri)}/${item.name}"
+                            files.forEachIndexed { idx, (fEntry, relParent) ->
+                                if (flag.get()) throw InterruptedException("Cancelled")
+                                val parentDocId = docMap[relParent] ?: docMap[""]!!
+                                val target = createSafFileInDir(context, treeUri, parentDocId, fEntry.name, chosenLabel)
+                                PhoneStreamClient.downloadToTarget(
+                                    host = h,
+                                    port = p,
+                                    pin = k,
+                                    entry = fEntry,
+                                    target = target,
+                                    fileIndex = idx + 1,
+                                    totalFiles = totalCount,
+                                    isMove = true,
+                                    cancel = flag
+                                ) { pr ->
+                                    scope.launch(Dispatchers.Main) {
+                                        if (transferGen == myGen) progress = pr.copy(destLabel = "$selfName: $chosenLabel")
+                                    }
+                                }
+                                sumBytes += fEntry.size
+                            }
+                        }
+
+                        // Only remove remote files & empty folders after ALL writes succeeded.
+                        files.forEach { (fEntry, _) ->
+                            PhoneStreamClient.deleteEntry(h, p, k, fEntry.path)
+                        }
+                        dirsToDelete.forEach { dPath ->
+                            PhoneStreamClient.deleteEntry(h, p, k, dPath)
+                        }
+                        chosenLabel to sumBytes
                     }
                 }
                 if (transferGen == myGen) {
@@ -1036,18 +1625,13 @@ private fun BrowseAndStreamScreen(
                     activeCancel = null
                     progress = null
                 }
-                onRecordHistory(
-                    "download",
-                    entry.name,
-                    connectedLabel.ifBlank { "Remote Device" },
-                    entry.size,
-                    file.absolutePath
-                )
-                Toast.makeText(context, "Saved: ${file.name}", Toast.LENGTH_SHORT).show()
+                recordAndReport("move", item.name, totalSize, "${item.path} → $selfName: $finalLabel")
+                Toast.makeText(context, "Moved to $finalLabel", Toast.LENGTH_SHORT).show()
+                if (connected) loadDir(h, p, k, currentPath)
             } catch (_: InterruptedException) {
-                Toast.makeText(context, "Cancelled", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Move cancelled", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
-                errorMsg = e.message ?: "Download failed"
+                errorMsg = e.message ?: "Move failed"
             } finally {
                 if (transferGen == myGen) {
                     transferGen += 1L
@@ -1080,7 +1664,7 @@ private fun BrowseAndStreamScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text("Connect to PC or Android", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-            Text("Browse, preview, move, copy, upload, and stream media to your default player over Wi-Fi or hotspot.", fontSize = 13.sp, color = Color(0xFF64748B))
+            Text("Browse, preview, move, download, upload, and stream live media over Wi-Fi or hotspot.", fontSize = 13.sp, color = Color(0xFF64748B))
 
             if (discovered.isNotEmpty()) {
                 Text("NEARBY DEVICES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF64748B))
@@ -1149,10 +1733,19 @@ private fun BrowseAndStreamScreen(
                     val label = connectedLabel.ifBlank { "Remote Device" }
                     loadDir(h, p, k, "") {
                         connectedLabel = label
+                        sessionId = ""
                         connected = true
                         scope.launch {
                             streamToken = withContext(Dispatchers.IO) {
                                 PhoneStreamClient.getStreamToken(h, p, k)
+                            }
+                        }
+                        scope.launch {
+                            val pingRes = withContext(Dispatchers.IO) {
+                                PhoneStreamClient.ping(h, p, k)
+                            }
+                            if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
+                                sessionId = pingRes.sessionId
                             }
                         }
                     }
@@ -1178,7 +1771,7 @@ private fun BrowseAndStreamScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
                     Icon(deviceIcon(connectedPlatform), contentDescription = null, tint = Color(0xFF059669))
                     Column {
-                        Text(connectedLabel, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(hostLbl, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("● Connected", fontSize = 11.sp, color = Color(0xFF059669), fontWeight = FontWeight.SemiBold)
                     }
                 }
@@ -1194,15 +1787,9 @@ private fun BrowseAndStreamScreen(
                     }
                     Button(
                         onClick = {
-                            dismissActiveTransfer()
                             val h = host; val p = portNum; val k = pin
                             scope.launch(Dispatchers.IO) { PhoneStreamClient.disconnect(h, p, k) }
-                            connected = false
-                            streamToken = ""
-                            streamPreview = null
-                            entries = emptyList()
-                            currentPath = ""
-                            errorMsg = null
+                            forceDisconnected(null)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
                         shape = RoundedCornerShape(999.dp),
@@ -1327,48 +1914,62 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    // File Explorer-style Action Menu Dialog
+    // Action Menu Dialog — upper-right X, NO bottom Close/Cancel, NO Copy button
     actionEntry?.let { item ->
-        AlertDialog(
-            onDismissRequest = { actionEntry = null },
-            title = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 16.sp) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (!item.isDir) {
-                        Button(onClick = { startStreamOrDownload(item, true) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Stream (Direct — No Copy)")
-                        }
-                        OutlinedButton(onClick = { startStreamOrDownload(item, false) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Rounded.Download, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Download Copy")
+        Dialog(onDismissRequest = { actionEntry = null }) {
+            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+                Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            item.name,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { actionEntry = null }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
                         }
                     }
-                    OutlinedButton(
+                    if (!item.isDir) {
+                        Button(
+                            onClick = { startDirectStream(item) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Live", fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = { startDownload(item) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669), contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Download", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Button(
                         onClick = {
                             actionEntry = null
-                            moveCopyState = Triple(true, item, currentPath)
-                            loadPicker(currentPath, item.path)
+                            moveSystemChoice = item
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEAB308), contentColor = Color(0xFF0F172A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
                     ) {
                         Icon(Icons.Rounded.DriveFileMove, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Move to…")
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            actionEntry = null
-                            moveCopyState = Triple(false, item, currentPath)
-                            loadPicker(currentPath, item.path)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Copy to…")
+                        Text("Move to…", fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
                         onClick = {
@@ -1376,36 +1977,111 @@ private fun BrowseAndStreamScreen(
                             confirmDelete = item
                         },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626)),
-                        modifier = Modifier.fillMaxWidth()
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
                     ) {
                         Icon(Icons.Rounded.Delete, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Remove")
+                        Text("Remove", fontWeight = FontWeight.SemiBold)
                     }
                 }
-            },
-            confirmButton = { TextButton(onClick = { actionEntry = null }) { Text("Close") } }
-        )
+            }
+        }
     }
 
-    // Move / Copy Folder Picker Dialog
-    moveCopyState?.let { (isMove, item, destPath) ->
-        AlertDialog(
-            onDismissRequest = { moveCopyState = null },
-            title = { Text("${if (isMove) "Move" else "Copy"} '${item.name}'", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // Move Step 1: Choose destination system (This Device vs Host Device)
+    moveSystemChoice?.let { item ->
+        Dialog(onDismissRequest = { moveSystemChoice = null }) {
+            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+                Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Move '${item.name}'",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { moveSystemChoice = null }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                        }
+                    }
+                    Text("Choose which device you want to move this item to:", fontSize = 13.sp, color = Color(0xFF475569))
+                    Button(
+                        onClick = {
+                            moveSystemChoice = null
+                            val startDir = if (hasAllFilesAccess) {
+                                Environment.getExternalStorageDirectory().absolutePath
+                            } else {
+                                ""
+                            }
+                            localMoveState = LocalMovePickerState(item = item, dirPath = startDir, treeUri = "")
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEAB308), contentColor = Color(0xFF0F172A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Smartphone, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("This Device (${ownDeviceName()})", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = {
+                            moveSystemChoice = null
+                            moveHostState = item to currentPath
+                            loadPicker(currentPath, item.path)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB), contentColor = Color.White),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Icon(deviceIcon(connectedPlatform), contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Host Device ($hostLbl)", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+
+    // Move Step 2A: Host Device folder picker
+    moveHostState?.let { (item, destPath) ->
+        Dialog(onDismissRequest = { moveHostState = null }) {
+            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+                Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Move on $hostLbl",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { moveHostState = null }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                        }
+                    }
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = {
-                            moveCopyState = Triple(isMove, item, "")
+                            moveHostState = item to ""
                             loadPicker("", item.path)
                         }) { Text("Root") }
                         val parts = destPath.split("/").filter { it.isNotEmpty() }
                         parts.forEachIndexed { idx, part ->
-                            Text("›")
+                            Text("›", color = Color(0xFF94A3B8))
                             TextButton(onClick = {
                                 val next = parts.take(idx + 1).joinToString("/")
-                                moveCopyState = Triple(isMove, item, next)
+                                moveHostState = item to next
                                 loadPicker(next, item.path)
                             }) { Text(part) }
                         }
@@ -1417,11 +2093,11 @@ private fun BrowseAndStreamScreen(
                     } else if (pickerFolders.isEmpty()) {
                         Text("No subfolders here.", fontSize = 13.sp, color = Color(0xFF64748B))
                     } else {
-                        Column(modifier = Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
+                        Column(modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
                             pickerFolders.forEach { folder ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth().clickable {
-                                        moveCopyState = Triple(isMove, item, folder.path)
+                                        moveHostState = item to folder.path
                                         loadPicker(folder.path, item.path)
                                     }.padding(vertical = 8.dp, horizontal = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1433,130 +2109,312 @@ private fun BrowseAndStreamScreen(
                             }
                         }
                     }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val destDisplay = if (destPath.isEmpty()) "/" else "/$destPath"
-                    moveCopyState = null
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) {
-                                PhoneStreamClient.moveOrCopy(host, portNum, pin, item.path, destPath, isMove)
-                            }
-                            onRecordHistory(
-                                if (isMove) "move" else "copy",
-                                item.name,
-                                connectedLabel.ifBlank { "Remote Device" },
-                                if (item.isDir) 0L else item.size,
-                                destDisplay
-                            )
-                            Toast.makeText(context, if (isMove) "Moved" else "Copied", Toast.LENGTH_SHORT).show()
-                            loadDir(host, portNum, pin, currentPath)
-                        } catch (e: Exception) {
-                            errorMsg = e.message
-                        }
-                    }
-                }) {
-                    Text(if (isMove) "Move Here" else "Copy Here")
-                }
-            },
-            dismissButton = { TextButton(onClick = { moveCopyState = null }) { Text("Cancel") } }
-        )
-    }
-
-    // Delete Confirmation Dialog
-    confirmDelete?.let { item ->
-        AlertDialog(
-            onDismissRequest = { confirmDelete = null },
-            title = { Text("Remove Item") },
-            text = { Text("Remove '${item.name}'?") },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
-                    onClick = {
-                        confirmDelete = null
-                        scope.launch {
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    PhoneStreamClient.deleteEntry(host, portNum, pin, item.path)
+                    Button(
+                        onClick = {
+                            val destDisplay = if (destPath.isEmpty()) "/" else "/$destPath"
+                            val h = host; val p = portNum; val k = pin
+                            moveHostState = null
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        PhoneStreamClient.moveOrCopy(h, p, k, item.path, destPath, true)
+                                    }
+                                    recordAndReport(
+                                        "move",
+                                        item.name,
+                                        if (item.isDir) 0L else item.size,
+                                        "Moved on $hostLbl to $destDisplay"
+                                    )
+                                    Toast.makeText(context, "Moved on $hostLbl", Toast.LENGTH_SHORT).show()
+                                    if (connected) loadDir(h, p, k, currentPath)
+                                } catch (e: Exception) {
+                                    errorMsg = e.message
                                 }
-                                Toast.makeText(context, "Removed", Toast.LENGTH_SHORT).show()
-                                loadDir(host, portNum, pin, currentPath)
-                            } catch (e: Exception) {
-                                errorMsg = e.message
                             }
-                        }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEAB308), contentColor = Color(0xFF0F172A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    ) {
+                        Text("Move Here on $hostLbl", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                ) { Text("Remove") }
-            },
-            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } }
-        )
-    }
-
-    // Circular Loading / Upload Progress Popup with Speed, ETA & instant Cancel (✕)
-    progress?.let { p ->
-        val frac = if (p.totalBytes > 0L) (p.bytes.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f) else null
-        AlertDialog(
-            onDismissRequest = { dismissActiveTransfer() },
-            title = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        if (p.isUpload) "Uploading (${p.fileIndex}/${p.totalFiles})…" else "Loading media…",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = { dismissActiveTransfer() }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Cancel", tint = Color(0xFFE11D48))
-                    }
-                }
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(p.fileName, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (frac != null) {
-                        Box(contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(progress = { frac }, modifier = Modifier.size(84.dp), strokeWidth = 7.dp)
-                            Text("${(frac * 100).toInt()}%", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                        }
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                    } else {
-                        CircularProgressIndicator(modifier = Modifier.size(72.dp), strokeWidth = 7.dp)
-                    }
-                    val speedStr = if (p.speedBps > 0.0) "${formatSize(p.speedBps.toLong())}/s" else "Starting…"
-                    val etaStr = p.etaSecs?.let { s ->
-                        if (s <= 0L) "Almost done" else if (s < 60L) "${s}s left" else "${s / 60}m ${s % 60}s left"
-                    }.orEmpty()
-                    Text(
-                        "${formatSize(p.bytes)}${if (p.totalBytes > 0) " / ${formatSize(p.totalBytes)}" else ""}  •  $speedStr${if (etaStr.isNotEmpty()) "  •  $etaStr" else ""}",
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFF475569)
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
-                    onClick = { dismissActiveTransfer() }
-                ) {
-                    Icon(Icons.Rounded.Close, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Cancel")
                 }
             }
-        )
+        }
     }
 
-    // Direct zero-copy streaming dialog (VideoView / Audio / in-memory Image) — no disk cache!
+    // Move Step 2B: This Device (Android local) folder picker
+    localMoveState?.let { lms ->
+        val storageRoot = Environment.getExternalStorageDirectory().absolutePath
+        val subDirs = remember(lms.dirPath) {
+            if (lms.dirPath.isBlank()) {
+                emptyList()
+            } else {
+                try {
+                    File(lms.dirPath).listFiles()
+                        ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                        ?.sortedBy { it.name.lowercase() }
+                        ?: emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        }
+        val activeDest = lms.treeUri.ifBlank { lms.dirPath }
+        val activeLabel = PhoneStreamClient.folderDisplayLabel(activeDest)
+
+        Dialog(onDismissRequest = { localMoveState = null }) {
+            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+                Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Move to This Device",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { localMoveState = null }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("DESTINATION", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF64748B))
+                            Text(activeLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { localMoveTreePicker.launch(null) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Browse…", fontSize = 12.sp)
+                        }
+                    }
+                    if (lms.dirPath.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val canGoUp = File(lms.dirPath).parentFile != null && lms.dirPath != storageRoot
+                            if (canGoUp) {
+                                TextButton(onClick = {
+                                    val parent = File(lms.dirPath).parentFile?.absolutePath ?: storageRoot
+                                    localMoveState = lms.copy(dirPath = parent, treeUri = "")
+                                }) {
+                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Up", fontSize = 12.sp)
+                                }
+                            }
+                            Text(
+                                lms.dirPath.removePrefix(storageRoot).ifBlank { "/" },
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFF64748B),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (subDirs.isEmpty()) {
+                            Text("No subfolders here.", fontSize = 13.sp, color = Color(0xFF64748B))
+                        } else {
+                            Column(modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+                                subDirs.forEach { folder ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clickable {
+                                            localMoveState = lms.copy(dirPath = folder.absolutePath, treeUri = "")
+                                        }.padding(vertical = 8.dp, horizontal = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = Color(0xFFF59E0B))
+                                        Text(folder.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    } else if (lms.treeUri.isBlank()) {
+                        Text(
+                            "Tap Browse… to pick any folder on this phone, or tap Move Here to save into public Downloads/PhoneStream.",
+                            fontSize = 12.sp,
+                            color = Color(0xFF64748B)
+                        )
+                    }
+                    Button(
+                        onClick = { startMoveToLocal(lms.item, activeDest) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEAB308), contentColor = Color(0xFF0F172A)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    ) {
+                        Text("Move Here", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    // Delete Confirmation Dialog — upper-right X, NO bottom Cancel button
+    confirmDelete?.let { item ->
+        Dialog(onDismissRequest = { confirmDelete = null }) {
+            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+                Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Remove Item", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        IconButton(onClick = { confirmDelete = null }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                        }
+                    }
+                    Text("Remove '${item.name}' from $hostLbl?", fontSize = 14.sp, color = Color(0xFF334155))
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48), contentColor = Color.White),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        onClick = {
+                            val h = host; val p = portNum; val k = pin
+                            confirmDelete = null
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        PhoneStreamClient.deleteEntry(h, p, k, item.path)
+                                    }
+                                    Toast.makeText(context, "Removed", Toast.LENGTH_SHORT).show()
+                                    if (connected) loadDir(h, p, k, currentPath)
+                                } catch (e: Exception) {
+                                    errorMsg = e.message
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Remove", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+
+    // Classic Windows File Explorer-style Progress Popup (NO circular spinner, NO bottom Cancel — upper-right X only)
+    progress?.let { p ->
+        val frac = if (p.totalBytes > 0L) (p.bytes.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f) else null
+        val pct = frac?.let { (it * 100f).toInt().coerceIn(0, 100) }
+        val titleText = when {
+            p.isUpload -> "Uploading (${p.fileIndex}/${p.totalFiles})"
+            p.isMove -> "Moving (${p.fileIndex}/${p.totalFiles})"
+            else -> "Downloading"
+        }
+        val speedStr = if (p.speedBps > 0.0) {
+            String.format(Locale.US, "%.1f MB/s", p.speedBps / (1024.0 * 1024.0))
+        } else {
+            "Calculating…"
+        }
+        val etaStr = p.etaSecs?.let { s ->
+            when {
+                s <= 0L -> "Almost done"
+                s < 60L -> "About $s seconds"
+                else -> "About ${s / 60}m ${s % 60}s"
+            }
+        } ?: "Calculating…"
+
+        Dialog(
+            onDismissRequest = { dismissActiveTransfer() },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color.White,
+                shadowElevation = 12.dp,
+                modifier = Modifier.fillMaxWidth(0.92f)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFFF1F5F9))
+                            .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(titleText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
+                        IconButton(onClick = { dismissActiveTransfer() }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Cancel", tint = Color(0xFF334155))
+                        }
+                    }
+                    HorizontalDivider(color = Color(0xFFE2E8F0))
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            if (pct != null) "$pct% complete" else "Working…",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF0F172A)
+                        )
+                        Text(
+                            p.fileName,
+                            fontSize = 13.sp,
+                            color = Color(0xFF334155),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (p.destLabel.isNotBlank()) {
+                            Text(
+                                "To: ${p.destLabel}",
+                                fontSize = 11.sp,
+                                color = Color(0xFF64748B),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (frac != null) {
+                            LinearProgressIndicator(
+                                progress = { frac },
+                                color = Color(0xFF06B025),
+                                trackColor = Color(0xFFE5E7EB),
+                                modifier = Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(2.dp))
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = Color(0xFF06B025),
+                                trackColor = Color(0xFFE5E7EB),
+                                modifier = Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(2.dp))
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Speed:", fontSize = 12.sp, color = Color(0xFF64748B))
+                                Text(speedStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = Color(0xFF0F172A))
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Time remaining:", fontSize = 12.sp, color = Color(0xFF64748B))
+                                Text(etaStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = Color(0xFF0F172A))
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Transferred:", fontSize = 12.sp, color = Color(0xFF64748B))
+                                Text(
+                                    "${formatSize(p.bytes)}${if (p.totalBytes > 0L) " of ${formatSize(p.totalBytes)}" else ""}",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF334155)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Direct zero-copy Live stream dialog (VideoView / Audio / in-memory Image) — upper-right X only
     streamPreview?.let { (entry, url, kind) ->
         var buffering by remember(url) { mutableStateOf(true) }
         var streamError by remember(url) { mutableStateOf<String?>(null) }
@@ -1604,8 +2462,8 @@ private fun BrowseAndStreamScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                "Direct live stream · No download or cache copy",
-                                color = Color(0xFF34D399),
+                                "Live stream · No download or cache copy",
+                                color = Color(0xFFF87171),
                                 fontSize = 11.sp
                             )
                         }
@@ -1685,25 +2543,14 @@ private fun BrowseAndStreamScreen(
                         }
                     }
 
-                    Row(
+                    Button(
+                        onClick = { PhoneStreamClient.openStreamUrl(context, url, entry.name) },
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        shape = RoundedCornerShape(999.dp)
                     ) {
-                        Button(
-                            onClick = { PhoneStreamClient.openStreamUrl(context, url, entry.name) },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("External Player")
-                        }
-                        OutlinedButton(
-                            onClick = { streamPreview = null },
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("Close", color = Color.White)
-                        }
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("External Player")
                     }
                 }
             }

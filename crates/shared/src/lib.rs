@@ -29,6 +29,31 @@ pub struct MoveCopyRequest {
     pub dest_dir: String,
 }
 
+/// Request body for `POST /api/activity` sent by connected clients so the host logs actions too.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityLogRequest {
+    /// "live" | "download" | "move" | "upload"
+    pub action: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub client_name: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// History entry recorded on the host server for draining into desktop/Android host history UIs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerHistoryEvent {
+    pub action: String,
+    pub file_name: String,
+    pub peer_name: String,
+    pub size: u64,
+    pub detail: String,
+    pub ts_secs: u64,
+}
+
 /// Structured error payload returned by `/api/*` HTTP endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiErrorBody {

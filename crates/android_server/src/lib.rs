@@ -158,6 +158,30 @@ pub fn is_client_connected() -> bool {
         .unwrap_or(false)
 }
 
+/// Returns the active 6-digit pairing PIN (changes automatically after every connection).
+pub fn current_pin() -> String {
+    server_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.current_pin()))
+        .unwrap_or_default()
+}
+
+/// Drains host-side history events recorded while serving connected clients.
+pub fn drain_history_events() -> Vec<shared::ServerHistoryEvent> {
+    server_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.drain_history()))
+        .unwrap_or_default()
+}
+
+/// Drains host-side history events encoded as a JSON array string.
+pub fn drain_history_json() -> String {
+    let items = drain_history_events();
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
 /// Gracefully stops the running Tokio/Axum server and unregisters mDNS advertisement.
 pub fn stop_server() {
     let taken = server_slot().lock().ok().and_then(|mut g| g.take());
@@ -214,6 +238,30 @@ pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_isClientConn
     } else {
         JNI_FALSE
     }
+}
+
+/// JNI export: `RustServerBridge.getCurrentPin(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_getCurrentPin<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    let pin = current_pin();
+    env.new_string(pin)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.drainHistoryJson(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_drainHistoryJson<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    let json = drain_history_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 /// JNI export: `RustServerBridge.stopServer()`

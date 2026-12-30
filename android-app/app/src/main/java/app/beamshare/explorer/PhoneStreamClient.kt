@@ -1,5 +1,6 @@
 package app.beamshare.explorer
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -8,6 +9,9 @@ import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -18,6 +22,7 @@ import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -52,7 +57,22 @@ data class TransferProgressState(
     val bytes: Long,
     val totalBytes: Long,
     val speedBps: Double,
-    val etaSecs: Long?
+    val etaSecs: Long?,
+    val isMove: Boolean = false,
+    val destLabel: String = ""
+)
+
+sealed class PingResult {
+    data class Ok(val sessionId: String) : PingResult()
+    data class Failed(val unauthorized: Boolean) : PingResult()
+}
+
+data class DownloadTarget(
+    val outputStream: OutputStream,
+    val displayLabel: String,
+    val fullPathLabel: String,
+    val onAbort: () -> Unit,
+    val onFinalize: () -> Unit = {}
 )
 
 object PhoneStreamClient {
@@ -160,6 +180,226 @@ object PhoneStreamClient {
         }
     }
 
+    fun ping(host: String, port: Int, pin: String): PingResult {
+        val url = URL("${baseUrl(host, port)}/api/ping")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = 2000
+            readTimeout = 2500
+            requestMethod = "GET"
+            setRequestProperty(PIN_HEADER, pin.trim())
+        }
+        return try {
+            val code = conn.responseCode
+            if (code == 401) {
+                PingResult.Failed(unauthorized = true)
+            } else if (code in 200..299) {
+                val raw = conn.inputStream.bufferedReader().readText()
+                val sid = JSONObject(raw).optString("session_id", "")
+                PingResult.Ok(sid)
+            } else {
+                PingResult.Failed(unauthorized = false)
+            }
+        } catch (_: Exception) {
+            PingResult.Failed(unauthorized = false)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun reportActivity(
+        host: String,
+        port: Int,
+        pin: String,
+        action: String,
+        fileName: String,
+        size: Long,
+        clientName: String,
+        detail: String
+    ) {
+        try {
+            val url = URL("${baseUrl(host, port)}/api/activity")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2500
+                readTimeout = 3000
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty(PIN_HEADER, pin.trim())
+                setRequestProperty("Content-Type", "application/json")
+            }
+            try {
+                val payload = JSONObject()
+                    .put("action", action)
+                    .put("file_name", fileName)
+                    .put("size", size)
+                    .put("client_name", clientName)
+                    .put("detail", detail)
+                    .toString()
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun resolveTreeUriToPath(treeUri: Uri): String? {
+        return try {
+            if ("com.android.externalstorage.documents" != treeUri.authority) return null
+            val docId = DocumentsContract.getTreeDocumentId(treeUri) ?: return null
+            val colon = docId.indexOf(':')
+            if (colon <= 0) return null
+            val vol = docId.substring(0, colon)
+            val rel = docId.substring(colon + 1)
+            val candidate = if (vol.equals("primary", ignoreCase = true)) {
+                if (rel.isEmpty()) Environment.getExternalStorageDirectory()
+                else File(Environment.getExternalStorageDirectory(), rel)
+            } else {
+                if (rel.isEmpty()) File("/storage/$vol") else File("/storage/$vol/$rel")
+            }
+            candidate.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun folderDisplayLabel(pathOrUri: String): String {
+        if (pathOrUri.isBlank()) return "Downloads/PhoneStream"
+        if (pathOrUri.startsWith("content://")) {
+            val uri = Uri.parse(pathOrUri)
+            val resolved = resolveTreeUriToPath(uri)
+            if (resolved != null) {
+                val f = File(resolved)
+                val parent = f.parentFile?.name
+                return if (!parent.isNullOrBlank()) "$parent/${f.name}" else f.name
+            }
+            return uri.lastPathSegment?.substringAfter(':')?.ifBlank { "Selected Folder" } ?: "Selected Folder"
+        }
+        val f = File(pathOrUri)
+        val parent = f.parentFile?.name
+        return if (!parent.isNullOrBlank()) "$parent/${f.name}" else f.name.ifBlank { pathOrUri }
+    }
+
+    private fun uniqueFile(dir: File, filename: String): File {
+        val candidate = File(dir, filename)
+        if (!candidate.exists()) return candidate
+        val dot = filename.lastIndexOf('.')
+        val stem = if (dot > 0) filename.substring(0, dot) else filename
+        val ext = if (dot > 0) filename.substring(dot) else ""
+        for (n in 1..9999) {
+            val next = File(dir, "$stem ($n)$ext")
+            if (!next.exists()) return next
+        }
+        return File(dir, "$stem-${System.currentTimeMillis()}$ext")
+    }
+
+    /**
+     * Opens a writable destination for Download or Move-to-This-Device.
+     * NEVER forces saves into Android/data — prefers user's chosen folder (direct File or SAF tree),
+     * otherwise public Downloads/PhoneStream (direct File or MediaStore.Downloads).
+     */
+    fun openDownloadTarget(
+        context: Context,
+        customDirOrTreeUri: String,
+        rawFileName: String
+    ): DownloadTarget {
+        val cleanName = safeName(rawFileName)
+        val mime = guessStreamMime(cleanName).let { if (it == "*/*") "application/octet-stream" else it }
+
+        // 1. User picked a custom folder (SAF tree URI or direct path)
+        if (customDirOrTreeUri.isNotBlank()) {
+            if (customDirOrTreeUri.startsWith("content://")) {
+                val treeUri = Uri.parse(customDirOrTreeUri)
+                val directPath = resolveTreeUriToPath(treeUri)
+                if (directPath != null) {
+                    val dir = File(directPath)
+                    if ((dir.exists() || dir.mkdirs()) && dir.canWrite()) {
+                        val dest = uniqueFile(dir, cleanName)
+                        val label = folderDisplayLabel(directPath)
+                        return DownloadTarget(
+                            outputStream = FileOutputStream(dest),
+                            displayLabel = label,
+                            fullPathLabel = dest.absolutePath,
+                            onAbort = { if (dest.exists()) dest.delete() }
+                        )
+                    }
+                }
+                val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+                val createdUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, mime, cleanName)
+                    ?: throw RuntimeException("Could not create file in chosen folder. Please re-select the folder in Settings.")
+                val out = context.contentResolver.openOutputStream(createdUri)
+                    ?: throw RuntimeException("Could not open output stream for chosen folder.")
+                val label = folderDisplayLabel(customDirOrTreeUri)
+                return DownloadTarget(
+                    outputStream = out,
+                    displayLabel = label,
+                    fullPathLabel = "$label/$cleanName",
+                    onAbort = {
+                        try { DocumentsContract.deleteDocument(context.contentResolver, createdUri) } catch (_: Exception) {}
+                    }
+                )
+            } else {
+                val dir = File(customDirOrTreeUri)
+                if ((dir.exists() || dir.mkdirs()) && dir.canWrite()) {
+                    val dest = uniqueFile(dir, cleanName)
+                    val label = folderDisplayLabel(customDirOrTreeUri)
+                    return DownloadTarget(
+                        outputStream = FileOutputStream(dest),
+                        displayLabel = label,
+                        fullPathLabel = dest.absolutePath,
+                        onAbort = { if (dest.exists()) dest.delete() }
+                    )
+                }
+            }
+        }
+
+        // 2. Default: Public Downloads/PhoneStream (NOT Android/data!)
+        val publicDownloads = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PhoneStream")
+        try {
+            if ((publicDownloads.exists() || publicDownloads.mkdirs()) && publicDownloads.canWrite()) {
+                val dest = uniqueFile(publicDownloads, cleanName)
+                return DownloadTarget(
+                    outputStream = FileOutputStream(dest),
+                    displayLabel = "Downloads/PhoneStream",
+                    fullPathLabel = dest.absolutePath,
+                    onAbort = { if (dest.exists()) dest.delete() }
+                )
+            }
+        } catch (_: Exception) {
+        }
+
+        // 3. Android 10+ Scoped Storage fallback: MediaStore.Downloads (still public Downloads/PhoneStream!)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PhoneStream")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val itemUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw RuntimeException("Could not save to Downloads/PhoneStream. Choose a folder in Settings.")
+            val out = context.contentResolver.openOutputStream(itemUri)
+                ?: throw RuntimeException("Could not open Downloads output stream.")
+            return DownloadTarget(
+                outputStream = out,
+                displayLabel = "Downloads/PhoneStream",
+                fullPathLabel = "Downloads/PhoneStream/$cleanName",
+                onAbort = {
+                    try { context.contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
+                },
+                onFinalize = {
+                    try {
+                        val doneVals = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                        context.contentResolver.update(itemUri, doneVals, null, null)
+                    } catch (_: Exception) {}
+                }
+            )
+        }
+
+        throw RuntimeException("Cannot write to Downloads folder. Grant storage access or choose a folder in Settings.")
+    }
+
     fun disconnect(host: String, port: Int, pin: String) {
         try {
             val url = URL("${baseUrl(host, port)}/api/disconnect")
@@ -222,17 +462,18 @@ object PhoneStreamClient {
         return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file_${UUID.randomUUID()}" else cleaned
     }
 
-    fun downloadWithProgress(
+    fun downloadToTarget(
         host: String,
         port: Int,
         pin: String,
         entry: RemoteEntry,
-        destDir: File,
+        target: DownloadTarget,
+        fileIndex: Int,
+        totalFiles: Int,
+        isMove: Boolean,
         cancel: AtomicBoolean,
         onProgress: (TransferProgressState) -> Unit
-    ): File {
-        if (!destDir.exists()) destDir.mkdirs()
-        val destFile = File(destDir, safeName(entry.name))
+    ): String {
         val url = URL("${baseUrl(host, port)}/api/download?path=${encode(entry.path)}")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             connectTimeout = 6000
@@ -250,10 +491,23 @@ object PhoneStreamClient {
             var received = 0L
             val buf = ByteArray(1024 * 1024)
 
-            onProgress(TransferProgressState(false, entry.name, 1, 1, 0L, total, 0.0, null))
+            onProgress(
+                TransferProgressState(
+                    isUpload = false,
+                    fileName = entry.name,
+                    fileIndex = fileIndex,
+                    totalFiles = totalFiles,
+                    bytes = 0L,
+                    totalBytes = total,
+                    speedBps = 0.0,
+                    etaSecs = null,
+                    isMove = isMove,
+                    destLabel = target.displayLabel
+                )
+            )
 
             BufferedInputStream(conn.inputStream, 2 * 1024 * 1024).use { input ->
-                BufferedOutputStream(FileOutputStream(destFile), 2 * 1024 * 1024).use { out ->
+                BufferedOutputStream(target.outputStream, 2 * 1024 * 1024).use { out ->
                     while (true) {
                         if (cancel.get()) {
                             throw InterruptedException("Cancelled")
@@ -268,15 +522,29 @@ object PhoneStreamClient {
                             val secs = ((now - started) / 1_000_000_000.0).coerceAtLeast(0.05)
                             val speed = received / secs
                             val eta = if (total > received && speed > 1.0) ((total - received) / speed).toLong() else 0L
-                            onProgress(TransferProgressState(false, entry.name, 1, 1, received, total, speed, eta))
+                            onProgress(
+                                TransferProgressState(
+                                    isUpload = false,
+                                    fileName = entry.name,
+                                    fileIndex = fileIndex,
+                                    totalFiles = totalFiles,
+                                    bytes = received,
+                                    totalBytes = total,
+                                    speedBps = speed,
+                                    etaSecs = eta,
+                                    isMove = isMove,
+                                    destLabel = target.displayLabel
+                                )
+                            )
                         }
                     }
                     out.flush()
                 }
             }
-            return destFile
+            target.onFinalize()
+            return target.fullPathLabel
         } catch (e: Throwable) {
-            if (destFile.exists()) destFile.delete()
+            target.onAbort()
             throw e
         } finally {
             conn.disconnect()

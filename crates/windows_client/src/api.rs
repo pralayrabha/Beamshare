@@ -17,6 +17,8 @@ const IO_BUF_SIZE: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct TransferProgress {
     pub is_upload: bool,
+    pub is_move: bool,
+    pub dest_label: String,
     pub file_name: String,
     pub file_index: usize,
     pub total_files: usize,
@@ -93,6 +95,8 @@ impl futures_util::Stream for CountingStream {
                     self.my_gen,
                     TransferProgress {
                         is_upload: true,
+                        is_move: false,
+                        dest_label: String::new(),
                         file_name: self.file_name.clone(),
                         file_index: self.file_index,
                         total_files: self.total_files,
@@ -181,6 +185,57 @@ impl ApiClient {
         Ok(url.to_string())
     }
 
+    pub async fn ping(&self) -> Result<String, String> {
+        let resp = self
+            .http
+            .get(format!("{}/api/ping", self.base_url))
+            .header(AUTH_PIN_HEADER, &self.pin)
+            .timeout(Duration::from_millis(2500))
+            .send()
+            .await
+            .map_err(|e| format!("Host unreachable: {e}"))?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err("UNAUTHORIZED".to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid ping response: {e}"))?;
+        Ok(body
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
+    pub async fn report_activity(
+        &self,
+        action: &str,
+        file_name: &str,
+        size: u64,
+        client_name: &str,
+        detail: &str,
+    ) {
+        let payload = shared::ActivityLogRequest {
+            action: action.to_string(),
+            file_name: file_name.to_string(),
+            size,
+            client_name: client_name.to_string(),
+            detail: detail.to_string(),
+        };
+        let _ = self
+            .http
+            .post(format!("{}/api/activity", self.base_url))
+            .header(AUTH_PIN_HEADER, &self.pin)
+            .timeout(Duration::from_secs(3))
+            .json(&payload)
+            .send()
+            .await;
+    }
+
     pub async fn disconnect(&self) {
         let _ = self
             .http
@@ -190,34 +245,28 @@ impl ApiClient {
             .await;
     }
 
-    /// Streams a file with live progress & cancellation to either cache (for streaming) or Downloads.
+    /// Streams a remote file with live progress & cancellation into `dest_dir` (for Download or Move-to-This-Device).
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_file(
         &self,
         entry: &FileEntry,
-        is_stream: bool,
+        dest_dir: &Path,
+        is_move: bool,
+        dest_label: &str,
+        file_index: usize,
+        total_files: usize,
         cancel: Arc<AtomicBool>,
         progress: Arc<Mutex<Option<TransferProgress>>>,
         gen_slot: Arc<AtomicU64>,
         my_gen: u64,
     ) -> Result<PathBuf, String> {
-        let dl_root = if is_stream {
-            dirs::cache_dir()
-                .or_else(dirs::download_dir)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("PhoneStreamCache")
-        } else {
-            dirs::download_dir()
-                .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("PhoneStream")
-        };
-        tokio::fs::create_dir_all(&dl_root)
+        tokio::fs::create_dir_all(dest_dir)
             .await
-            .map_err(|e| format!("Failed to create download folder: {e}"))?;
+            .map_err(|e| format!("Failed to create destination folder: {e}"))?;
 
         let safe_name = shared::sanitize_upload_filename(&entry.name)
             .map_err(|e| format!("Refused unsafe filename from server: {e}"))?;
-        let dest = dl_root.join(&safe_name);
+        let dest = unique_local_path(dest_dir, &safe_name);
         let resp = self
             .http
             .get(format!("{}/api/download", self.base_url))
@@ -247,9 +296,11 @@ impl ApiClient {
             my_gen,
             TransferProgress {
                 is_upload: false,
+                is_move,
+                dest_label: dest_label.to_string(),
                 file_name: safe_name.clone(),
-                file_index: 1,
-                total_files: 1,
+                file_index,
+                total_files,
                 bytes: 0,
                 total_bytes: total,
                 speed_bps: 0.0,
@@ -286,9 +337,11 @@ impl ApiClient {
                     my_gen,
                     TransferProgress {
                         is_upload: false,
+                        is_move,
+                        dest_label: dest_label.to_string(),
                         file_name: safe_name.clone(),
-                        file_index: 1,
-                        total_files: 1,
+                        file_index,
+                        total_files,
                         bytes: received,
                         total_bytes: total,
                         speed_bps,
@@ -342,6 +395,8 @@ impl ApiClient {
             my_gen,
             TransferProgress {
                 is_upload: true,
+                is_move: false,
+                dest_label: target_dir_rel.to_string(),
                 file_name: filename.clone(),
                 file_index,
                 total_files,
@@ -453,6 +508,27 @@ impl ApiClient {
         }
         Ok(())
     }
+}
+
+fn unique_local_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(filename);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(filename);
+    let ext = p.extension().and_then(|s| s.to_str());
+    for n in 1..10_000 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-copy"))
 }
 
 async fn parse_api_error(resp: reqwest::Response) -> String {
