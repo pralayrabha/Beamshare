@@ -424,6 +424,54 @@ fn close_x_button(ui: &mut egui::Ui, _id: impl std::hash::Hash, tooltip: &str) -
     resp
 }
 
+/// Renders a width-constrained, single-line status/error banner so long filenames or paths
+/// truncate cleanly with a hover tooltip and never push toolbar buttons or the grid off-screen.
+fn render_status_banner(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> bool {
+    let mut dismissed = false;
+    let total_w = ui.available_width().max(120.0);
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            let inner_w = (total_w - 22.0).max(80.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 26.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if close_x_button(ui, id, "Dismiss").clicked() {
+                        dismissed = true;
+                    }
+                    let text_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(text_w);
+                            ui.add(
+                                egui::Label::new(RichText::new(text).color(fg).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(text);
+                        },
+                    );
+                },
+            );
+        });
+    ui.add_space(4.0);
+    dismissed
+}
+
 fn format_speed_mbps(bytes_per_sec: f64) -> String {
     let mbps = bytes_per_sec / (1024.0 * 1024.0);
     format!("{mbps:.1} MB/s")
@@ -3048,21 +3096,42 @@ impl eframe::App for PhoneStreamApp {
             self.render_top_bar(ui);
             ui.separator();
 
+            let is_dark = ui.visuals().dark_mode;
             if let Some(err) = self.error_banner.clone() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(220, 38, 38), err);
-                    if ui.button("✕").clicked() {
-                        self.error_banner = None;
-                    }
-                });
+                let (fg, bg, border) = if is_dark {
+                    (
+                        Color32::from_rgb(252, 165, 165),
+                        Color32::from_rgb(69, 10, 10),
+                        Color32::from_rgb(153, 27, 27),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(185, 28, 28),
+                        Color32::from_rgb(254, 242, 242),
+                        Color32::from_rgb(252, 165, 165),
+                    )
+                };
+                if render_status_banner(ui, "err_banner_x", &err, fg, bg, border) {
+                    self.error_banner = None;
+                }
             }
             if let Some(note) = self.status_note.clone() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(5, 150, 105), note);
-                    if ui.button("✕").clicked() {
-                        self.status_note = None;
-                    }
-                });
+                let (fg, bg, border) = if is_dark {
+                    (
+                        Color32::from_rgb(110, 231, 183),
+                        Color32::from_rgb(6, 78, 59),
+                        Color32::from_rgb(5, 150, 105),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(4, 120, 87),
+                        Color32::from_rgb(236, 253, 245),
+                        Color32::from_rgb(167, 243, 208),
+                    )
+                };
+                if render_status_banner(ui, "note_banner_x", &note, fg, bg, border) {
+                    self.status_note = None;
+                }
             }
 
             match self.view {
