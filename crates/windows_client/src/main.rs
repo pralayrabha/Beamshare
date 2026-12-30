@@ -40,9 +40,20 @@ enum MoveCopyMode {
     Copy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppSettings {
     download_dir: String,
+    #[serde(default)]
+    theme: ThemeMode,
 }
 
 fn default_download_dir() -> PathBuf {
@@ -66,6 +77,7 @@ fn load_settings() -> AppSettings {
         .filter(|s| !s.download_dir.trim().is_empty())
         .unwrap_or_else(|| AppSettings {
             download_dir: default_download_dir().display().to_string(),
+            theme: ThemeMode::System,
         })
 }
 
@@ -472,6 +484,237 @@ fn render_status_banner(
     dismissed
 }
 
+fn resolve_dark_mode(ctx: &egui::Context, mode: ThemeMode) -> bool {
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => ctx.system_theme() == Some(egui::Theme::Dark),
+    }
+}
+
+fn canvas_bg(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(11, 17, 32)
+    } else {
+        Color32::from_rgb(244, 247, 252)
+    }
+}
+
+fn surface_bg(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(17, 24, 39)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn card_border(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(38, 49, 68)
+    } else {
+        Color32::from_rgb(226, 232, 240)
+    }
+}
+
+fn muted_text(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(148, 163, 184)
+    } else {
+        Color32::from_rgb(100, 116, 139)
+    }
+}
+
+fn apply_modern_theme(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let bg = canvas_bg(dark);
+    let card = surface_bg(dark);
+    let border = card_border(dark);
+    let pill = if dark {
+        Color32::from_rgb(30, 41, 59)
+    } else {
+        Color32::from_rgb(241, 245, 249)
+    };
+    let hover = if dark {
+        Color32::from_rgb(51, 65, 85)
+    } else {
+        Color32::from_rgb(226, 232, 240)
+    };
+    let text = if dark {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        Color32::from_rgb(15, 23, 42)
+    };
+    let accent = if dark {
+        Color32::from_rgb(59, 130, 246)
+    } else {
+        Color32::from_rgb(37, 99, 235)
+    };
+
+    visuals.panel_fill = bg;
+    visuals.window_fill = card;
+    visuals.window_stroke = Stroke::new(1.0_f32, border);
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
+    visuals.extreme_bg_color = if dark {
+        Color32::from_rgb(15, 23, 42)
+    } else {
+        Color32::from_rgb(248, 250, 252)
+    };
+    visuals.faint_bg_color = pill;
+    visuals.override_text_color = Some(text);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 75 } else { 42 });
+    visuals.selection.stroke = Stroke::new(1.2_f32, accent);
+
+    visuals.widgets.noninteractive.bg_fill = card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(10);
+
+    visuals.widgets.inactive.bg_fill = pill;
+    visuals.widgets.inactive.weak_bg_fill = pill;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(10);
+
+    visuals.widgets.hovered.bg_fill = hover;
+    visuals.widgets.hovered.weak_bg_fill = hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(10);
+
+    visuals.widgets.active.bg_fill = hover;
+    visuals.widgets.active.weak_bg_fill = hover;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, accent);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(10);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.window_margin = egui::Margin::same(16);
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+    ctx.set_style(style);
+}
+
+fn modern_card(dark: bool, accent_border: Option<Color32>) -> egui::Frame {
+    egui::Frame::new()
+        .fill(surface_bg(dark))
+        .stroke(Stroke::new(
+            if accent_border.is_some() { 1.4_f32 } else { 1.0_f32 },
+            accent_border.unwrap_or_else(|| card_border(dark)),
+        ))
+        .corner_radius(egui::CornerRadius::same(16))
+        .inner_margin(egui::Margin::same(18))
+}
+
+/// Paints a glowing status indicator dot (replaces U+25CF bullet which is missing in egui fonts).
+fn paint_status_dot(ui: &mut egui::Ui, color: Color32, pulse: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    if pulse {
+        let t = ui.input(|i| i.time) as f32;
+        let phase = (t * 0.8).fract();
+        let ring_r = 3.5 + phase * 4.5;
+        let alpha = ((1.0 - phase) * 140.0).clamp(0.0, 140.0) as u8;
+        painter.circle_filled(
+            center,
+            ring_r,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+        );
+    }
+    painter.circle_filled(center, 4.0, color);
+}
+
+/// Draws a compact brand icon tile in PhoneStream's sapphire-to-cyan identity.
+fn paint_brand_tile(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same((size * 0.28) as u8), Color32::from_rgb(37, 99, 235));
+    let c = rect.center();
+    let s = size * 0.34;
+    painter.circle_stroke(c, s, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(125, 211, 252, 220)));
+    painter.circle_stroke(c, s * 0.55, Stroke::new(1.8_f32, Color32::WHITE));
+    painter.circle_filled(c, s * 0.2, Color32::WHITE);
+}
+
+/// Paints an AirDrop-inspired ambient radar (3 expanding waves + rotating scan arc + glowing core).
+fn paint_radar_badge(ui: &mut egui::Ui, diameter: f32, accent: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(diameter, diameter), egui::Sense::hover());
+    let center = rect.center();
+    let max_r = diameter * 0.48;
+    let t = ui.input(|i| i.time) as f32;
+    let painter = ui.painter();
+
+    // Subtle concentric guide rings
+    for factor in [0.42_f32, 0.70_f32, 0.96_f32] {
+        painter.circle_stroke(
+            center,
+            max_r * factor,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+            ),
+        );
+    }
+
+    // 3 staggered expanding waves
+    for idx in 0..3 {
+        let phase = ((t * 0.38) + idx as f32 / 3.0).fract();
+        let r = max_r * (0.24 + phase * 0.74);
+        let alpha = ((1.0 - phase).powf(1.4) * 145.0).clamp(0.0, 145.0) as u8;
+        painter.circle_stroke(
+            center,
+            r,
+            Stroke::new(
+                2.0_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
+            ),
+        );
+    }
+
+    // Rotating scan sweep sector (polygon fan)
+    let sweep_angle = t * 1.75;
+    let sweep_span = 0.85_f32;
+    let steps = 14usize;
+    let mut pts = Vec::with_capacity(steps + 2);
+    pts.push(center);
+    for i in 0..=steps {
+        let a = sweep_angle - sweep_span * (i as f32 / steps as f32);
+        pts.push(egui::pos2(center.x + a.cos() * (max_r * 0.92), center.y + a.sin() * (max_r * 0.92)));
+    }
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38),
+        Stroke::NONE,
+    ));
+
+    // Leading bright sweep line
+    let tip = egui::pos2(
+        center.x + sweep_angle.cos() * (max_r * 0.92),
+        center.y + sweep_angle.sin() * (max_r * 0.92),
+    );
+    painter.line_segment(
+        [center, tip],
+        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 185)),
+    );
+
+    // Central glowing core
+    let core_r = diameter * 0.14;
+    painter.circle_filled(
+        center,
+        core_r * 1.45,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52),
+    );
+    painter.circle_filled(center, core_r, accent);
+    painter.circle_filled(center, core_r * 0.42, Color32::WHITE);
+    ui.ctx().request_repaint();
+}
+
 fn format_speed_mbps(bytes_per_sec: f64) -> String {
     let mbps = bytes_per_sec / (1024.0 * 1024.0);
     format!("{mbps:.1} MB/s")
@@ -528,6 +771,7 @@ struct PhoneStreamApp {
     menu_open: bool,
     view_grid: bool,
     settings: AppSettings,
+    applied_dark: Option<bool>,
     own_name: String,
 
     // Client / Browse & Stream state
@@ -600,6 +844,7 @@ impl PhoneStreamApp {
             menu_open: false,
             view_grid: true,
             settings,
+            applied_dark: None,
             own_name,
             host_input: String::new(),
             port_input: DEFAULT_PORT.to_string(),
@@ -1422,13 +1667,24 @@ impl PhoneStreamApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
-            if ui.button(RichText::new("☰").size(18.0)).on_hover_text("Menu").clicked() {
+            let menu_btn = egui::Button::new(RichText::new("☰").size(16.0).strong())
+                .fill(surface_bg(dark))
+                .stroke(Stroke::new(1.0_f32, card_border(dark)))
+                .corner_radius(egui::CornerRadius::same(10))
+                .min_size(Vec2::new(36.0, 34.0));
+            if ui.add(menu_btn).on_hover_text("Menu").clicked() {
                 self.menu_open = !self.menu_open;
             }
             ui.add_space(6.0);
+            paint_brand_tile(ui, 30.0);
+            ui.add_space(4.0);
             if ui
-                .add(egui::Label::new(RichText::new("PhoneStream").heading().strong()).sense(egui::Sense::click()))
+                .add(
+                    egui::Label::new(RichText::new("PhoneStream").size(19.0).strong())
+                        .sense(egui::Sense::click()),
+                )
                 .clicked()
             {
                 self.view = ActiveView::Home;
@@ -1436,12 +1692,33 @@ impl PhoneStreamApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.share_running {
                     let connected = android_server::is_client_connected();
-                    let label = if connected {
-                        "● Sharing (Connected)"
+                    let emerald = Color32::from_rgb(16, 185, 129);
+                    let pill_bg = if dark {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 34)
                     } else {
-                        "● Sharing"
+                        Color32::from_rgb(236, 253, 245)
                     };
-                    ui.label(RichText::new(label).color(Color32::from_rgb(16, 185, 129)).strong());
+                    egui::Frame::new()
+                        .fill(pill_bg)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 100)))
+                        .corner_radius(egui::CornerRadius::same(99))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                paint_status_dot(ui, emerald, true);
+                                ui.label(
+                                    RichText::new(if connected {
+                                        "Sharing (Connected)"
+                                    } else {
+                                        "Sharing"
+                                    })
+                                    .size(12.0)
+                                    .color(emerald)
+                                    .strong(),
+                                );
+                            });
+                        });
                 }
             });
         });
@@ -1451,69 +1728,167 @@ impl PhoneStreamApp {
         if !self.menu_open {
             return;
         }
+        let dark = ctx.style().visuals.dark_mode;
+        let drawer_frame = egui::Frame::new()
+            .fill(surface_bg(dark))
+            .stroke(Stroke::new(1.0_f32, card_border(dark)))
+            .inner_margin(egui::Margin::symmetric(14, 14));
+
         egui::SidePanel::left("phonestream_menu")
             .resizable(false)
-            .exact_width(220.0)
+            .exact_width(248.0)
+            .frame(drawer_frame)
             .show(ctx, |ui| {
-                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.heading("Menu");
+                    paint_brand_tile(ui, 32.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("PhoneStream").size(16.0).strong());
+                        ui.label(RichText::new("Offline Explorer").size(11.0).color(muted_text(dark)));
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        if close_x_button(ui, "drawer_close_x", "Close menu").clicked() {
                             self.menu_open = false;
                         }
                     });
                 });
+                ui.add_space(10.0);
                 ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(10.0);
 
-                if ui
-                    .selectable_label(self.view == ActiveView::Home, "🏠  Home")
-                    .clicked()
-                {
-                    self.view = ActiveView::Home;
-                    self.menu_open = false;
+                let nav_items: [(ActiveView, String, Color32); 5] = [
+                    (ActiveView::Home, "Home".to_string(), Color32::from_rgb(37, 99, 235)),
+                    (ActiveView::Browse, "Stream Device".to_string(), Color32::from_rgb(6, 182, 212)),
+                    (ActiveView::Share, "Share Device".to_string(), Color32::from_rgb(16, 185, 129)),
+                    (
+                        ActiveView::History,
+                        format!("History ({})", self.history.len()),
+                        Color32::from_rgb(139, 92, 246),
+                    ),
+                    (ActiveView::Settings, "Settings".to_string(), Color32::from_rgb(100, 116, 139)),
+                ];
+
+                for (target, label, accent) in nav_items {
+                    let active = self.view == target;
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 46 } else { 26 })
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let fg = if active {
+                        accent
+                    } else if dark {
+                        Color32::from_rgb(226, 232, 240)
+                    } else {
+                        Color32::from_rgb(51, 65, 85)
+                    };
+                    let btn = egui::Button::new(RichText::new(label).color(fg).strong())
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .min_size(Vec2::new(ui.available_width(), 36.0));
+                    if ui.add(btn).clicked() {
+                        self.view = target;
+                        self.menu_open = false;
+                    }
+                    ui.add_space(2.0);
                 }
-                if ui
-                    .selectable_label(self.view == ActiveView::Browse, "📂  Stream Device")
-                    .clicked()
-                {
-                    self.view = ActiveView::Browse;
-                    self.menu_open = false;
-                }
-                if ui
-                    .selectable_label(self.view == ActiveView::Share, "📡  Share Device")
-                    .clicked()
-                {
-                    self.view = ActiveView::Share;
-                    self.menu_open = false;
-                }
-                if ui
-                    .selectable_label(
-                        self.view == ActiveView::History,
-                        format!("🕒  History ({})", self.history.len()),
-                    )
-                    .clicked()
-                {
-                    self.view = ActiveView::History;
-                    self.menu_open = false;
-                }
-                if ui
-                    .selectable_label(self.view == ActiveView::Settings, "⚙  Settings")
-                    .clicked()
-                {
-                    self.view = ActiveView::Settings;
-                    self.menu_open = false;
-                }
+
+                ui.add_space(10.0);
                 ui.separator();
-                if ui
-                    .selectable_label(self.view == ActiveView::Privacy, "🛡  Privacy & Policy")
-                    .clicked()
-                {
+                ui.add_space(10.0);
+
+                // Theme switcher inside the 3-bar menu (System / Light / Dark)
+                ui.label(RichText::new("THEME").size(10.5).strong().color(muted_text(dark)));
+                ui.add_space(4.0);
+                let seg_w = ((ui.available_width() - 12.0) / 3.0).max(52.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (mode, label) in [
+                        (ThemeMode::System, "System"),
+                        (ThemeMode::Light, "Light"),
+                        (ThemeMode::Dark, "Dark"),
+                    ] {
+                        let active = self.settings.theme == mode;
+                        let fill = if active {
+                            Color32::from_rgb(37, 99, 235)
+                        } else if dark {
+                            Color32::from_rgb(30, 41, 59)
+                        } else {
+                            Color32::from_rgb(241, 245, 249)
+                        };
+                        let fg = if active {
+                            Color32::WHITE
+                        } else if dark {
+                            Color32::from_rgb(226, 232, 240)
+                        } else {
+                            Color32::from_rgb(51, 65, 85)
+                        };
+                        let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg).strong())
+                            .fill(fill)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active {
+                                    Color32::from_rgb(37, 99, 235)
+                                } else {
+                                    card_border(dark)
+                                },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(Vec2::new(seg_w, 30.0));
+                        if ui.add(btn).clicked() {
+                            self.settings.theme = mode;
+                            save_settings(&self.settings);
+                            let next_dark = resolve_dark_mode(ctx, mode);
+                            apply_modern_theme(ctx, next_dark);
+                            self.applied_dark = Some(next_dark);
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                let priv_active = self.view == ActiveView::Privacy;
+                let priv_btn = egui::Button::new(
+                    RichText::new("Privacy & Policy")
+                        .color(if priv_active {
+                            Color32::from_rgb(16, 185, 129)
+                        } else if dark {
+                            Color32::from_rgb(226, 232, 240)
+                        } else {
+                            Color32::from_rgb(51, 65, 85)
+                        })
+                        .strong(),
+                )
+                .fill(if priv_active {
+                    Color32::from_rgba_unmultiplied(16, 185, 129, if dark { 42 } else { 26 })
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::NONE)
+                .corner_radius(egui::CornerRadius::same(10))
+                .min_size(Vec2::new(ui.available_width(), 34.0));
+                if ui.add(priv_btn).clicked() {
                     self.view = ActiveView::Privacy;
                     self.menu_open = false;
                 }
-                if ui.button("💬  Feedback (GitHub)").clicked() {
+
+                let fb_btn = egui::Button::new(
+                    RichText::new("Feedback (GitHub)")
+                        .color(if dark {
+                            Color32::from_rgb(203, 213, 225)
+                        } else {
+                            Color32::from_rgb(71, 85, 105)
+                        })
+                        .strong(),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(egui::CornerRadius::same(10))
+                .min_size(Vec2::new(ui.available_width(), 34.0));
+                if ui.add(fb_btn).clicked() {
                     let _ = open::that(GITHUB_REPO_URL);
                     self.menu_open = false;
                 }
@@ -1521,12 +1896,22 @@ impl PhoneStreamApp {
     }
 
     fn render_home(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let muted = muted_text(dark);
+        let emerald = Color32::from_rgb(16, 185, 129);
+        let blue = Color32::from_rgb(37, 99, 235);
+
         ui.add_space(10.0);
-        ui.heading(RichText::new("Welcome to PhoneStream").size(24.0).strong());
-        ui.label(
-            RichText::new("Offline wireless file explorer & streaming over local Wi-Fi or hotspot.")
-                .color(Color32::GRAY),
-        );
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Welcome to PhoneStream").size(26.0).strong());
+                ui.label(
+                    RichText::new("Offline wireless file explorer & live media streaming over Wi-Fi or hotspot.")
+                        .size(13.5)
+                        .color(muted),
+                );
+            });
+        });
         ui.add_space(16.0);
 
         ui.columns(2, |cols| {
@@ -1534,30 +1919,37 @@ impl PhoneStreamApp {
             let stream_status = if self.client.is_some() {
                 format!("Connected to {}", self.connected_name)
             } else {
-                "Browse, preview, stream, move, copy & upload".to_string()
+                "Browse, preview, live stream, download, move & upload".to_string()
             };
-            egui::Frame::group(cols[0].style())
-                .inner_margin(egui::Margin::same(18))
-                .corner_radius(egui::CornerRadius::same(14))
-                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(37, 99, 235)))
+            modern_card(dark, Some(Color32::from_rgba_unmultiplied(37, 99, 235, 130)))
                 .show(&mut cols[0], |ui| {
-                    ui.label(RichText::new("📂  Stream Device").size(19.0).strong());
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(stream_status).color(Color32::GRAY));
-                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(r, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(37, 99, 235, if dark { 55 } else { 28 }));
+                        p.circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, blue));
+                        p.circle_filled(r.center(), 3.2, blue);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Stream Device").size(19.0).strong());
+                            ui.label(RichText::new(stream_status).size(12.5).color(muted));
+                        });
+                    });
+                    ui.add_space(16.0);
                     if ui
                         .add(
                             egui::Button::new(
                                 RichText::new(if self.client.is_some() {
-                                    "Open Connected Browser →"
+                                    "Open Connected Browser  ›"
                                 } else {
-                                    "Stream Device →"
+                                    "Stream Device  ›"
                                 })
                                 .color(Color32::WHITE)
                                 .strong(),
                             )
-                            .fill(Color32::from_rgb(37, 99, 235))
-                            .min_size(Vec2::new(190.0, 36.0)),
+                            .fill(blue)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(99))
+                            .min_size(Vec2::new(196.0, 38.0)),
                         )
                         .clicked()
                     {
@@ -1566,119 +1958,159 @@ impl PhoneStreamApp {
                 });
 
             // Share Device Card
-            let share_status = if self.share_running {
-                if android_server::is_client_connected() {
-                    "● Active — device connected".to_string()
+            let share_connected = self.share_running && android_server::is_client_connected();
+            modern_card(
+                dark,
+                Some(if self.share_running {
+                    emerald
                 } else {
-                    "● Server running — waiting for connection".to_string()
-                }
-            } else {
-                "Share any folder from this PC offline".to_string()
-            };
-            egui::Frame::group(cols[1].style())
-                .inner_margin(egui::Margin::same(18))
-                .corner_radius(egui::CornerRadius::same(14))
-                .stroke(Stroke::new(
-                    1.5_f32,
-                    if self.share_running {
-                        Color32::from_rgb(16, 185, 129)
-                    } else {
-                        Color32::from_rgb(100, 116, 139)
-                    },
-                ))
-                .show(&mut cols[1], |ui| {
-                    ui.label(RichText::new("📡  Share Device").size(19.0).strong());
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(share_status).color(if self.share_running {
-                            Color32::from_rgb(5, 150, 105)
-                        } else {
-                            Color32::GRAY
-                        }),
-                    );
-                    ui.add_space(14.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(if self.share_running {
-                                    "Manage Sharing →"
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 95)
+                }),
+            )
+            .show(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(16, 185, 129, if dark { 52 } else { 28 }));
+                    p.circle_stroke(r.center(), 10.5, Stroke::new(1.8_f32, emerald));
+                    p.circle_stroke(r.center(), 5.8, Stroke::new(1.8_f32, emerald));
+                    p.circle_filled(r.center(), 2.2, emerald);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Share Device").size(19.0).strong());
+                        ui.horizontal(|ui| {
+                            if self.share_running {
+                                paint_status_dot(ui, emerald, true);
+                            }
+                            ui.label(
+                                RichText::new(if share_connected {
+                                    "Active — device connected"
+                                } else if self.share_running {
+                                    "Server running — waiting for connection"
                                 } else {
-                                    "Share Device →"
+                                    "Share any folder from this PC offline"
                                 })
-                                .color(Color32::WHITE)
-                                .strong(),
-                            )
-                            .fill(Color32::from_rgb(5, 150, 105))
-                            .min_size(Vec2::new(190.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        self.view = ActiveView::Share;
-                    }
+                                .size(12.5)
+                                .color(if self.share_running { emerald } else { muted }),
+                            );
+                        });
+                    });
                 });
+                ui.add_space(16.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.share_running {
+                                "Manage Sharing  ›"
+                            } else {
+                                "Share Device  ›"
+                            })
+                            .color(Color32::WHITE)
+                            .strong(),
+                        )
+                        .fill(Color32::from_rgb(5, 150, 105))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(99))
+                        .min_size(Vec2::new(186.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    self.view = ActiveView::Share;
+                }
+            });
         });
 
         ui.add_space(18.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(16))
-            .corner_radius(egui::CornerRadius::same(12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Recent History").size(16.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("View all ›").clicked() {
-                            self.view = ActiveView::History;
-                        }
-                    });
+        modern_card(dark, None).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent History").size(16.5).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("View all  ›").size(12.0).strong())
+                                .corner_radius(egui::CornerRadius::same(99)),
+                        )
+                        .clicked()
+                    {
+                        self.view = ActiveView::History;
+                    }
                 });
-                ui.separator();
-                if self.history.is_empty() {
-                    ui.label(
-                        RichText::new("Streamed, downloaded, uploaded, moved, and copied files will appear here.")
-                            .color(Color32::GRAY)
-                            .italics(),
-                    );
-                } else {
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for item in self.history.iter().take(20) {
-                            let (label, prep, color) = action_meta(&item.action);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("[{label}]")).small().strong().color(color));
-                                ui.label(RichText::new(&item.file_name).strong());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format_ts(item.ts_secs))
-                                            .small()
-                                            .color(Color32::GRAY),
-                                    );
-                                    if item.size > 0 {
-                                        ui.label(
-                                            RichText::new(format_size(item.size))
-                                                .small()
-                                                .monospace()
-                                                .color(Color32::GRAY),
-                                        );
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("{prep} {}", item.peer_name))
-                                            .small()
-                                            .color(Color32::GRAY),
-                                    );
-                                });
-                            });
-                            ui.separator();
-                        }
-                    });
-                }
             });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(6.0);
+            if self.history.is_empty() {
+                ui.label(
+                    RichText::new("Live streams, downloads (with folder), moves, and uploads appear here.")
+                        .color(muted),
+                );
+            } else {
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for item in self.history.iter().take(20) {
+                        let (label, prep, color) = action_meta(&item.action);
+                        let row_w = ui.available_width().max(240.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 34.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format_ts(item.ts_secs))
+                                        .small()
+                                        .color(muted),
+                                );
+                                if item.size > 0 {
+                                    ui.label(
+                                        RichText::new(format_size(item.size))
+                                            .small()
+                                            .monospace()
+                                            .color(muted),
+                                    );
+                                }
+                                let left_w = ui.available_width().max(100.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 32.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if dark { 46 } else { 28 }))
+                                            .corner_radius(egui::CornerRadius::same(99))
+                                            .inner_margin(egui::Margin::symmetric(8, 3))
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new(label).size(10.5).strong().color(color));
+                                            });
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&item.file_name).strong())
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} ({} {})",
+                                            item.file_name, prep, item.peer_name
+                                        ));
+                                    },
+                                );
+                            },
+                        );
+                        ui.separator();
+                    }
+                });
+            }
+        });
     }
 
     fn render_history(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let muted = muted_text(dark);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Activity History").size(22.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.history.is_empty() && ui.button("🗑 Clear History").clicked() {
+                if !self.history.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Clear History").color(Color32::from_rgb(225, 29, 72)).strong())
+                                .corner_radius(egui::CornerRadius::same(99)),
+                        )
+                        .clicked()
+                {
                     self.history.clear();
                     save_history(&self.history);
                 }
@@ -1686,7 +2118,7 @@ impl PhoneStreamApp {
         });
         ui.label(
             RichText::new("Shows Live streams, Downloads (with folder), Moves, and Uploads for both devices.")
-                .color(Color32::GRAY),
+                .color(muted),
         );
         ui.add_space(10.0);
 
@@ -1699,7 +2131,23 @@ impl PhoneStreamApp {
                 ("upload", "Uploaded"),
             ] {
                 let active = self.history_filter == id;
-                if ui.selectable_label(active, label).clicked() {
+                let pill = egui::Button::new(
+                    RichText::new(label)
+                        .size(12.0)
+                        .strong()
+                        .color(if active { Color32::WHITE } else { ui.visuals().text_color() }),
+                )
+                .fill(if active {
+                    Color32::from_rgb(37, 99, 235)
+                } else {
+                    surface_bg(dark)
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { Color32::from_rgb(37, 99, 235) } else { card_border(dark) },
+                ))
+                .corner_radius(egui::CornerRadius::same(99));
+                if ui.add(pill).clicked() {
                     self.history_filter = id.to_string();
                 }
             }
@@ -1707,11 +2155,11 @@ impl PhoneStreamApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.history_query)
                         .hint_text("Search…")
-                        .desired_width(170.0),
+                        .desired_width(180.0),
                 );
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         let q = self.history_query.trim().to_lowercase();
         let filtered: Vec<&HistoryEntry> = self
@@ -1732,9 +2180,12 @@ impl PhoneStreamApp {
             .collect();
 
         if filtered.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(28.0);
-                ui.label(RichText::new("No matching history entries yet.").color(Color32::GRAY));
+            modern_card(dark, None).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("No matching history entries yet.").color(muted));
+                    ui.add_space(20.0);
+                });
             });
             return;
         }
@@ -1742,118 +2193,180 @@ impl PhoneStreamApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for item in filtered {
                 let (label, prep, color) = action_meta(&item.action);
-                egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .corner_radius(egui::CornerRadius::same(8))
+                modern_card(dark, None)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label.to_uppercase()).small().strong().color(color));
-                            ui.label(RichText::new(&item.file_name).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format_ts(item.ts_secs))
-                                        .small()
-                                        .color(Color32::GRAY),
-                                );
+                        let row_w = ui.available_width().max(240.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 24.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(format_ts(item.ts_secs)).small().color(muted));
                                 if item.size > 0 {
                                     ui.label(
                                         RichText::new(format_size(item.size))
                                             .small()
                                             .monospace()
-                                            .color(Color32::GRAY),
+                                            .color(muted),
                                     );
                                 }
-                            });
-                        });
-                        ui.label(
-                            RichText::new(format!("{prep} {}  •  {}", item.peer_name, item.detail))
-                                .small()
-                                .color(Color32::GRAY),
+                                let left_w = ui.available_width().max(100.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if dark { 46 } else { 28 }))
+                                            .corner_radius(egui::CornerRadius::same(99))
+                                            .inner_margin(egui::Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new(label.to_uppercase()).size(10.0).strong().color(color));
+                                            });
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&item.file_name).strong())
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(&item.file_name);
+                                    },
+                                );
+                            },
                         );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{prep} {}  •  {}", item.peer_name, item.detail))
+                                    .small()
+                                    .color(muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&item.detail);
                     });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
         });
     }
 
     fn render_browse_login(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let muted = muted_text(dark);
         let phones: Vec<DiscoveredPhone> = self.discovery.list();
         ui.add_space(8.0);
-        ui.heading(RichText::new("Stream Remote Device").size(22.0).strong());
+        ui.heading(RichText::new("Stream Remote Device").size(24.0).strong());
         ui.label(
             RichText::new(format!("Offline local network • {SERVICE_TYPE}"))
-                .color(Color32::GRAY),
+                .color(muted),
         );
         ui.add_space(12.0);
 
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(14))
-            .corner_radius(egui::CornerRadius::same(10))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Nearby Devices (Auto-Discovery)").strong());
-                ui.add_space(6.0);
-                if phones.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "Searching for devices running PhoneStream or Beamshare File Access…",
-                        )
-                        .italics()
-                        .color(Color32::GRAY),
-                    );
-                } else {
-                    for p in &phones {
-                        let selected =
-                            self.host_input == p.host && self.port_input == p.port.to_string();
-                        let icon = device_icon_emoji(&p.platform);
-                        if ui
-                            .selectable_label(selected, format!("{icon}  {}  ({}:{})", p.name, p.host, p.port))
-                            .clicked()
-                        {
-                            self.host_input = p.host.clone();
-                            self.port_input = p.port.to_string();
-                            self.connected_name = p.name.clone();
-                            self.connected_platform = p.platform.clone();
-                        }
+        modern_card(dark, None).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                paint_radar_badge(ui, 88.0, Color32::from_rgb(37, 99, 235));
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
+                    ui.add_space(4.0);
+                    if phones.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Scanning for devices running PhoneStream or Beamshare File Access…",
+                            )
+                            .color(muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} device{} found nearby — click one below to connect.",
+                                phones.len(),
+                                if phones.len() == 1 { "" } else { "s" }
+                            ))
+                            .color(Color32::from_rgb(16, 185, 129))
+                            .strong(),
+                        );
                     }
-                }
+                });
             });
 
+            if !phones.is_empty() {
+                ui.add_space(10.0);
+                for p in &phones {
+                    let selected =
+                        self.host_input == p.host && self.port_input == p.port.to_string();
+                    let icon = device_icon_emoji(&p.platform);
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{icon}  {}   ({}:{})", p.name, p.host, p.port))
+                            .strong()
+                            .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
+                    )
+                    .fill(if selected {
+                        Color32::from_rgb(37, 99, 235)
+                    } else if dark {
+                        Color32::from_rgb(30, 41, 59)
+                    } else {
+                        Color32::from_rgb(241, 245, 249)
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if selected {
+                            Color32::from_rgb(6, 182, 212)
+                        } else {
+                            card_border(dark)
+                        },
+                    ))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .min_size(Vec2::new(ui.available_width(), 38.0));
+                    if ui.add(btn).clicked() {
+                        self.host_input = p.host.clone();
+                        self.port_input = p.port.to_string();
+                        self.connected_name = p.name.clone();
+                        self.connected_platform = p.platform.clone();
+                    }
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
         ui.add_space(12.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(14))
-            .corner_radius(egui::CornerRadius::same(10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("IP:");
-                    ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(180.0));
-                    ui.label("Port:");
-                    ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(70.0));
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("6-Digit PIN:");
-                    let pin_edit = egui::TextEdit::singleline(&mut self.pin_input)
-                        .password(!self.show_pin)
-                        .hint_text("PIN shown on host")
-                        .desired_width(160.0);
-                    let resp = ui.add(pin_edit);
-                    if ui.button(if self.show_pin { "Hide" } else { "Show" }).clicked() {
-                        self.show_pin = !self.show_pin;
-                    }
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.add_enabled(!self.busy, egui::Button::new("Connect")).clicked() || enter)
-                        && !self.busy
-                    {
-                        self.connect(None);
-                    }
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Connection address and PIN are hidden automatically once connected.")
-                        .small()
-                        .color(Color32::GRAY),
-                );
+        modern_card(dark, None).show(ui, |ui| {
+            ui.label(RichText::new("Connect with PIN").size(15.5).strong());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("IP:").strong());
+                ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(190.0));
+                ui.label(RichText::new("Port:").strong());
+                ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(72.0));
             });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("6-Digit PIN:").strong());
+                let pin_edit = egui::TextEdit::singleline(&mut self.pin_input)
+                    .password(!self.show_pin)
+                    .hint_text("PIN shown on host")
+                    .desired_width(160.0);
+                let resp = ui.add(pin_edit);
+                if ui.button(if self.show_pin { "Hide" } else { "Show" }).clicked() {
+                    self.show_pin = !self.show_pin;
+                }
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let connect_btn = egui::Button::new(
+                    RichText::new(if self.busy { "Connecting…" } else { "Connect" })
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(Color32::from_rgb(37, 99, 235))
+                .stroke(Stroke::NONE)
+                .corner_radius(egui::CornerRadius::same(99))
+                .min_size(Vec2::new(112.0, 34.0));
+                if (ui.add_enabled(!self.busy, connect_btn).clicked() || enter) && !self.busy {
+                    self.connect(None);
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Connection address and PIN are hidden automatically once connected.")
+                    .small()
+                    .color(muted),
+            );
+        });
     }
 
     fn render_explorer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -1873,10 +2386,17 @@ impl PhoneStreamApp {
         let dev_icon = device_icon_emoji(&self.connected_platform);
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{dev_icon}  {}", self.connected_name)).strong().size(16.0));
-            ui.label(RichText::new("● Connected").color(Color32::from_rgb(16, 185, 129)).strong());
+            ui.add_space(4.0);
+            paint_status_dot(ui, Color32::from_rgb(16, 185, 129), true);
+            ui.label(RichText::new("Connected").color(Color32::from_rgb(16, 185, 129)).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("Disconnect").color(Color32::WHITE)).fill(Color32::from_rgb(225, 29, 72)))
+                    .add(
+                        egui::Button::new(RichText::new("Disconnect").color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(225, 29, 72))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(99)),
+                    )
                     .clicked()
                 {
                     self.disconnect();
@@ -2381,11 +2901,16 @@ impl PhoneStreamApp {
     }
 
     fn render_share_panel(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let muted = muted_text(dark);
+        let emerald = Color32::from_rgb(16, 185, 129);
+        let blue = Color32::from_rgb(37, 99, 235);
+
         ui.add_space(8.0);
-        ui.heading(RichText::new("Share Any Folder from This PC").size(22.0).strong());
+        ui.heading(RichText::new("Share Any Folder from This PC").size(24.0).strong());
         ui.label(
-            RichText::new("Let Android phones or other PCs browse, stream, move, copy, upload, and remove files.")
-                .color(Color32::GRAY),
+            RichText::new("Let Android phones or other PCs browse, live stream, download, move, upload, and remove files.")
+                .color(muted),
         );
         ui.add_space(12.0);
 
@@ -2397,169 +2922,219 @@ impl PhoneStreamApp {
         let client_connected = self.share_running && android_server::is_client_connected();
 
         if client_connected {
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(24))
-                .corner_radius(egui::CornerRadius::same(12))
-                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(16, 185, 129)))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.heading(
-                            RichText::new("● Connected — File Sharing Active")
-                                .color(Color32::from_rgb(16, 185, 129)),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Connection address and PIN are hidden while a device is connected.")
-                                .color(Color32::GRAY),
-                        );
-                        ui.add_space(14.0);
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(225, 29, 72))
-                                    .min_size(Vec2::new(150.0, 36.0)),
-                            )
-                            .clicked()
-                        {
-                            self.stop_share_server();
-                        }
-                    });
-                });
-            return;
-        }
-
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(16))
-            .corner_radius(egui::CornerRadius::same(12))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Shared Folder:").strong());
-                ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        !self.share_running,
-                        egui::TextEdit::singleline(&mut self.share_root).desired_width(420.0),
-                    );
-                    if ui
-                        .add_enabled(!self.share_running, egui::Button::new("Browse…"))
-                        .clicked()
-                    {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.share_root = dir.display().to_string();
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Port:");
-                    ui.add_enabled(
-                        !self.share_running,
-                        egui::TextEdit::singleline(&mut self.share_port).desired_width(80.0),
-                    );
-                });
-                ui.add_space(12.0);
-
-                if self.share_running {
-                    ui.label(
-                        RichText::new(format!("● Waiting for device ({SERVICE_TYPE})"))
-                            .color(Color32::from_rgb(16, 185, 129))
-                            .strong(),
-                    );
+            modern_card(dark, Some(emerald)).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
                     ui.add_space(8.0);
+                    paint_radar_badge(ui, 92.0, emerald);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Address:").strong());
-                        ui.label(RichText::new(format!("{}:{}", self.share_ip, self.share_port)).monospace().size(16.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("PIN:").strong());
+                        let spacer = ((ui.available_width() - 290.0) * 0.5).max(0.0);
+                        ui.add_space(spacer);
+                        paint_status_dot(ui, emerald, true);
                         ui.label(
-                            RichText::new(&self.share_pin)
-                                .monospace()
-                                .size(24.0)
+                            RichText::new("Connected — File Sharing Active")
+                                .size(20.0)
                                 .strong()
-                                .color(Color32::from_rgb(37, 99, 235)),
+                                .color(emerald),
                         );
                     });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(225, 29, 72)),
-                            )
-                            .clicked()
-                        {
-                            self.stop_share_server();
-                        }
-                        if ui.button("↻ New PIN").clicked() {
-                            self.start_share_server(true);
-                        }
-                    });
-                } else if ui
-                    .add(
-                        egui::Button::new(RichText::new("Start Server").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(37, 99, 235))
-                            .min_size(Vec2::new(140.0, 36.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_share_server(true);
-                }
-            });
-    }
-
-    fn render_settings(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.heading(RichText::new("Settings").size(22.0).strong());
-        ui.label(
-            RichText::new(format!("This device: {}", self.own_name)).color(Color32::GRAY),
-        );
-        ui.add_space(12.0);
-
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(16))
-            .corner_radius(egui::CornerRadius::same(12))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Download Folder").size(16.0).strong());
-                ui.label(
-                    RichText::new("Downloaded files are saved here automatically.")
-                        .small()
-                        .color(Color32::GRAY),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(&self.settings.download_dir)
-                        .monospace()
-                        .color(Color32::from_rgb(5, 150, 105)),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Connection address and PIN are hidden while a device is connected.")
+                            .color(muted),
+                    );
+                    ui.add_space(16.0);
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Choose Folder…").color(Color32::WHITE).strong())
-                                .fill(Color32::from_rgb(5, 150, 105)),
+                            egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(225, 29, 72))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .min_size(Vec2::new(156.0, 38.0)),
                         )
                         .clicked()
                     {
-                        let initial = PathBuf::from(&self.settings.download_dir);
-                        let mut dialog = rfd::FileDialog::new();
-                        if initial.is_dir() {
-                            dialog = dialog.set_directory(&initial);
-                        }
-                        if let Some(dir) = dialog.pick_folder() {
-                            self.settings.download_dir = dir.display().to_string();
-                            save_settings(&self.settings);
-                            self.status_note = Some(format!(
-                                "Download folder updated: {}",
-                                self.settings.download_dir
-                            ));
-                        }
+                        self.stop_share_server();
                     }
-                    if ui.button("Reset to Default").clicked() {
-                        self.settings.download_dir = default_download_dir().display().to_string();
-                        save_settings(&self.settings);
-                        self.status_note = Some("Download folder reset to default.".to_string());
-                    }
+                    ui.add_space(6.0);
                 });
             });
+            return;
+        }
+
+        modern_card(dark, if self.share_running { Some(emerald) } else { None }).show(ui, |ui| {
+            ui.label(RichText::new("Shared Folder").size(15.0).strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let edit_w = (ui.available_width() - 108.0).max(160.0);
+                ui.add_enabled(
+                    !self.share_running,
+                    egui::TextEdit::singleline(&mut self.share_root).desired_width(edit_w),
+                );
+                if ui
+                    .add_enabled(
+                        !self.share_running,
+                        egui::Button::new("Browse…").corner_radius(egui::CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.share_root = dir.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Port:").strong());
+                ui.add_enabled(
+                    !self.share_running,
+                    egui::TextEdit::singleline(&mut self.share_port).desired_width(84.0),
+                );
+            });
+            ui.add_space(14.0);
+
+            if self.share_running {
+                ui.separator();
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    paint_radar_badge(ui, 88.0, emerald);
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            paint_status_dot(ui, emerald, true);
+                            ui.label(
+                                RichText::new(format!("Waiting for device ({SERVICE_TYPE})"))
+                                    .color(emerald)
+                                    .strong(),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Address:").color(muted));
+                            ui.label(
+                                RichText::new(format!("{}:{}", self.share_ip, self.share_port))
+                                    .monospace()
+                                    .size(15.5)
+                                    .strong(),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("6-Digit PIN:").color(muted));
+                            ui.label(
+                                RichText::new(&self.share_pin)
+                                    .monospace()
+                                    .size(26.0)
+                                    .strong()
+                                    .color(blue),
+                            );
+                        });
+                        ui.label(
+                            RichText::new("PIN rotates automatically after every connection.")
+                                .small()
+                                .color(muted),
+                        );
+                    });
+                });
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(225, 29, 72))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .min_size(Vec2::new(136.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        self.stop_share_server();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("↻ New PIN")
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .min_size(Vec2::new(108.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        self.start_share_server(true);
+                    }
+                });
+            } else if ui
+                .add(
+                    egui::Button::new(RichText::new("Start Server").color(Color32::WHITE).strong())
+                        .fill(blue)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(99))
+                        .min_size(Vec2::new(150.0, 38.0)),
+                )
+                .clicked()
+            {
+                self.start_share_server(true);
+            }
+        });
+    }
+
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let muted = muted_text(dark);
+        ui.add_space(8.0);
+        ui.heading(RichText::new("Settings").size(24.0).strong());
+        ui.label(RichText::new(format!("This device: {}", self.own_name)).color(muted));
+        ui.add_space(12.0);
+
+        modern_card(dark, None).show(ui, |ui| {
+            ui.label(RichText::new("Download Folder").size(16.5).strong());
+            ui.label(
+                RichText::new("Downloaded files are saved here automatically.")
+                    .small()
+                    .color(muted),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.settings.download_dir)
+                        .monospace()
+                        .color(Color32::from_rgb(16, 185, 129)),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&self.settings.download_dir);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Choose Folder…").color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(5, 150, 105))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(99)),
+                    )
+                    .clicked()
+                {
+                    let initial = PathBuf::from(&self.settings.download_dir);
+                    let mut dialog = rfd::FileDialog::new();
+                    if initial.is_dir() {
+                        dialog = dialog.set_directory(&initial);
+                    }
+                    if let Some(dir) = dialog.pick_folder() {
+                        self.settings.download_dir = dir.display().to_string();
+                        save_settings(&self.settings);
+                        self.status_note = Some(format!(
+                            "Download folder updated: {}",
+                            self.settings.download_dir
+                        ));
+                    }
+                }
+                if ui
+                    .add(egui::Button::new("Reset to Default").corner_radius(egui::CornerRadius::same(99)))
+                    .clicked()
+                {
+                    self.settings.download_dir = default_download_dir().display().to_string();
+                    save_settings(&self.settings);
+                    self.status_note = Some("Download folder reset to default.".to_string());
+                }
+            });
+        });
     }
 
     fn render_privacy(&mut self, ui: &mut egui::Ui) {
@@ -3086,15 +3661,27 @@ impl PhoneStreamApp {
 
 impl eframe::App for PhoneStreamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dark = resolve_dark_mode(ctx, self.settings.theme);
+        if self.applied_dark != Some(dark) {
+            apply_modern_theme(ctx, dark);
+            self.applied_dark = Some(dark);
+        }
+
         self.poll_background();
         self.drain_messages();
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
 
         self.render_menu_drawer(ctx);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let panel_frame = egui::Frame::new()
+            .fill(canvas_bg(dark))
+            .inner_margin(egui::Margin::symmetric(20, 14));
+
+        egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
             self.render_top_bar(ui);
+            ui.add_space(6.0);
             ui.separator();
+            ui.add_space(4.0);
 
             let is_dark = ui.visuals().dark_mode;
             if let Some(err) = self.error_banner.clone() {

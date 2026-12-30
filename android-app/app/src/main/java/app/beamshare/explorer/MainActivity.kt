@@ -22,6 +22,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -75,6 +76,7 @@ private const val HISTORY_KEY = "phonestream_history_v1"
 private const val SETTINGS_PREFS = "phonestream_settings_prefs"
 private const val KEY_DOWNLOAD_DIR = "download_dir_or_uri"
 private const val KEY_SHARE_ROOT = "share_root_path"
+private const val KEY_THEME_MODE = "theme_mode"
 private const val MAX_HISTORY = 300
 
 private enum class AppPage { HOME, SHARE, BROWSE, HISTORY, SETTINGS, PRIVACY }
@@ -91,6 +93,14 @@ private fun loadShareRootSetting(ctx: Context): String =
 
 private fun saveShareRootSetting(ctx: Context, value: String) {
     ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SHARE_ROOT, value).apply()
+}
+
+private fun loadThemeMode(ctx: Context): String =
+    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).getString(KEY_THEME_MODE, "system").orEmpty()
+        .ifBlank { "system" }
+
+private fun saveThemeMode(ctx: Context, value: String) {
+    ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).edit().putString(KEY_THEME_MODE, value).apply()
 }
 
 private data class HistoryEntry(
@@ -213,18 +223,46 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(
-                colorScheme = lightColorScheme(
+            var themeMode by remember { mutableStateOf(loadThemeMode(this)) }
+            val systemDark = isSystemInDarkTheme()
+            val useDark = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> systemDark
+            }
+            val scheme = if (useDark) {
+                darkColorScheme(
+                    primary = Color(0xFF3B82F6),
+                    secondary = Color(0xFF10B981),
+                    background = Color(0xFF0B1120),
+                    surface = Color(0xFF111827),
+                    surfaceVariant = Color(0xFF1E293B),
+                    onBackground = Color(0xFFF1F5F9),
+                    onSurface = Color(0xFFF1F5F9),
+                    onSurfaceVariant = Color(0xFF94A3B8)
+                )
+            } else {
+                lightColorScheme(
                     primary = Color(0xFF2563EB),
                     secondary = Color(0xFF059669),
-                    background = Color(0xFFF8FAFC),
-                    surface = Color.White
+                    background = Color(0xFFF4F7FC),
+                    surface = Color.White,
+                    surfaceVariant = Color(0xFFF1F5F9),
+                    onBackground = Color(0xFF0F172A),
+                    onSurface = Color(0xFF0F172A),
+                    onSurfaceVariant = Color(0xFF64748B)
                 )
-            ) {
+            }
+            MaterialTheme(colorScheme = scheme) {
                 val serviceStatus by FileServerService.status.collectAsState()
                 PhoneStreamRoot(
                     serviceStatus = serviceStatus,
                     hasAllFilesAccess = hasAllFilesAccessState,
+                    themeMode = themeMode,
+                    onChangeTheme = { next ->
+                        themeMode = next
+                        saveThemeMode(this, next)
+                    },
                     onRequestAllFilesAccess = { openAllFilesAccessSettings() },
                     onStartServer = { pin, port, rootPath ->
                         if (!checkAllFilesAccess()) {
@@ -283,6 +321,8 @@ class MainActivity : ComponentActivity() {
 private fun PhoneStreamRoot(
     serviceStatus: ServerStatus,
     hasAllFilesAccess: Boolean,
+    themeMode: String,
+    onChangeTheme: (String) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onStartServer: (String, Int, String) -> Unit,
     onStopServer: () -> Unit
@@ -411,7 +451,31 @@ private fun PhoneStreamRoot(
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+                Text(
+                    "THEME",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (id, lbl) ->
+                        val active = themeMode == id
+                        FilterChip(
+                            selected = active,
+                            onClick = { onChangeTheme(id) },
+                            label = { Text(lbl, fontSize = 11.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
                 NavigationDrawerItem(
                     icon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
                     label = { Text("Privacy & Policy") },
@@ -457,11 +521,13 @@ private fun PhoneStreamRoot(
                         )
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color(0xFFF8FAFC)
+                        containerColor = MaterialTheme.colorScheme.background,
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                        navigationIconContentColor = MaterialTheme.colorScheme.onBackground
                     )
                 )
             },
-            containerColor = Color(0xFFF8FAFC)
+            containerColor = MaterialTheme.colorScheme.background
         ) { innerPadding ->
             Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
                 when (currentPage) {
@@ -567,7 +633,7 @@ private fun HomeScreen(
         }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(24.dp),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             modifier = Modifier.fillMaxWidth().clickable { onOpenShare() }
@@ -600,7 +666,7 @@ private fun HomeScreen(
         }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(22.dp),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             modifier = Modifier.fillMaxWidth()
@@ -691,7 +757,7 @@ private fun HistoryScreen(items: List<HistoryEntry>, onClear: () -> Unit) {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(filtered) { item ->
                     val (label, prep, color) = actionMeta(item.action)
-                    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                         Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Box(
                                 modifier = Modifier.background(color.copy(alpha = 0.14f), RoundedCornerShape(10.dp)).padding(horizontal = 8.dp, vertical = 6.dp)
@@ -760,7 +826,7 @@ private fun SettingsScreen(
     ) {
         Text("This device: ${ownDeviceName()}", fontSize = 13.sp, color = Color(0xFF64748B))
 
-        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Download Folder", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(
@@ -796,7 +862,7 @@ private fun SettingsScreen(
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Live Shared Folder", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(
@@ -950,7 +1016,7 @@ private fun SharePhoneScreen(
             }
         } else {
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color.White),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(24.dp),
                 elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -981,7 +1047,7 @@ private fun SharePhoneScreen(
                             text = if (shareRootPath.isBlank()) "Whole Device Storage (/storage/emulated/0)" else shareRootPath,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
-                            color = Color(0xFF0F172A)
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         if (!running) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1670,7 +1736,7 @@ private fun BrowseAndStreamScreen(
                 Text("NEARBY DEVICES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF64748B))
                 discovered.forEach { d ->
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = if (host == d.host && portNum == d.port) Color(0xFFEFF6FF) else Color.White),
+                        colors = CardDefaults.cardColors(containerColor = if (host == d.host && portNum == d.port) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth().clickable {
                             host = d.host
@@ -1842,7 +1908,7 @@ private fun BrowseAndStreamScreen(
                 ) {
                     items(entries, key = { it.path }) { entry ->
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = Color.White),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth().clickable {
                                 if (entry.isDir) {
@@ -1868,7 +1934,7 @@ private fun BrowseAndStreamScreen(
                                         )
                                     }
                                     IconButton(onClick = { actionEntry = entry }, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = Color(0xFF475569))
+                                        Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }
@@ -1879,7 +1945,7 @@ private fun BrowseAndStreamScreen(
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(entries, key = { it.path }) { entry ->
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = Color.White),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth().clickable {
                                 if (entry.isDir) {
@@ -1904,7 +1970,7 @@ private fun BrowseAndStreamScreen(
                                     )
                                 }
                                 IconButton(onClick = { actionEntry = entry }) {
-                                    Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = Color(0xFF475569))
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }
@@ -1917,7 +1983,7 @@ private fun BrowseAndStreamScreen(
     // Action Menu Dialog — upper-right X, NO bottom Close/Cancel, NO Copy button
     actionEntry?.let { item ->
         Dialog(onDismissRequest = { actionEntry = null }) {
-            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, shadowElevation = 10.dp) {
                 Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1933,7 +1999,7 @@ private fun BrowseAndStreamScreen(
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = { actionEntry = null }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     if (!item.isDir) {
@@ -1992,7 +2058,7 @@ private fun BrowseAndStreamScreen(
     // Move Step 1: Choose destination system (This Device vs Host Device)
     moveSystemChoice?.let { item ->
         Dialog(onDismissRequest = { moveSystemChoice = null }) {
-            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, shadowElevation = 10.dp) {
                 Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2008,10 +2074,10 @@ private fun BrowseAndStreamScreen(
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = { moveSystemChoice = null }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Text("Choose which device you want to move this item to:", fontSize = 13.sp, color = Color(0xFF475569))
+                    Text("Choose which device you want to move this item to:", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(
                         onClick = {
                             moveSystemChoice = null
@@ -2052,7 +2118,7 @@ private fun BrowseAndStreamScreen(
     // Move Step 2A: Host Device folder picker
     moveHostState?.let { (item, destPath) ->
         Dialog(onDismissRequest = { moveHostState = null }) {
-            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, shadowElevation = 10.dp) {
                 Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2068,7 +2134,7 @@ private fun BrowseAndStreamScreen(
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = { moveHostState = null }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
@@ -2164,7 +2230,7 @@ private fun BrowseAndStreamScreen(
         val activeLabel = PhoneStreamClient.folderDisplayLabel(activeDest)
 
         Dialog(onDismissRequest = { localMoveState = null }) {
-            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, shadowElevation = 10.dp) {
                 Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2180,7 +2246,7 @@ private fun BrowseAndStreamScreen(
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = { localMoveState = null }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     Row(
@@ -2262,7 +2328,7 @@ private fun BrowseAndStreamScreen(
     // Delete Confirmation Dialog — upper-right X, NO bottom Cancel button
     confirmDelete?.let { item ->
         Dialog(onDismissRequest = { confirmDelete = null }) {
-            Surface(shape = RoundedCornerShape(20.dp), color = Color.White, shadowElevation = 10.dp) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface, shadowElevation = 10.dp) {
                 Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2271,10 +2337,10 @@ private fun BrowseAndStreamScreen(
                     ) {
                         Text("Remove Item", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         IconButton(onClick = { confirmDelete = null }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color(0xFF475569))
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Text("Remove '${item.name}' from $hostLbl?", fontSize = 14.sp, color = Color(0xFF334155))
+                    Text("Remove '${item.name}' from $hostLbl?", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48), contentColor = Color.White),
                         shape = RoundedCornerShape(12.dp),
@@ -2330,7 +2396,7 @@ private fun BrowseAndStreamScreen(
         ) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = Color.White,
+                color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 12.dp,
                 modifier = Modifier.fillMaxWidth(0.92f)
             ) {
@@ -2338,14 +2404,14 @@ private fun BrowseAndStreamScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFFF1F5F9))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
                             .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(titleText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
+                        Text(titleText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
                         IconButton(onClick = { dismissActiveTransfer() }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Cancel", tint = Color(0xFF334155))
+                            Icon(Icons.Rounded.Close, contentDescription = "Cancel", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     HorizontalDivider(color = Color(0xFFE2E8F0))
@@ -2357,12 +2423,12 @@ private fun BrowseAndStreamScreen(
                             if (pct != null) "$pct% complete" else "Working…",
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFF0F172A)
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             p.fileName,
                             fontSize = 13.sp,
-                            color = Color(0xFF334155),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -2392,11 +2458,11 @@ private fun BrowseAndStreamScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("Speed:", fontSize = 12.sp, color = Color(0xFF64748B))
-                                Text(speedStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = Color(0xFF0F172A))
+                                Text(speedStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
                             }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("Time remaining:", fontSize = 12.sp, color = Color(0xFF64748B))
-                                Text(etaStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = Color(0xFF0F172A))
+                                Text(etaStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
                             }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("Transferred:", fontSize = 12.sp, color = Color(0xFF64748B))
@@ -2404,7 +2470,7 @@ private fun BrowseAndStreamScreen(
                                     "${formatSize(p.bytes)}${if (p.totalBytes > 0L) " of ${formatSize(p.totalBytes)}" else ""}",
                                     fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = Color(0xFF334155)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -2591,10 +2657,10 @@ private fun PrivacyPolicyPage() {
 
 @Composable
 private fun PolicySection(title: String, body: String) {
-    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-            Text(body, fontSize = 13.sp, color = Color(0xFF475569))
+            Text(body, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -2614,11 +2680,11 @@ private fun InfoRow(label: String, value: String, large: Boolean = false, onCopy
                 fontSize = if (large) 28.sp else 17.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = if (large) Color(0xFF2563EB) else Color(0xFF0F172A)
+                color = if (large) Color(0xFF2563EB) else MaterialTheme.colorScheme.onSurface
             )
         }
         IconButton(onClick = onCopy) {
-            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy $label", tint = Color(0xFF475569))
+            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy $label", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

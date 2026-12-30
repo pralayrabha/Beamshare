@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -138,6 +139,7 @@ export function App() {
   const [transfers, setTransfers] = useState<TransferSnapshot[]>([]);
   const [history, setHistory] = useState<SharedHistoryItem[]>(() => loadHistory());
   const [activeSendId, setActiveSendId] = useState<string | null>(null);
+  const [completedReceiveId, setCompletedReceiveId] = useState<string | null>(null);
   const [sendStatusMsg, setSendStatusMsg] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -174,6 +176,9 @@ export function App() {
         clearSendState();
       } else if (next === "send") {
         clearSendState();
+      }
+      if (screen === "receive" && next !== "receive") {
+        setCompletedReceiveId(null);
       }
       setMenuOpen(false);
       setScreen(next);
@@ -244,6 +249,7 @@ export function App() {
             if (prev.some((r) => r.request_id === ev.request.request_id)) return prev;
             return [ev.request, ...prev];
           });
+          setCompletedReceiveId(null);
           setScreen("receive");
           pushToast(
             `Incoming request from ${ev.request.sender_name}`,
@@ -273,6 +279,9 @@ export function App() {
               ? prev.map((t) => (t.transfer_id === ev.transfer.transfer_id ? ev.transfer : t))
               : [ev.transfer, ...prev];
           });
+          if (ev.transfer.direction === "receive") {
+            setCompletedReceiveId(ev.transfer.transfer_id);
+          }
           setHistory((prev) => mergeCompletedTransfers(prev, [ev.transfer]));
           pushToast(
             ev.transfer.direction === "receive" ? "Files received!" : "Files sent!",
@@ -360,6 +369,10 @@ export function App() {
     activeSendId ? transfers.find((t) => t.transfer_id === activeSendId) || null : null;
   const activeReceive =
     transfers.find((t) => t.direction === "receive" && t.state === "transferring") || null;
+  const completedReceive =
+    !activeReceive && completedReceiveId
+      ? transfers.find((t) => t.transfer_id === completedReceiveId && t.state === "completed") || null
+      : null;
   const recentReceives = transfers.filter(
     (t) => t.direction === "receive" && t.state !== "transferring"
   );
@@ -446,98 +459,120 @@ export function App() {
 
         {/* Active Screen */}
         <main>
-          {status && screen === "main" && (
-            <MainScreen
-              status={status}
-              devices={devices}
-              pendingCount={pendingRequests.length}
-              recentHistory={isAndroid ? history.slice(0, 3) : history}
-              onOpenSend={() => navigate("send")}
-              onOpenReceive={() => navigate("receive")}
-              onOpenHistory={() => navigate("history")}
-              onToggleVisibility={handleToggleVisibility}
-            />
-          )}
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={screen}
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+            >
+              {status && screen === "main" && (
+                <MainScreen
+                  status={status}
+                  devices={devices}
+                  pendingCount={pendingRequests.length}
+                  recentHistory={isAndroid ? history.slice(0, 3) : history}
+                  onOpenSend={() => navigate("send")}
+                  onOpenReceive={() => navigate("receive")}
+                  onOpenHistory={() => navigate("history")}
+                  onToggleVisibility={handleToggleVisibility}
+                />
+              )}
 
-          {screen === "send" && (
-            <SendScreen
-              files={selectedFiles}
-              devices={devices}
-              activeTransfer={activeSendTransfer}
-              statusMessage={sendStatusMsg}
-              errorMessage={sendError}
-              onPickFiles={() => handlePick(false)}
-              onPickFolder={() => handlePick(true)}
-              onRemoveFile={(id) =>
-                setSelectedFiles((prev) => prev.filter((f) => f.id !== id))
-              }
-              onConnectAndSend={handleConnectAndSend}
-              onAddManual={async (ip, port) => {
-                const dev = await addManualDevice(ip, port);
-                setDevices((prev) =>
-                  prev.some((d) => d.device_id === dev.device_id) ? prev : [...prev, dev]
-                );
-                return dev;
-              }}
-              onCancel={handleCancelActiveSend}
-              onReset={(keepFiles = false) => {
-                setActiveSendId(null);
-                setSendError(null);
-                setSendStatusMsg("");
-                if (!keepFiles) {
-                  setSelectedFiles([]);
-                }
-              }}
-              onBack={() => navigate("main")}
-            />
-          )}
+              {screen === "send" && (
+                <SendScreen
+                  files={selectedFiles}
+                  devices={devices}
+                  activeTransfer={activeSendTransfer}
+                  statusMessage={sendStatusMsg}
+                  errorMessage={sendError}
+                  onPickFiles={() => handlePick(false)}
+                  onPickFolder={() => handlePick(true)}
+                  onRemoveFile={(id) =>
+                    setSelectedFiles((prev) => prev.filter((f) => f.id !== id))
+                  }
+                  onConnectAndSend={handleConnectAndSend}
+                  onAddManual={async (ip, port) => {
+                    const dev = await addManualDevice(ip, port);
+                    setDevices((prev) =>
+                      prev.some((d) => d.device_id === dev.device_id) ? prev : [...prev, dev]
+                    );
+                    return dev;
+                  }}
+                  onCancel={handleCancelActiveSend}
+                  onReset={(keepFiles = false) => {
+                    setActiveSendId(null);
+                    setSendError(null);
+                    setSendStatusMsg("");
+                    if (!keepFiles) {
+                      setSelectedFiles([]);
+                    }
+                  }}
+                  onBack={() => navigate("main")}
+                />
+              )}
 
-          {status && screen === "receive" && (
-            <ReceiveScreen
-              status={status}
-              pendingRequests={pendingRequests}
-              activeReceive={activeReceive}
-              recentReceives={recentReceives}
-              onToggleVisibility={handleToggleVisibility}
-              onRespond={handleRespond}
-              onCancel={cancelTransfer}
-              onBack={() => navigate("main")}
-            />
-          )}
+              {status && screen === "receive" && (
+                <ReceiveScreen
+                  status={status}
+                  pendingRequests={pendingRequests}
+                  activeReceive={activeReceive}
+                  completedReceive={completedReceive}
+                  recentReceives={recentReceives}
+                  onToggleVisibility={handleToggleVisibility}
+                  onRespond={handleRespond}
+                  onCancel={cancelTransfer}
+                  onDismissCompleted={() => setCompletedReceiveId(null)}
+                  onBack={() => navigate("main")}
+                />
+              )}
 
-          {screen === "history" && (
-            <HistoryScreen
-              items={history}
-              onClear={() => {
-                setHistory([]);
-                pushToast("History cleared", undefined, "info");
-              }}
-              onBack={() => navigate("main")}
-            />
-          )}
+              {screen === "history" && (
+                <HistoryScreen
+                  items={history}
+                  onClear={() => {
+                    setHistory([]);
+                    pushToast("History cleared", undefined, "info");
+                  }}
+                  onBack={() => navigate("main")}
+                />
+              )}
 
-          {screen === "explorer" && (
-            <AndroidFileAccessScreen
-              onBack={() => navigate("main")}
-              onNotify={pushToast}
-              onServerStatusChange={setFileServerRunning}
-              onRecordHistory={recordHistory}
-            />
-          )}
+              {screen === "explorer" && (
+                <AndroidFileAccessScreen
+                  onBack={() => navigate("main")}
+                  onNotify={pushToast}
+                  onServerStatusChange={setFileServerRunning}
+                  onRecordHistory={recordHistory}
+                />
+              )}
 
-          {screen === "privacy" && (
-            <PrivacyPolicyScreen onBack={() => navigate("main")} />
-          )}
+              {screen === "privacy" && (
+                <PrivacyPolicyScreen onBack={() => navigate("main")} />
+              )}
+            </motion.div>
+          </AnimatePresence>
         </main>
       </div>
 
       {/* Slide-out 3-bar Navigation Drawer */}
+      <AnimatePresence>
       {menuOpen && (
-        <div
+        <motion.div
+          key="nav-drawer-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
           className="fixed inset-0 z-50 flex bg-slate-900/45 backdrop-blur-xs"
           onClick={(e) => e.target === e.currentTarget && setMenuOpen(false)}
         >
-          <aside
+          <motion.aside
+            initial={{ x: "-100%" }}
+            animate={{ x: 0 }}
+            exit={{ x: "-100%" }}
+            transition={{ type: "spring", stiffness: 320, damping: 32 }}
             className="flex h-full w-72 max-w-[85vw] flex-col border-r border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
             style={
               isAndroid
@@ -696,9 +731,10 @@ export function App() {
                 Settings
               </button>
             </div>
-          </aside>
-        </div>
+          </motion.aside>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {settingsOpen && status && (
         <SettingsModal
