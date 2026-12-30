@@ -18,8 +18,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -41,8 +58,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -52,12 +78,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -583,6 +614,278 @@ private fun PhoneStreamRoot(
 }
 
 @Composable
+private fun rememberReduceMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        try {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            ) == 0f
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+@Composable
+private fun PulsingStatusDot(color: Color, active: Boolean = true, size: Dp = 12.dp) {
+    val reduce = rememberReduceMotion()
+    val phase = if (active && !reduce) {
+        val transition = rememberInfiniteTransition(label = "status_dot")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "dot_phase"
+        ).value
+    } else {
+        0f
+    }
+
+    Canvas(modifier = Modifier.size(size)) {
+        val center = Offset(this.size.width / 2f, this.size.height / 2f)
+        val baseR = this.size.minDimension * 0.28f
+        if (active && !reduce) {
+            val ringR = baseR + phase * (this.size.minDimension * 0.24f)
+            drawCircle(
+                color = color.copy(alpha = ((1f - phase) * 0.55f).coerceIn(0f, 1f)),
+                radius = ringR,
+                center = center
+            )
+        }
+        drawCircle(color = color, radius = baseR, center = center)
+    }
+}
+
+@Composable
+private fun RadarField(
+    accent: Color,
+    size: Dp = 156.dp,
+    active: Boolean = true,
+    centerContent: @Composable () -> Unit
+) {
+    val reduce = rememberReduceMotion()
+    val transition = rememberInfiniteTransition(label = "phonestream_radar")
+    val waveClock by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "radar_wave"
+    )
+    val sweepDeg by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 4200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "radar_sweep"
+    )
+    val glowPulse by transition.animateFloat(
+        initialValue = 0.88f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2000),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "radar_glow"
+    )
+
+    Box(modifier = Modifier.size(size), contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(this.size.width / 2f, this.size.height / 2f)
+            val maxR = this.size.minDimension * 0.48f
+
+            // Subtle guide rings
+            for (f in listOf(0.42f, 0.70f, 0.96f)) {
+                drawCircle(
+                    color = accent.copy(alpha = 0.14f),
+                    radius = maxR * f,
+                    center = center,
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
+            }
+
+            if (active) {
+                // Pulsing ambient center glow
+                val gScale = if (reduce) 1f else glowPulse
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.08f), Color.Transparent),
+                        center = center,
+                        radius = maxR * 0.72f * gScale
+                    ),
+                    radius = maxR * 0.72f * gScale,
+                    center = center
+                )
+
+                // 3 staggered expanding circular waves
+                if (!reduce) {
+                    for (i in 0 until 3) {
+                        val p = (waveClock + i / 3f) % 1f
+                        val r = maxR * (0.24f + p * 0.74f)
+                        val alpha = ((1f - p).pow(1.4f) * 0.62f).coerceIn(0f, 1f)
+                        drawCircle(
+                            color = accent.copy(alpha = alpha),
+                            radius = r,
+                            center = center,
+                            style = Stroke(width = 2.dp.toPx())
+                        )
+                    }
+
+                    // Rotating scanning light wedge + bright leading line
+                    val sweepR = maxR * 0.92f
+                    val topLeft = Offset(center.x - sweepR, center.y - sweepR)
+                    val arcSize = Size(sweepR * 2f, sweepR * 2f)
+                    drawArc(
+                        color = accent.copy(alpha = 0.16f),
+                        startAngle = sweepDeg - 52f,
+                        sweepAngle = 52f,
+                        useCenter = true,
+                        topLeft = topLeft,
+                        size = arcSize
+                    )
+                    val rad = sweepDeg * (PI / 180.0)
+                    val tip = Offset(
+                        center.x + (cos(rad) * sweepR).toFloat(),
+                        center.y + (sin(rad) * sweepR).toFloat()
+                    )
+                    drawLine(
+                        color = accent.copy(alpha = 0.75f),
+                        start = center,
+                        end = tip,
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+        }
+        centerContent()
+    }
+}
+
+@Composable
+private fun ConnectionWaveBridge(
+    receiverLabel: String,
+    receiverPlatform: String,
+    statusLabel: String = "Connecting…",
+    accent: Color = Color(0xFF06B6D4)
+) {
+    val reduce = rememberReduceMotion()
+    val transition = rememberInfiniteTransition(label = "conn_wave")
+    val dashPhase by transition.animateFloat(
+        initialValue = 36f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wave_dash"
+    )
+    val pulseScale by transition.animateFloat(
+        initialValue = 0.96f,
+        targetValue = 1.07f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "receiver_pulse"
+    )
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(86.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .background(MaterialTheme.colorScheme.surface, CircleShape)
+                        .border(2.dp, Color(0xFF2563EB).copy(alpha = 0.35f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(26.dp))
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("This Device", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            }
+
+            Canvas(modifier = Modifier.weight(1f).height(44.dp).padding(horizontal = 4.dp)) {
+                val midY = this.size.height / 2f
+                val w = this.size.width
+                val path = Path().apply {
+                    moveTo(0f, midY)
+                    cubicTo(w * 0.25f, 4f, w * 0.75f, this@Canvas.size.height - 4f, w, midY)
+                }
+                drawPath(
+                    path = path,
+                    color = accent.copy(alpha = 0.2f),
+                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
+                )
+                drawPath(
+                    path = path,
+                    color = accent,
+                    style = Stroke(
+                        width = 3.5.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(18f, 18f), if (reduce) 0f else dashPhase)
+                    )
+                )
+            }
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(86.dp)) {
+                Box(
+                    modifier = Modifier
+                        .scale(if (reduce) 1f else pulseScale)
+                        .size(62.dp)
+                        .background(accent.copy(alpha = 0.16f), CircleShape)
+                        .padding(5.dp)
+                        .background(MaterialTheme.colorScheme.surface, CircleShape)
+                        .border(2.dp, accent, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(deviceIcon(receiverPlatform), contentDescription = null, tint = Color(0xFF2563EB), modifier = Modifier.size(28.dp))
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    receiverLabel.ifBlank { "Host" },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .background(accent.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                .border(1.dp, accent.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PulsingStatusDot(color = accent, active = true, size = 10.dp)
+            Text(statusLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0284C7))
+        }
+    }
+}
+
+@Composable
 private fun HomeScreen(
     serviceStatus: ServerStatus,
     recentHistory: List<HistoryEntry>,
@@ -623,7 +926,7 @@ private fun HomeScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Stream Device", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
-                        "Browse, preview, stream, move, copy & upload files from PC or phone",
+                        "Browse, preview, live stream, download, move & upload from PC or phone",
                         fontSize = 12.sp,
                         color = Color.White.copy(alpha = 0.88f)
                     )
@@ -651,15 +954,20 @@ private fun HomeScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Share Device", fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        when {
-                            serviceStatus.running && serviceStatus.clientConnected -> "● Active — device connected"
-                            serviceStatus.running -> "● Server running — waiting for connection"
-                            else -> "Share this phone's storage offline with PIN protection"
-                        },
-                        fontSize = 12.sp,
-                        color = if (serviceStatus.running) Color(0xFF059669) else Color(0xFF64748B)
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (serviceStatus.running) {
+                            PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                        }
+                        Text(
+                            when {
+                                serviceStatus.running && serviceStatus.clientConnected -> "Active — device connected"
+                                serviceStatus.running -> "Server running — waiting for connection"
+                                else -> "Share this phone's storage offline with PIN protection"
+                            },
+                            fontSize = 12.sp,
+                            color = if (serviceStatus.running) Color(0xFF059669) else Color(0xFF64748B)
+                        )
+                    }
                 }
                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = Color(0xFF94A3B8))
             }
@@ -978,64 +1286,111 @@ private fun SharePhoneScreen(
             }
         }
 
-        if (clientConnected) {
-            // HIDE connection address & PIN completely once a device connects!
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFECFDF5)),
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(28.dp).fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+        AnimatedContent(
+            targetState = clientConnected,
+            transitionSpec = {
+                (fadeIn(tween(260)) + scaleIn(initialScale = 0.95f)) togetherWith
+                    (fadeOut(tween(180)) + scaleOut(targetScale = 0.95f))
+            },
+            label = "share_state"
+        ) { isConnected ->
+            if (isConnected) {
+                // HIDE connection address & PIN completely once a device connects!
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFECFDF5)),
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Box(
-                        modifier = Modifier.size(56.dp).background(Color(0xFF10B981), CircleShape),
-                        contentAlignment = Alignment.Center
+                    Column(
+                        modifier = Modifier.padding(26.dp).fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(32.dp))
-                    }
-                    Text("Connected — File Sharing Active", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF065F46))
-                    Text(
-                        "Connection address and PIN are hidden while a device is connected. PIN rotates automatically after disconnect.",
-                        fontSize = 13.sp,
-                        color = Color(0xFF047857)
-                    )
-                    Button(
-                        onClick = onStopServer,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.fillMaxWidth().height(50.dp)
-                    ) {
-                        Icon(Icons.Rounded.Stop, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Stop Server", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        } else {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(24.dp),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                        RadarField(accent = Color(0xFF10B981), size = 136.dp, active = true) {
+                            Box(
+                                modifier = Modifier.size(60.dp).background(Color(0xFF10B981), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(34.dp))
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PulsingStatusDot(color = Color(0xFF059669), active = true, size = 12.dp)
+                            Text("Connected — File Sharing Active", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF065F46))
+                        }
                         Text(
-                            text = if (running) "Waiting for Device…" else "Server Stopped",
-                            fontWeight = FontWeight.Bold,
-                            color = if (running) Color(0xFF059669) else Color(0xFF64748B)
+                            "Connection address and PIN are hidden while a device is connected. PIN rotates automatically after disconnect.",
+                            fontSize = 13.sp,
+                            color = Color(0xFF047857)
                         )
-                        IconButton(onClick = { localIp = NetworkUtils.getLocalIpv4() }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh IP")
+                        Button(
+                            onClick = onStopServer,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp)
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Stop Server", fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    if (running) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(24.dp),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp, horizontal = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                RadarField(accent = Color(0xFF10B981), size = 132.dp, active = true) {
+                                    Box(
+                                        modifier = Modifier.size(56.dp).background(Color(0xFF10B981), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.SettingsInputAntenna, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 11.dp)
+                                    Text("Broadcasting on local network…", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF059669))
+                                }
+                            }
+                        }
+                    }
+
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(24.dp),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (running) {
+                                        PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                                    }
+                                    Text(
+                                        text = if (running) "Waiting for Device…" else "Server Stopped",
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (running) Color(0xFF059669) else Color(0xFF64748B)
+                                    )
+                                }
+                                IconButton(onClick = { localIp = NetworkUtils.getLocalIpv4() }) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh IP")
+                                }
+                            }
 
                     InfoRow("LOCAL IP & PORT", "$localIp:$port") { copyText(context, "Address", "$localIp:$port") }
                     HorizontalDivider(color = Color(0xFFE2E8F0))
@@ -1107,7 +1462,9 @@ private fun SharePhoneScreen(
                     }
                 }
             }
+            }
         }
+    }
     }
 }
 
@@ -1724,7 +2081,31 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    if (!connected) {
+    AnimatedContent(
+        targetState = connected,
+        transitionSpec = {
+            (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f)) togetherWith
+                (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f))
+        },
+        label = "browse_connected_state"
+    ) { isConnectedView ->
+    if (!isConnectedView) {
+        val reduceMotion = rememberReduceMotion()
+        val floatClock = if (!reduceMotion) {
+            val floatTrans = rememberInfiniteTransition(label = "device_float")
+            floatTrans.animateFloat(
+                initialValue = -3f,
+                targetValue = 3f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 2200),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "float_y"
+            ).value
+        } else {
+            0f
+        }
+
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1732,30 +2113,124 @@ private fun BrowseAndStreamScreen(
             Text("Connect to PC or Android", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text("Browse, preview, move, download, upload, and stream live media over Wi-Fi or hotspot.", fontSize = 13.sp, color = Color(0xFF64748B))
 
-            if (discovered.isNotEmpty()) {
-                Text("NEARBY DEVICES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF64748B))
-                discovered.forEach { d ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = if (host == d.host && portNum == d.port) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            host = d.host
-                            portStr = d.port.toString()
-                            connectedLabel = d.name
-                            connectedPlatform = d.platform
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(24.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AnimatedContent(
+                        targetState = busy,
+                        transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
+                        label = "radar_or_wave"
+                    ) { isConnecting ->
+                        if (isConnecting) {
+                            ConnectionWaveBridge(
+                                receiverLabel = connectedLabel.ifBlank { host.ifBlank { "Host" } },
+                                receiverPlatform = connectedPlatform,
+                                statusLabel = "Connecting…"
+                            )
+                        } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                RadarField(accent = Color(0xFF2563EB), size = 148.dp, active = true) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .background(Color(0xFF2563EB), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.Radar, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                                Text(
+                                    if (discovered.isEmpty()) "Scanning for _phonestream._tcp.local. devices…"
+                                    else "${discovered.size} nearby device${if (discovered.size == 1) "" else "s"} ready",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (discovered.isEmpty()) FontWeight.Normal else FontWeight.Bold,
+                                    color = if (discovered.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
+                                )
+                            }
                         }
+                    }
+
+                    AnimatedVisibility(
+                        visible = discovered.isNotEmpty() && !busy,
+                        enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.94f),
+                        exit = fadeOut(tween(160))
                     ) {
-                        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Icon(deviceIcon(d.platform), contentDescription = null, tint = Color(0xFF2563EB))
-                            Column {
-                                Text(d.name, fontWeight = FontWeight.Bold)
-                                Text("${d.host}:${d.port}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF64748B))
+                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("NEARBY DEVICES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            discovered.forEachIndexed { idx, d ->
+                                val selected = host == d.host && portNum == d.port
+                                val cardScale by animateFloatAsState(
+                                    targetValue = if (selected) 1.03f else 1f,
+                                    animationSpec = spring(stiffness = 320f, dampingRatio = 0.72f),
+                                    label = "dev_scale"
+                                )
+                                val bobY = if (reduceMotion) 0f else (if (idx % 2 == 0) floatClock else -floatClock)
+                                Card(
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    ),
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .scale(cardScale)
+                                        .border(
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
+                                            shape = RoundedCornerShape(16.dp)
+                                        )
+                                        .clickable {
+                                            host = d.host
+                                            portStr = d.port.toString()
+                                            connectedLabel = d.name
+                                            connectedPlatform = d.platform
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .graphicsLayer { translationY = bobY }
+                                                .size(44.dp)
+                                                .background(
+                                                    if (selected) Color(0xFF06B6D4).copy(alpha = 0.22f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                                    CircleShape
+                                                )
+                                                .border(
+                                                    width = if (selected) 2.dp else 0.dp,
+                                                    color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
+                                                    shape = CircleShape
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(deviceIcon(d.platform), contentDescription = null, tint = Color(0xFF2563EB))
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${d.host}:${d.port}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        if (selected) {
+                                            PulsingStatusDot(color = Color(0xFF06B6D4), active = true, size = 12.dp)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            } else {
-                Text("Scanning for _phonestream._tcp.local. devices…", fontSize = 12.sp, color = Color(0xFF64748B))
             }
 
             OutlinedTextField(
@@ -1838,7 +2313,10 @@ private fun BrowseAndStreamScreen(
                     Icon(deviceIcon(connectedPlatform), contentDescription = null, tint = Color(0xFF059669))
                     Column {
                         Text(hostLbl, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("● Connected", fontSize = 11.sp, color = Color(0xFF059669), fontWeight = FontWeight.SemiBold)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                            Text("Connected", fontSize = 11.sp, color = Color(0xFF059669), fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1978,6 +2456,7 @@ private fun BrowseAndStreamScreen(
                 }
             }
         }
+    }
     }
 
     // Action Menu Dialog — upper-right X, NO bottom Close/Cancel, NO Copy button

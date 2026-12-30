@@ -715,6 +715,265 @@ fn paint_radar_badge(ui: &mut egui::Ui, diameter: f32, accent: Color32) {
     ui.ctx().request_repaint();
 }
 
+/// Paints a crisp vector phone or laptop icon inside an orbiting orb or connection node.
+fn paint_device_glyph_vector(painter: &egui::Painter, center: egui::Pos2, platform: &str, color: Color32, scale: f32) {
+    let p = platform.to_lowercase();
+    let is_desktop = p.contains("windows") || p.contains("linux") || p.contains("mac");
+    let stroke = Stroke::new(1.8_f32, color);
+    if is_desktop {
+        let screen = egui::Rect::from_center_size(
+            egui::pos2(center.x, center.y - 2.0 * scale),
+            Vec2::new(18.0 * scale, 12.0 * scale),
+        );
+        painter.rect_stroke(screen, egui::CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+        painter.line_segment(
+            [
+                egui::pos2(center.x - 11.5 * scale, center.y + 6.5 * scale),
+                egui::pos2(center.x + 11.5 * scale, center.y + 6.5 * scale),
+            ],
+            stroke,
+        );
+    } else {
+        let body = egui::Rect::from_center_size(center, Vec2::new(12.0 * scale, 20.0 * scale));
+        painter.rect_stroke(body, egui::CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
+        painter.circle_filled(egui::pos2(center.x, center.y + 6.5 * scale), 1.3 * scale, color);
+    }
+}
+
+/// Full AirDrop-inspired radar stage with floating, pulsing device orbs orbiting the beacon.
+/// Returns the index of a clicked device orb, if any.
+fn paint_radar_orbit_stage(
+    ui: &mut egui::Ui,
+    phones: &[DiscoveredPhone],
+    selected_host: &str,
+    selected_port: &str,
+    dark: bool,
+) -> Option<usize> {
+    let stage_w = ui.available_width().clamp(280.0, 520.0);
+    let stage_h = if phones.is_empty() { 156.0 } else { 256.0 };
+    let mut clicked_idx = None;
+    let t = ui.input(|i| i.time) as f32;
+    let accent = Color32::from_rgb(37, 99, 235);
+    let cyan = Color32::from_rgb(6, 182, 212);
+
+    ui.vertical_centered(|ui| {
+        let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(stage_w, stage_h), egui::Sense::hover());
+        let center = stage_rect.center();
+        let max_r = if phones.is_empty() { 68.0 } else { 112.0 };
+        let painter = ui.painter();
+
+        // Concentric guide rings
+        for f in [0.40_f32, 0.70_f32, 0.98_f32] {
+            painter.circle_stroke(
+                center,
+                max_r * f,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 52 } else { 36 })),
+            );
+        }
+
+        // 3 staggered expanding circular waves
+        for i in 0..3 {
+            let phase = ((t * 0.36) + i as f32 / 3.0).fract();
+            let r = max_r * (0.20 + phase * 0.82);
+            let alpha = ((1.0 - phase).powf(1.4) * 145.0).clamp(0.0, 145.0) as u8;
+            painter.circle_stroke(
+                center,
+                r,
+                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), alpha)),
+            );
+        }
+
+        // Rotating scanning sweep wedge
+        let sweep_angle = t * 1.65;
+        let sweep_span = 0.85_f32;
+        let steps = 16usize;
+        let mut pts = Vec::with_capacity(steps + 2);
+        pts.push(center);
+        for s in 0..=steps {
+            let a = sweep_angle - sweep_span * (s as f32 / steps as f32);
+            pts.push(egui::pos2(center.x + a.cos() * max_r, center.y + a.sin() * max_r));
+        }
+        painter.add(egui::Shape::convex_polygon(
+            pts,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 42 } else { 28 }),
+            Stroke::NONE,
+        ));
+        painter.line_segment(
+            [center, egui::pos2(center.x + sweep_angle.cos() * max_r, center.y + sweep_angle.sin() * max_r)],
+            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), 195)),
+        );
+
+        // Central glowing beacon core
+        painter.circle_filled(center, 34.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42));
+        painter.circle_filled(center, 24.0, accent);
+        painter.circle_stroke(center, 13.0, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(186, 230, 253, 220)));
+        painter.circle_stroke(center, 7.0, Stroke::new(1.8_f32, Color32::WHITE));
+        painter.circle_filled(center, 2.8, Color32::WHITE);
+
+        // Orbiting discovered devices (up to 6 evenly spaced around the radar ring)
+        let slots: [(f32, f32); 6] = [
+            (0.0, -88.0),
+            (118.0, -34.0),
+            (-118.0, -34.0),
+            (94.0, 68.0),
+            (-94.0, 68.0),
+            (0.0, 90.0),
+        ];
+        for (idx, p) in phones.iter().take(6).enumerate() {
+            let (ox, oy) = slots[idx];
+            let bob = ((t * 1.9) + idx as f32 * 1.1).sin() * 3.5;
+            let orb_c = egui::pos2(center.x + ox, center.y + oy + bob);
+            let selected = selected_host == p.host && selected_port == p.port.to_string();
+            let hit_rect = egui::Rect::from_center_size(orb_c, Vec2::new(62.0, 62.0));
+            let resp = ui
+                .interact(hit_rect, ui.make_persistent_id(("radar_orb", idx, &p.host, p.port)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{} ({}:{})", p.name, p.host, p.port));
+
+            let scale = if selected {
+                1.14
+            } else if resp.hovered() {
+                1.08
+            } else {
+                1.0
+            };
+            let orb_r = 22.0 * scale;
+
+            if selected || resp.hovered() {
+                let halo_a = if selected { 95 } else { 52 };
+                painter.circle_filled(
+                    orb_c,
+                    orb_r + 7.0,
+                    Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), halo_a),
+                );
+            }
+            painter.circle_filled(orb_c, orb_r, surface_bg(dark));
+            painter.circle_stroke(
+                orb_c,
+                orb_r,
+                Stroke::new(
+                    if selected { 2.6_f32 } else { 1.4_f32 },
+                    if selected { cyan } else { card_border(dark) },
+                ),
+            );
+            paint_device_glyph_vector(
+                painter,
+                orb_c,
+                &p.platform,
+                if selected { cyan } else { accent },
+                scale,
+            );
+
+            let short_name: String = if p.name.chars().count() > 14 {
+                format!("{}…", p.name.chars().take(13).collect::<String>())
+            } else {
+                p.name.clone()
+            };
+            let label_fg = if selected { Color32::WHITE } else { ui.visuals().text_color() };
+            let galley = painter.layout_no_wrap(short_name, egui::FontId::proportional(11.0), label_fg);
+            let pill_size = Vec2::new(galley.size().x + 14.0, galley.size().y + 5.0);
+            let pill_rect = egui::Rect::from_center_size(
+                egui::pos2(orb_c.x, orb_c.y + orb_r + 13.0),
+                pill_size,
+            );
+            painter.rect_filled(
+                pill_rect,
+                egui::CornerRadius::same(99),
+                if selected {
+                    accent
+                } else if dark {
+                    Color32::from_rgb(30, 41, 59)
+                } else {
+                    Color32::from_rgb(241, 245, 249)
+                },
+            );
+            painter.galley(
+                egui::pos2(pill_rect.center().x - galley.size().x * 0.5, pill_rect.center().y - galley.size().y * 0.5),
+                galley,
+                label_fg,
+            );
+
+            if resp.clicked() {
+                clicked_idx = Some(idx);
+            }
+        }
+        ui.ctx().request_repaint();
+    });
+    clicked_idx
+}
+
+/// Paints an animated glowing connection wave between This PC and the selected Host device.
+fn paint_connection_wave(ui: &mut egui::Ui, receiver_name: &str, receiver_platform: &str, dark: bool) {
+    let w = ui.available_width().clamp(260.0, 460.0);
+    let t = ui.input(|i| i.time) as f32;
+    let blue = Color32::from_rgb(37, 99, 235);
+    let cyan = Color32::from_rgb(6, 182, 212);
+
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 96.0), egui::Sense::hover());
+        let painter = ui.painter();
+        let left_c = egui::pos2(rect.left() + 44.0, rect.center().y - 6.0);
+        let right_c = egui::pos2(rect.right() - 44.0, rect.center().y - 6.0);
+
+        // Sender node (This PC)
+        painter.circle_filled(left_c, 26.0, surface_bg(dark));
+        painter.circle_stroke(left_c, 26.0, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(blue.r(), blue.g(), blue.b(), 140)));
+        paint_device_glyph_vector(painter, left_c, "windows", blue, 1.0);
+
+        // Flowing wave segments across the middle
+        let x0 = left_c.x + 34.0;
+        let x1 = right_c.x - 36.0;
+        let span = (x1 - x0).max(40.0);
+        let mid_y = left_c.y;
+        let mut wave_pts = Vec::with_capacity(28);
+        for i in 0..=27 {
+            let f = i as f32 / 27.0;
+            let x = x0 + span * f;
+            let y = mid_y + (f * std::f32::consts::TAU - t * 5.0).sin() * 8.0;
+            wave_pts.push(egui::pos2(x, y));
+        }
+        painter.add(egui::Shape::line(
+            wave_pts,
+            Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), 165)),
+        ));
+        // Traveling bright pulse dots
+        for k in 0..3 {
+            let f = ((t * 0.85) + k as f32 / 3.0).fract();
+            let px = x0 + span * f;
+            let py = mid_y + (f * std::f32::consts::TAU - t * 5.0).sin() * 8.0;
+            painter.circle_filled(egui::pos2(px, py), 4.5, blue);
+            painter.circle_filled(egui::pos2(px, py), 2.2, Color32::WHITE);
+        }
+
+        // Receiver node (pulsing halo)
+        let pulse = ((t * 1.1).sin() * 0.5 + 0.5) * 8.0;
+        painter.circle_filled(right_c, 30.0 + pulse, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), 52));
+        painter.circle_filled(right_c, 28.0, surface_bg(dark));
+        painter.circle_stroke(right_c, 28.0, Stroke::new(2.5_f32, cyan));
+        paint_device_glyph_vector(painter, right_c, receiver_platform, blue, 1.12);
+
+        let fg = ui.visuals().text_color();
+        let g_left = painter.layout_no_wrap("This PC".to_string(), egui::FontId::proportional(11.0), muted_text(dark));
+        painter.galley(egui::pos2(left_c.x - g_left.size().x * 0.5, rect.bottom() - 16.0), g_left, muted_text(dark));
+        let lbl: String = if receiver_name.chars().count() > 16 {
+            format!("{}…", receiver_name.chars().take(15).collect::<String>())
+        } else {
+            receiver_name.to_string()
+        };
+        let g_right = painter.layout_no_wrap(lbl, egui::FontId::proportional(11.5), fg);
+        painter.galley(egui::pos2(right_c.x - g_right.size().x * 0.5, rect.bottom() - 16.0), g_right, fg);
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let spacer = ((ui.available_width() - 130.0) * 0.5).max(0.0);
+            ui.add_space(spacer);
+            paint_status_dot(ui, cyan, true);
+            ui.label(RichText::new("Connecting…").color(cyan).strong());
+        });
+        ui.ctx().request_repaint();
+    });
+}
+
 fn format_speed_mbps(bytes_per_sec: f64) -> String {
     let mbps = bytes_per_sec / (1024.0 * 1024.0);
     format!("{mbps:.1} MB/s")
@@ -2259,35 +2518,42 @@ impl PhoneStreamApp {
         ui.add_space(12.0);
 
         modern_card(dark, None).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                paint_radar_badge(ui, 88.0, Color32::from_rgb(37, 99, 235));
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
+            if self.busy {
+                let target_name = if self.connected_name.is_empty() {
+                    if self.host_input.is_empty() { "Host" } else { self.host_input.as_str() }
+                } else {
+                    self.connected_name.as_str()
+                };
+                paint_connection_wave(ui, target_name, &self.connected_platform, dark);
+            } else {
+                ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
-                    ui.add_space(4.0);
-                    if phones.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Scanning for devices running PhoneStream or Beamshare File Access…",
-                            )
-                            .color(muted),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} device{} found nearby — click one below to connect.",
+                    ui.label(
+                        RichText::new(if phones.is_empty() {
+                            "Scanning for devices running PhoneStream or Beamshare File Access…".to_string()
+                        } else {
+                            format!(
+                                "{} device{} found nearby — click a device on the radar or list.",
                                 phones.len(),
                                 if phones.len() == 1 { "" } else { "s" }
-                            ))
-                            .color(Color32::from_rgb(16, 185, 129))
-                            .strong(),
-                        );
-                    }
+                            )
+                        })
+                        .color(if phones.is_empty() { muted } else { Color32::from_rgb(16, 185, 129) }),
+                    );
                 });
-            });
+                ui.add_space(4.0);
+                if let Some(idx) = paint_radar_orbit_stage(ui, &phones, &self.host_input, &self.port_input, dark) {
+                    if let Some(p) = phones.get(idx) {
+                        self.host_input = p.host.clone();
+                        self.port_input = p.port.to_string();
+                        self.connected_name = p.name.clone();
+                        self.connected_platform = p.platform.clone();
+                    }
+                }
+            }
 
-            if !phones.is_empty() {
-                ui.add_space(10.0);
+            if !phones.is_empty() && !self.busy {
+                ui.add_space(8.0);
                 for p in &phones {
                     let selected =
                         self.host_input == p.host && self.port_input == p.port.to_string();
