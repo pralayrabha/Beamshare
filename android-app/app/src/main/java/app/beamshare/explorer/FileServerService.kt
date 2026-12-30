@@ -56,6 +56,14 @@ class FileServerService : Service() {
             pendingHistoryJson.clear()
             copy
         }
+
+        fun enqueueHistoryJson(rawJson: String) {
+            if (rawJson.length <= 2) return
+            synchronized(pendingHistoryLock) {
+                pendingHistoryJson.add(rawJson)
+            }
+            _historyTick.value = _historyTick.value + 1L
+        }
     }
 
     private val executor = Executors.newSingleThreadExecutor()

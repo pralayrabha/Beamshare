@@ -109,6 +109,9 @@ pub struct DirectTransferConfig {
     pub bind_ip: String,
     #[serde(default)]
     pub port: u16,
+    /// Optional preferred FTP port (e.g. `2121`) for native Windows File Explorer support.
+    #[serde(default)]
+    pub ftp_port: Option<u16>,
     #[serde(default)]
     pub username: String,
     #[serde(default)]
@@ -168,6 +171,7 @@ pub struct DirectTransferStatus {
     pub root_label: String,
     pub bind_ip: String,
     pub port: u16,
+    pub ftp_port: u16,
     pub username: String,
     pub active_client_ip: String,
     pub active_file: String,
@@ -189,6 +193,8 @@ pub struct DirectTransferStatus {
     pub last_error: Option<String>,
 }
 
+const MAX_DIRECT_HISTORY: usize = 200;
+
 struct Metrics {
     active_client_ip: String,
     active_file: String,
@@ -201,6 +207,7 @@ struct Metrics {
     last_sample_bytes: u64,
     speed_bps: f64,
     completed_ids: HashSet<String>,
+    history: Vec<shared::ServerHistoryEvent>,
     expired: bool,
     cancelled: bool,
     last_error: Option<String>,
@@ -227,6 +234,7 @@ pub struct WebDavState {
     pub root_label: String,
     pub bind_ip: String,
     pub port: u16,
+    pub ftp_port: u16,
     pub username: String,
     password: String,
     pub require_auth: bool,
@@ -238,13 +246,14 @@ pub struct WebDavState {
     source: Arc<ShareSource>,
     opener: FdOpener,
     metrics: Arc<Mutex<Metrics>>,
-    shutdown: CancellationToken,
+    pub(crate) shutdown: CancellationToken,
 }
 
 impl WebDavState {
     pub fn new(
         config: DirectTransferConfig,
         bound_port: u16,
+        bound_ftp_port: u16,
         opener: FdOpener,
         lister: Option<TreeLister>,
         shutdown: CancellationToken,
@@ -342,6 +351,7 @@ impl WebDavState {
             root_label,
             bind_ip: config.bind_ip,
             port: bound_port,
+            ftp_port: bound_ftp_port,
             username: config.username,
             password: config.password,
             require_auth,
@@ -364,6 +374,7 @@ impl WebDavState {
                 last_sample_bytes: 0,
                 speed_bps: 0.0,
                 completed_ids: HashSet::new(),
+                history: Vec::new(),
                 expired: false,
                 cancelled: false,
                 last_error: None,
@@ -406,6 +417,7 @@ impl WebDavState {
             root_label: self.root_label.clone(),
             bind_ip: self.bind_ip.clone(),
             port: self.port,
+            ftp_port: self.ftp_port,
             username: self.username.clone(),
             active_client_ip: m.active_client_ip.clone(),
             active_file: m.active_file.clone(),
@@ -426,6 +438,97 @@ impl WebDavState {
             buffer_size_mb: (self.buffer_size_bytes / (1024 * 1024)).max(1) as u32,
             last_error: m.last_error.clone(),
         }
+    }
+
+    pub(crate) fn record_client_connected(&self, ip: &str) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.active_client_ip = ip.to_string();
+        }
+    }
+
+    pub(crate) fn record_stream_start(&self, file_name: &str, start: u64, total_size: u64) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.active_streams = m.active_streams.saturating_add(1);
+            m.active_file = file_name.to_string();
+            m.current_file_bytes = start;
+            m.current_file_size = total_size;
+            if m.transfer_started_at.is_none() {
+                let now = Instant::now();
+                m.transfer_started_at = Some(now);
+                m.last_sample_at = Some(now);
+                m.last_sample_bytes = m.bytes_transferred;
+            }
+        }
+    }
+
+    pub(crate) fn record_stream_progress(&self, delta_bytes: u64, file_pos: u64) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.bytes_transferred = m.bytes_transferred.saturating_add(delta_bytes);
+            m.current_file_bytes = file_pos.min(m.current_file_size.max(file_pos));
+            let now = Instant::now();
+            if let Some(last) = m.last_sample_at {
+                let dt = now.duration_since(last).as_secs_f64();
+                if dt >= 0.15 {
+                    let delta = m.bytes_transferred.saturating_sub(m.last_sample_bytes);
+                    let instant = delta as f64 / dt;
+                    m.speed_bps = if m.speed_bps <= 0.0 {
+                        instant
+                    } else {
+                        m.speed_bps * 0.55 + instant * 0.45
+                    };
+                    m.last_sample_at = Some(now);
+                    m.last_sample_bytes = m.bytes_transferred;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_stream_end(&self) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.active_streams = m.active_streams.saturating_sub(1);
+            if m.active_streams == 0 {
+                m.speed_bps = 0.0;
+            }
+        }
+    }
+
+    pub(crate) fn mark_file_completed(&self, file_id: &str) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.completed_ids.insert(file_id.to_string());
+        }
+    }
+
+    pub(crate) fn record_error(&self, msg: &str) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.last_error = Some(msg.to_string());
+        }
+    }
+
+    pub fn record_history(&self, action: &str, file_name: &str, peer_name: &str, size: u64, detail: &str) {
+        if file_name.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut m) = self.metrics.lock() {
+            m.history.push(shared::ServerHistoryEvent {
+                action: action.to_string(),
+                file_name: file_name.to_string(),
+                peer_name: peer_name.to_string(),
+                size,
+                detail: detail.to_string(),
+                ts_secs: now_unix(),
+            });
+            if m.history.len() > MAX_DIRECT_HISTORY {
+                let extra = m.history.len() - MAX_DIRECT_HISTORY;
+                m.history.drain(0..extra);
+            }
+        }
+    }
+
+    pub fn drain_history(&self) -> Vec<shared::ServerHistoryEvent> {
+        self.metrics
+            .lock()
+            .map(|mut m| std::mem::take(&mut m.history))
+            .unwrap_or_default()
     }
 
     pub fn mark_cancelled(&self) {
@@ -502,6 +605,7 @@ pub fn start_direct_server_with_lister(
     }
 
     let requested_port = config.port;
+    let requested_ftp_port = config.ftp_port.unwrap_or(0);
     let bind_addr = SocketAddr::new(ip, requested_port);
     let shutdown = CancellationToken::new();
     let shutdown_srv = shutdown.clone();
@@ -528,7 +632,28 @@ pub fn start_direct_server_with_lister(
                     }
                 };
                 let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(requested_port);
-                let state = match WebDavState::new(cfg_clone, bound_port, opener, lister, shutdown_srv.clone()) {
+
+                let ftp_listener = match TcpListener::bind(SocketAddr::new(ip, requested_ftp_port)).await {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        warn!("FTP preferred port {requested_ftp_port} busy ({e}), falling back to ephemeral port.");
+                        TcpListener::bind(SocketAddr::new(ip, 0)).await.ok()
+                    }
+                };
+                let bound_ftp_port = ftp_listener
+                    .as_ref()
+                    .and_then(|l| l.local_addr().ok())
+                    .map(|a| a.port())
+                    .unwrap_or(0);
+
+                let state = match WebDavState::new(
+                    cfg_clone,
+                    bound_port,
+                    bound_ftp_port,
+                    opener,
+                    lister,
+                    shutdown_srv.clone(),
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -550,8 +675,14 @@ pub fn start_direct_server_with_lister(
                     }
                 });
 
+                if let Some(fl) = ftp_listener {
+                    crate::ftp::spawn_ftp_server(fl, state.clone());
+                }
+
                 let router = build_webdav_router(state.clone());
-                info!("PC Direct Transfer WebDAV server listening on http://{ip}:{bound_port}/");
+                info!(
+                    "PC Direct Transfer ready: ftp://{ip}:{bound_ftp_port}/ and http://{ip}:{bound_port}/"
+                );
                 let _ = ready_tx.send(Ok((bound_port, state)));
 
                 let res = axum::serve(
@@ -714,7 +845,7 @@ async fn handle_webdav(
     }
 }
 
-async fn resolve_entry(state: &WebDavState, rel_path: &str) -> Result<Option<DavEntry>, String> {
+pub(crate) async fn resolve_entry(state: &WebDavState, rel_path: &str) -> Result<Option<DavEntry>, String> {
     if rel_path.is_empty() {
         return Ok(Some(DavEntry {
             name: state.root_label.clone(),
@@ -789,7 +920,7 @@ async fn resolve_entry(state: &WebDavState, rel_path: &str) -> Result<Option<Dav
     }
 }
 
-async fn list_dir(state: &WebDavState, rel_path: &str) -> Result<Vec<DavEntry>, String> {
+pub(crate) async fn list_dir(state: &WebDavState, rel_path: &str) -> Result<Vec<DavEntry>, String> {
     match state.source.as_ref() {
         ShareSource::Files { ordered, .. } => {
             if rel_path.is_empty() {
@@ -909,7 +1040,7 @@ async fn list_dir(state: &WebDavState, rel_path: &str) -> Result<Vec<DavEntry>, 
     }
 }
 
-async fn open_entry_file(state: &WebDavState, entry: &DavEntry) -> Result<std::fs::File, String> {
+pub(crate) async fn open_entry_file(state: &WebDavState, entry: &DavEntry) -> Result<std::fs::File, String> {
     match state.source.as_ref() {
         ShareSource::LocalFs { canonical_root } => {
             let root = canonical_root.clone();
@@ -1340,6 +1471,20 @@ async fn handle_get_file(
             if let Ok(mut m) = state.metrics.lock() {
                 m.completed_ids.insert(file_meta.id.clone());
             }
+            let peer = state
+                .metrics
+                .lock()
+                .ok()
+                .map(|m| m.active_client_ip.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Browser/PC".into());
+            state.record_history(
+                "download",
+                &file_meta.name,
+                &format!("Windows PC ({peer})"),
+                file_meta.size,
+                &format!("PC Direct (HTTP) • /{}", file_meta.rel_path),
+            );
         }
         return Response::builder()
             .status(if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
@@ -1390,7 +1535,10 @@ async fn handle_get_file(
     let metrics = state.metrics.clone();
     let shutdown = state.shutdown.clone();
     let file_id = file_meta.id.clone();
+    let file_name = file_meta.name.clone();
+    let file_rel = file_meta.rel_path.clone();
     let file_total_size = file_meta.size;
+    let state_hist = state.clone();
 
     tokio::task::spawn_blocking(move || {
         let _guard = StreamGuard { metrics: metrics.clone() };
@@ -1484,9 +1632,23 @@ async fn handle_get_file(
 
         // Only mark file completed when the request actually streamed through EOF (not partial probes).
         if completed_to_eof && !shutdown.is_cancelled() && end + 1 >= file_total_size {
-            if let Ok(mut m) = metrics.lock() {
+            let peer = if let Ok(mut m) = metrics.lock() {
                 m.completed_ids.insert(file_id);
-            }
+                if m.active_client_ip.is_empty() {
+                    "Browser/PC".to_string()
+                } else {
+                    m.active_client_ip.clone()
+                }
+            } else {
+                "Browser/PC".to_string()
+            };
+            state_hist.record_history(
+                "download",
+                &file_name,
+                &format!("Windows PC ({peer})"),
+                file_total_size,
+                &format!("PC Direct (HTTP) • /{file_rel}"),
+            );
         }
     });
 

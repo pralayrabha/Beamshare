@@ -87,6 +87,7 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
         DirectTransferConfig {
             bind_ip: "127.0.0.1".into(),
             port: 0,
+            ftp_port: None,
             username: "share-test".into(),
             password: "StrongPassword99".into(),
             buffer_size_bytes: 1024 * 1024, // 1 MiB reusable buffers
@@ -277,6 +278,7 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
         DirectTransferConfig {
             bind_ip: "8.8.8.8".into(),
             port: 0,
+            ftp_port: None,
             username: "u".into(),
             password: "strongpassword".into(),
             buffer_size_bytes: 1024 * 1024,
@@ -317,6 +319,7 @@ async fn folder_and_storage_local_fs_browse_stream_and_block_escape() {
         DirectTransferConfig {
             bind_ip: "127.0.0.1".into(),
             port: 0,
+            ftp_port: None,
             username: "drive-user".into(),
             password: "StrongDrivePassword1".into(),
             buffer_size_bytes: 1024 * 1024,
@@ -469,6 +472,7 @@ async fn saf_tree_lister_browses_nested_folder_lazily() {
         DirectTransferConfig {
             bind_ip: "127.0.0.1".into(),
             port: 0,
+            ftp_port: None,
             username: "saf-user".into(),
             password: "StrongSafPassword9".into(),
             buffer_size_bytes: 1024 * 1024,
@@ -544,6 +548,7 @@ async fn passwordless_webdav_allows_browse_and_download_but_stays_read_only() {
         DirectTransferConfig {
             bind_ip: "127.0.0.1".into(),
             port: 0,
+            ftp_port: None,
             username: String::new(),
             password: String::new(),
             buffer_size_bytes: 1024 * 1024,
@@ -595,6 +600,14 @@ async fn passwordless_webdav_allows_browse_and_download_but_stays_read_only() {
         .await
         .unwrap();
     assert_eq!(trav.status(), 403);
+
+    // Host history recorded the completed HTTP download
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let hist = srv.state.drain_history();
+    assert_eq!(hist.len(), 1, "expected 1 HTTP history event, got {hist:?}");
+    assert_eq!(hist[0].action, "download");
+    assert_eq!(hist[0].file_name, "open.txt");
+    assert!(hist[0].detail.contains("HTTP"));
 
     srv.stop();
 }

@@ -44,6 +44,7 @@ data class PcDirectState(
     val hotspotPassword: String = "",
     val bindIp: String = "",
     val port: Int = 0,
+    val ftpPort: Int = 0,
     val username: String = "",
     val sessionPassword: String = "",
     val bufferSizeMb: Int = 2,
@@ -93,6 +94,7 @@ class PcDirectService : Service() {
         const val EXTRA_PORT = "port"
 
         private const val DEFAULT_PORT = 8088
+        private const val DEFAULT_FTP_PORT = 2121
         private const val SESSION_TTL_SECS = 30L * 60L
 
         private val rng = SecureRandom()
@@ -247,6 +249,7 @@ class PcDirectService : Service() {
             val cfgObj = JSONObject()
                 .put("bind_ip", bindIp)
                 .put("port", preferredPort)
+                .put("ftp_port", DEFAULT_FTP_PORT)
                 .put("username", username)
                 .put("password", password)
                 .put("require_auth", false)
@@ -262,8 +265,8 @@ class PcDirectService : Service() {
             val boundPort = try {
                 val p = PcDirectBridge.startDirectServer(cfg)
                 if (p <= 0) {
-                    // Retry ephemeral port 0 if default 8088 is occupied
-                    val cfgRetry = JSONObject(cfg).put("port", 0).toString()
+                    // Retry ephemeral ports if default ports are occupied
+                    val cfgRetry = JSONObject(cfg).put("port", 0).put("ftp_port", 0).toString()
                     PcDirectBridge.startDirectServer(cfgRetry)
                 } else {
                     p
@@ -278,9 +281,9 @@ class PcDirectService : Service() {
 
             if (boundPort <= 0) {
                 val msg = try {
-                    PcDirectBridge.getDirectLastError().ifBlank { "Could not start WebDAV server." }
+                    PcDirectBridge.getDirectLastError().ifBlank { "Could not start PC Direct Transfer server." }
                 } catch (_: Throwable) {
-                    "Could not start WebDAV server."
+                    "Could not start PC Direct Transfer server."
                 }
                 _state.value = _state.value.copy(running = false, error = msg)
                 stopAll(userCancelled = false)
@@ -289,12 +292,19 @@ class PcDirectService : Service() {
                 return@execute
             }
 
+            val boundFtpPort = try {
+                JSONObject(PcDirectBridge.getDirectStatusJson()).optInt("ftp_port", 0)
+            } catch (_: Throwable) {
+                0
+            }
+
             _state.value = _state.value.copy(
                 running = true,
                 shareKind = shareKind,
                 rootLabel = rootLabel,
                 bindIp = bindIp,
                 port = boundPort,
+                ftpPort = boundFtpPort,
                 totalBytes = totalBytes,
                 error = null
             )
@@ -303,7 +313,8 @@ class PcDirectService : Service() {
                 "folder" -> "Sharing Folder to Windows"
                 else -> "Waiting for Windows PC"
             }
-            updateNotification(scopeTitle, "http://$bindIp:$boundPort/")
+            val displayUrl = if (boundFtpPort > 0) "ftp://$bindIp:$boundFtpPort/" else "http://$bindIp:$boundPort/"
+            updateNotification(scopeTitle, displayUrl)
             startPolling()
         }
     }
@@ -311,6 +322,15 @@ class PcDirectService : Service() {
     private fun startPolling() {
         pollTask?.cancel(false)
         pollTask = scheduler.scheduleAtFixedRate({
+            val rawHistory = try {
+                PcDirectBridge.drainDirectHistoryJson()
+            } catch (_: Throwable) {
+                "[]"
+            }
+            if (rawHistory.length > 2) {
+                FileServerService.enqueueHistoryJson(rawHistory)
+            }
+
             val raw = try {
                 PcDirectBridge.getDirectStatusJson()
             } catch (_: Throwable) {
@@ -322,6 +342,7 @@ class PcDirectService : Service() {
                 val running = o.optBoolean("running", false)
                 val shareKind = o.optString("share_kind", cur.shareKind)
                 val rootLabel = o.optString("root_label", cur.rootLabel)
+                val ftpPort = o.optInt("ftp_port", cur.ftpPort)
                 val expired = o.optBoolean("expired", false)
                 val cancelled = o.optBoolean("cancelled", false)
                 val completed = o.optBoolean("completed", false)
@@ -344,6 +365,7 @@ class PcDirectService : Service() {
                     running = running,
                     shareKind = shareKind,
                     rootLabel = rootLabel,
+                    ftpPort = ftpPort,
                     activeClientIp = clientIp,
                     activeFile = activeFile,
                     activeStreams = activeStreams,
@@ -380,9 +402,12 @@ class PcDirectService : Service() {
                     val pct = if (progDen > 0L) ((progNum * 100L) / progDen).coerceIn(0, 100) else 0
                     val mbps = speed / (1024.0 * 1024.0)
                     updateNotification(
-                        "Sending to $clientIp ($pct%)",
+                        "Sending to Windows PC ($pct%)",
                         String.format(Locale.US, "%.1f MB/s • %s", mbps, activeFile)
                     )
+                } else if (clientIp.isNotBlank() && cur.activeClientIp.isBlank()) {
+                    // Hide address in persistent notification once Windows connects
+                    updateNotification("PC Direct Connected", "File sharing active")
                 }
             } catch (_: Exception) {
             }
@@ -468,17 +493,25 @@ class PcDirectService : Service() {
         pollTask = null
         unregisterWifiMonitor()
         try {
+            val trailingHistory = PcDirectBridge.drainDirectHistoryJson()
+            if (trailingHistory.length > 2) {
+                FileServerService.enqueueHistoryJson(trailingHistory)
+            }
+        } catch (_: Throwable) {
+        }
+        try {
             PcDirectBridge.stopDirectServer()
         } catch (_: Throwable) {
         }
         hotspotController?.stopHotspot()
         releaseLocks()
         val cur = _state.value
-        // Clear session credentials immediately when sharing ends!
+        // Clear session credentials and connected client state immediately when sharing ends!
         _state.value = cur.copy(
             running = false,
             hotspotPassword = "",
             sessionPassword = "",
+            activeClientIp = "",
             activeStreams = 0,
             speedBps = 0.0,
             cancelled = cur.cancelled || userCancelled

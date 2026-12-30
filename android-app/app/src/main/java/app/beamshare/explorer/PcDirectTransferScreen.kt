@@ -1057,14 +1057,20 @@ private fun WaitingForWindowsScreen(
 ) {
     val context = LocalContext.current
     var showGuide by remember { mutableStateOf(true) }
-    val httpUrl = "http://${state.bindIp}:${state.port}/"
-    val uncFallback = "\\\\${state.bindIp}@${state.port}\\DavWWWRoot\\"
+    val ftpUrl = if (state.ftpPort > 0) {
+        "ftp://${state.bindIp}:${state.ftpPort}/"
+    } else {
+        "http://${state.bindIp}:${state.port}/"
+    }
+    val httpFallback = "http://${state.bindIp}:${state.port}/"
+    val clientConnected = state.activeClientIp.isNotBlank()
     val ttlMin = (state.remainingTtlSecs / 60L).coerceAtLeast(0L)
     val ttlSec = (state.remainingTtlSecs % 60L).coerceAtLeast(0L)
 
-    val headline = when (state.shareKind) {
-        "storage" -> if (state.activeClientIp.isNotBlank()) "Storage Connected" else "Storage Ready for Windows"
-        "folder" -> if (state.activeClientIp.isNotBlank()) "Folder Connected" else "Folder Ready for Windows"
+    val headline = when {
+        clientConnected -> "Connected — File Sharing Active"
+        state.shareKind == "storage" -> "Storage Ready for Windows"
+        state.shareKind == "folder" -> "Folder Ready for Windows"
         else -> "Ready for Windows PC"
     }
     val subline = when (state.shareKind) {
@@ -1089,7 +1095,9 @@ private fun WaitingForWindowsScreen(
     ) {
         // Simple clean status card (no radar animation)
         Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            colors = CardDefaults.cardColors(
+                containerColor = if (clientConnected) Color(0xFFECFDF5) else MaterialTheme.colorScheme.surface
+            ),
             shape = RoundedCornerShape(24.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -1101,12 +1109,13 @@ private fun WaitingForWindowsScreen(
                 Box(
                     modifier = Modifier
                         .size(54.dp)
-                        .background(Color(0xFF10B981).copy(alpha = 0.16f), CircleShape),
+                        .background(Color(0xFF10B981).copy(alpha = if (clientConnected) 0.24f else 0.16f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    val icon = when (state.shareKind) {
-                        "storage" -> Icons.Rounded.Storage
-                        "folder" -> Icons.Rounded.Folder
+                    val icon = when {
+                        clientConnected -> Icons.Rounded.CheckCircle
+                        state.shareKind == "storage" -> Icons.Rounded.Storage
+                        state.shareKind == "folder" -> Icons.Rounded.Folder
                         else -> Icons.Rounded.Computer
                     }
                     Icon(icon, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(28.dp))
@@ -1114,15 +1123,24 @@ private fun WaitingForWindowsScreen(
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
-                        Text(headline, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(subline, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (state.activeClientIp.isNotBlank() && state.shareKind != "files") {
                         Text(
-                            "Connected PC: ${state.activeClientIp}",
+                            headline,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (clientConnected) Color(0xFF065F46) else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Text(
+                        subline,
+                        fontSize = 12.sp,
+                        color = if (clientConnected) Color(0xFF047857) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (clientConnected) {
+                        Text(
+                            "Connection address is hidden while a device is connected.",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF059669)
+                            color = Color(0xFF047857)
                         )
                     }
                 }
@@ -1139,89 +1157,95 @@ private fun WaitingForWindowsScreen(
             }
         }
 
-        if (state.mode == "hotspot" && state.hotspotSsid.isNotBlank()) {
+        if (!clientConnected) {
+            if (state.mode == "hotspot" && state.hotspotSsid.isNotBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("1. Connect Windows to Temporary Hotspot", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF059669))
+                        DirectCopyRow("HOTSPOT SSID", state.hotspotSsid) {
+                            copyText(context, "Hotspot SSID", state.hotspotSsid)
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                        DirectCopyRow("HOTSPOT PASSWORD", state.hotspotPassword.ifBlank { "(open)" }) {
+                            copyText(context, "Hotspot password", state.hotspotPassword)
+                        }
+                    }
+                }
+            }
+
+            // Primary FTP address opens natively inside Windows File Explorer (does NOT launch browser!)
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(20.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("1. Connect Windows to Temporary Hotspot", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF059669))
-                    DirectCopyRow("HOTSPOT SSID", state.hotspotSsid) {
-                        copyText(context, "Hotspot SSID", state.hotspotSsid)
+                    Text(
+                        "Paste in Windows File Explorer Address Bar",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    DirectCopyRow("FILE EXPLORER ADDRESS (FTP)", ftpUrl) {
+                        copyText(context, "FTP Address", ftpUrl)
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                    DirectCopyRow("HOTSPOT PASSWORD", state.hotspotPassword.ifBlank { "(open)" }) {
-                        copyText(context, "Hotspot password", state.hotspotPassword)
+                    Text(
+                        if (state.ftpPort > 0) {
+                            "Paste this ftp:// address straight into the File Explorer address bar — opens as a folder inside Explorer with no username, password, or browser redirect."
+                        } else {
+                            "No username or password required. Paste this address in Edge/Chrome or File Explorer → Add a network location."
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = { copyText(context, "Address", ftpUrl) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Copy Address", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
-        }
 
-        // One simple address for BOTH File Explorer & Browser — no username or password!
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "Open in Windows File Explorer or Browser",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                DirectCopyRow("CONNECTION ADDRESS", httpUrl) {
-                    copyText(context, "Address", httpUrl)
-                }
-                Text(
-                    "No username or password required. Paste this address in Edge/Chrome or File Explorer → This PC → Add a network location.",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Button(
-                    onClick = { copyText(context, "Address", httpUrl) },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(999.dp)
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Copy Address", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth().clickable { showGuide = !showGuide }
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Windows 10 / 11 Tips", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Icon(if (showGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null)
-                }
-                AnimatedVisibility(visible = showGuide) {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(
-                            "• File Explorer: Right-click This PC → Add a network location → paste $httpUrl (or press Win+R with $uncFallback if your Windows build asks for UNC format).",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            "• Large files (50 MB – 100 GB): Windows File Explorer's built-in WebClient enforces a 50 MB default limit unless FileSizeLimitInBytes is raised in the Windows registry. For huge files with zero registry changes, open $httpUrl in Edge or Chrome.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            "• If Windows cannot connect on shared Wi-Fi, the router may isolate devices — switch to Mobile Hotspot mode.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().clickable { showGuide = !showGuide }
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Windows 10 / 11 Tips & Browser Fallback", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Icon(if (showGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null)
+                    }
+                    AnimatedVisibility(visible = showGuide) {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                "• File Explorer (recommended): Click the File Explorer address bar, paste $ftpUrl, and press Enter. No size limit!",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                "• Browser fallback (Edge/Chrome): Open $httpFallback if you prefer downloading from a web browser.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                "• If Windows cannot connect on shared Wi-Fi, the router may isolate devices — switch to Mobile Hotspot mode.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }

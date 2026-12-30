@@ -580,15 +580,8 @@ private fun PhoneStreamRoot(
             topBar = {
                 TopAppBar(
                     navigationIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (currentPage != AppPage.HOME) {
-                                IconButton(onClick = navigateBack) {
-                                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
-                                }
-                            }
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(Icons.Rounded.Menu, contentDescription = "Open menu")
-                            }
+                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Icon(Icons.Rounded.Menu, contentDescription = "Open menu")
                         }
                     },
                     title = {
@@ -614,7 +607,26 @@ private fun PhoneStreamRoot(
             },
             containerColor = MaterialTheme.colorScheme.background
         ) { innerPadding ->
-            Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+            Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+                if (currentPage != AppPage.HOME) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = navigateBack,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Back", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (currentPage) {
                     AppPage.HOME -> HomeScreen(
                         serviceStatus = serviceStatus,
@@ -665,6 +677,7 @@ private fun PhoneStreamRoot(
                         }
                     )
                     AppPage.PRIVACY -> PrivacyPolicyPage()
+                }
                 }
             }
         }
@@ -1755,7 +1768,7 @@ private fun BrowseAndStreamScreen(
         val remoteLabel = connectedLabel.ifBlank { "Remote Device" }
         val selfName = ownDeviceName()
         onRecordHistory(action, fileName, "$remoteLabel ↔ $selfName", size, detail)
-        if (h.isNotBlank() && k.isNotBlank()) {
+        if (h.isNotBlank()) {
             scope.launch(Dispatchers.IO) {
                 PhoneStreamClient.reportActivity(h, p, k, action, fileName, size, selfName, detail)
             }

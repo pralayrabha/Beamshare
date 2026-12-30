@@ -2026,17 +2026,6 @@ impl XShareApp {
             if ui.add(menu_btn).on_hover_text("Menu").clicked() {
                 self.menu_open = !self.menu_open;
             }
-            if self.view != ActiveView::Home {
-                ui.add_space(4.0);
-                let back_btn = egui::Button::new(RichText::new("← Back").size(13.5).strong())
-                    .fill(surface_bg(dark))
-                    .stroke(Stroke::new(1.0_f32, card_border(dark)))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .min_size(Vec2::new(68.0, 34.0));
-                if ui.add(back_btn).on_hover_text("Go back").clicked() {
-                    self.navigate_back();
-                }
-            }
             ui.add_space(6.0);
             render_brand_logo(ui, self.logo_tex.as_ref(), 30.0);
             ui.add_space(4.0);
@@ -4051,6 +4040,24 @@ impl eframe::App for XShareApp {
             self.render_top_bar(ui);
             ui.add_space(6.0);
             ui.separator();
+            if self.view != ActiveView::Home {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let back_btn = egui::Button::new(
+                        RichText::new("← Back")
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_rgb(37, 99, 235)),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(37, 99, 235, if dark { 38 } else { 20 }))
+                    .stroke(Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(99))
+                    .min_size(Vec2::new(78.0, 30.0));
+                    if ui.add(back_btn).on_hover_text("Go back").clicked() {
+                        self.navigate_back();
+                    }
+                });
+            }
             ui.add_space(4.0);
 
             let is_dark = ui.visuals().dark_mode;

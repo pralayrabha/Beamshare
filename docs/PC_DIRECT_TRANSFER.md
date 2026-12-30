@@ -26,7 +26,7 @@ PC Direct Transfer supports three strictly read-only sharing sources inside the 
 | **Service & lifecycle** | [`PcDirectService.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectService.kt) | `dataSync` foreground service, persistent notification with Stop action, `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY` lock, `ConnectivityManager.NetworkCallback`, 30-min TTL, clean stop on `onTaskRemoved`/`onDestroy` |
 | **Hotspot / IP discovery** | [`HotspotController.kt`](../android-app/app/src/main/java/app/beamshare/explorer/HotspotController.kt) | Detects active Mobile Hotspot with zero permissions (`isWifiApEnabled`/`getWifiApState` + strict SoftAP interface check) and reuses it directly; falls back to `WifiManager.startLocalOnlyHotspot` (API 26+) only if hotspot is OFF and user taps Continue |
 | **JNI bridge** | [`PcDirectBridge.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectBridge.kt) | Calls Rust JNI functions, opens SAF `content://` URIs via `ContentResolver.openFileDescriptor(uri, "r")?.detachFd()`, and lists SAF `OpenDocumentTree` subfolders lazily via `listTreeDirJson` |
-| **Rust WebDAV engine** | [`crates/android_server/src/webdav.rs`](../crates/android_server/src/webdav.rs) | Tokio + Axum/Hyper read-only WebDAV (`OPTIONS`, `PROPFIND` Depth 0/1, `HEAD`, `GET`, byte-range `206`/`416`) + hierarchical HTML browser fallback with breadcrumbs, reusable bounded 1–4 MiB buffer pool (`Bytes::from_owner`), passwordless mode by default (`require_auth: false`) with optional RFC 2617 Digest/Basic support |
+| **Rust FTP + WebDAV engine** | [`ftp.rs`](../crates/android_server/src/ftp.rs) & [`webdav.rs`](../crates/android_server/src/webdav.rs) | Anonymous read-only passive-mode **FTP** (`PASV`/`EPSV`, `LIST`, `MLSD`, `SIZE`, `MDTM`, `RETR`, `REST`) for native Windows File Explorer address-bar browsing (no browser redirect!) + companion HTTP/WebDAV browser fallback, reusable bounded 1–4 MiB buffers, host history event queue |
 
 ---
 
@@ -44,24 +44,21 @@ Declared in [`AndroidManifest.xml`](../android-app/app/src/main/AndroidManifest.
 
 ## Security & Protocol Trade-offs
 
-- **Strictly scoped & read-only:** Only the chosen files, folder tree, or explicitly approved storage root are exposed. Mutating WebDAV verbs (`PUT`, `POST`, `DELETE`, `MKCOL`, `MOVE`, `COPY`, `PROPPATCH`, `LOCK`, `UNLOCK`, `PATCH`) return `403 Forbidden`. Path traversal (`..`, encoded `%2F..%2F`, backslashes, null bytes) and symlink escapes are strictly blocked.
-- **No username/password prompt (trusted LAN/hotspot only):** For frictionless File Explorer and browser access, PC Direct Transfer starts in passwordless mode (`require_auth: false`). Only enable sharing on your personal hotspot or a trusted home Wi-Fi network; the server binds strictly to the detected private/link-local IPv4 interface, rejects public client IPs (`is_allowed_local_ip`), and auto-expires after 30 minutes.
-- **Why not self-signed HTTPS?** An unrooted Android app cannot install a trusted root CA on Windows, so Windows WebClient rejects self-signed HTTPS endpoints.
-- **Why WebDAV instead of SMB2/SMB3?** Unrooted Android apps cannot bind privileged TCP port `445` required by Windows File Explorer's SMB client.
+- **Strictly scoped & read-only:** Only the chosen files, folder tree, or explicitly approved storage root are exposed. Mutating FTP commands (`STOR`, `DELE`, `MKD`, `RMD`, `RNFR`, `RNTO`) return `550 Read-only share`, and mutating WebDAV verbs (`PUT`, `POST`, `DELETE`, `MKCOL`, `MOVE`, `COPY`, `PROPPATCH`, `LOCK`, `UNLOCK`, `PATCH`) return `403 Forbidden`. Path traversal and symlink escapes are strictly blocked.
+- **No username/password prompt (trusted LAN/hotspot only):** For frictionless File Explorer and browser access, PC Direct Transfer allows anonymous FTP and passwordless HTTP fallback on the local network. The connection address and hotspot credentials hide automatically once a PC connects, public client IPs are rejected (`is_allowed_local_ip`), and sessions auto-expire after 30 minutes.
+- **Why FTP for Windows File Explorer?** Pasting `http://<ip>:<port>/` into the Windows File Explorer address bar launches the default web browser instead of opening a folder. Pasting `ftp://<ip>:<port>/` opens natively inside Windows File Explorer with no 50 MB WebClient cap! (Unrooted Android cannot bind port `21` or SMB port `445`, so X-Share defaults to `ftp://<ip>:2121/`.)
 
 ---
 
 ## Connecting from Windows 10 / 11
 
-### Option A — Windows File Explorer (Simple Address)
+### Option A — Windows File Explorer (FTP, Recommended)
 1. If using **Android Hotspot** mode, turn on your Mobile Hotspot (if off, X-Share shows a reminder popup with **Open Hotspot Settings** and **Continue**) and connect Windows to it.
-2. Copy the displayed **Connection Address** (`http://<ip>:<port>/`).
-3. Open **File Explorer → This PC → Add a network location** and paste `http://<ip>:<port>/` — no username or password is required. *(You can also use the expandable `\\<ip>@<port>\DavWWWRoot\` tip in `Win + R`.)*
+2. Copy the displayed **File Explorer Address** (`ftp://<ip>:2121/`).
+3. Click the **Windows File Explorer address bar**, paste `ftp://<ip>:2121/`, and press **Enter** — opens directly inside File Explorer with no username, password, browser redirect, or 50 MB cap. Once connected, X-Share hides the address on Android and logs downloaded files in **History**.
 
-> **50 MB WebClient Limit:** Built-in Windows File Explorer WebClient limits individual downloads to ~50 MB by default unless `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters\FileSizeLimitInBytes` is increased (up to `4294967295` / ~4 GB max on WebClient). For **1 GB – 100 GB** files with zero registry changes, use **Option B (Browser Fallback)**.
-
-### Option B — Browser Fallback (No Size Limit)
-Open `http://<ip>:<port>/` in Microsoft Edge or Google Chrome and click any file to download directly with byte-range resume support.
+### Option B — Browser Fallback
+Open the fallback `http://<ip>:<port>/` address (listed inside the expandable tips card) in Microsoft Edge or Google Chrome to download directly in a web browser with byte-range resume support.
 
 ### Guest Wi-Fi / Firewall Troubleshooting
 - Public/guest Wi-Fi networks often enable **AP / Client Isolation**, blocking direct device-to-device traffic. Switch to **Android Hotspot** mode when that happens.

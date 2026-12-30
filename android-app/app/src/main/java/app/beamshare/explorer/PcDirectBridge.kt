@@ -141,5 +141,6 @@ object PcDirectBridge {
     external fun startDirectServer(configJson: String): Int
     external fun getDirectStatusJson(): String
     external fun getDirectLastError(): String
+    external fun drainDirectHistoryJson(): String
     external fun stopDirectServer()
 }

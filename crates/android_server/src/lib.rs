@@ -1,3 +1,4 @@
+pub mod ftp;
 pub mod mdns;
 pub mod path_guard;
 pub mod server;
@@ -372,7 +373,7 @@ pub fn direct_status_json_internal() -> String {
         .and_then(|g| g.as_ref().map(|s| s.state.snapshot(true)));
     match status {
         Some(st) => serde_json::to_string(&st).unwrap_or_else(|_| r#"{"running":false}"#.into()),
-        None => r#"{"running":false,"share_kind":"files","root_label":"","expired":false,"cancelled":false,"completed":false,"active_streams":0,"current_file_bytes":0,"current_file_size":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":2}"#.into(),
+        None => r#"{"running":false,"share_kind":"files","root_label":"","ftp_port":0,"expired":false,"cancelled":false,"completed":false,"active_streams":0,"current_file_bytes":0,"current_file_size":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":2}"#.into(),
     }
 }
 
@@ -534,6 +535,23 @@ pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_getDirectLastE
         .map(|g| g.clone())
         .unwrap_or_default();
     env.new_string(msg)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `PcDirectBridge.drainDirectHistoryJson(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_drainDirectHistoryJson<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    let events = direct_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.drain_history()))
+        .unwrap_or_default();
+    let raw = serde_json::to_string(&events).unwrap_or_else(|_| "[]".into());
+    env.new_string(raw)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
