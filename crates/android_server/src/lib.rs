@@ -65,9 +65,9 @@ impl axum::serve::Listener for TunedListener {
 /// Starts the Tokio multi-threaded Axum HTTP file explorer server and mDNS broadcaster.
 pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), FileExplorerError> {
     let trimmed_pin = pin.trim().to_string();
-    if trimmed_pin.len() < 4 {
+    if !trimmed_pin.is_empty() && trimmed_pin.len() < 4 {
         return Err(FileExplorerError::BadRequest(
-            "Authentication PIN must be at least 4 characters".into(),
+            "Authentication PIN must be empty or at least 4 characters".into(),
         ));
     }
 

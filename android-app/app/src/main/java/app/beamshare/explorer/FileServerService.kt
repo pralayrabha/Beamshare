@@ -76,7 +76,7 @@ class FileServerService : Service() {
             return START_NOT_STICKY
         }
 
-        val pin = intent?.getStringExtra(EXTRA_PIN) ?: NetworkUtils.generatePin()
+        val pin = intent?.getStringExtra(EXTRA_PIN)?.trim().orEmpty()
         val port = intent?.getIntExtra(EXTRA_PORT, 8080) ?: 8080
         val defaultRoot = Environment.getExternalStorageDirectory().absolutePath
         val requestedRoot = intent?.getStringExtra(EXTRA_ROOT_PATH)?.trim().orEmpty()
@@ -134,7 +134,7 @@ class FileServerService : Service() {
             } catch (_: Throwable) {
                 false
             }
-            val livePin = try {
+            val livePin = if (cur.pin.isEmpty()) "" else try {
                 RustServerBridge.getCurrentPin().takeIf { it.length >= 4 } ?: cur.pin
             } catch (_: Throwable) {
                 cur.pin
@@ -176,9 +176,7 @@ class FileServerService : Service() {
         } catch (_: Throwable) {
             // Library may not have loaded yet.
         }
-        // Generate a fresh PIN whenever the server stops so old PINs cannot be reused.
-        val nextPin = NetworkUtils.generatePin()
-        _status.value = current.copy(running = false, clientConnected = false, pin = nextPin)
+        _status.value = current.copy(running = false, clientConnected = false, pin = "")
         releaseMulticastLock()
     }
 
@@ -234,7 +232,7 @@ class FileServerService : Service() {
         val contentText = if (connected) {
             "Connected — file sharing active"
         } else {
-            "$ip:$port  •  PIN: $pin"
+            "http://$ip:$port/"
         }
         val largeIcon = BitmapFactory.decodeResource(resources, R.drawable.xshare_logo)
         return NotificationCompat.Builder(this, CHANNEL_ID)

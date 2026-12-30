@@ -1,7 +1,9 @@
 package app.beamshare.explorer
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -9,13 +11,15 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
 /**
- * Manages Android LocalOnlyHotspot (API 26+) and dynamic local Wi-Fi / hotspot IPv4 discovery.
- * Never assumes a hardcoded hotspot IP address.
+ * Detects an active Android Mobile Hotspot (zero permissions needed!), opens system Hotspot
+ * settings, discovers dynamic local IPv4 addresses (never assumes 192.168.43.1), and optionally
+ * starts LocalOnlyHotspot only as a fallback when explicitly requested.
  */
 class HotspotController(private val context: Context) {
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
@@ -27,8 +31,12 @@ class HotspotController(private val context: Context) {
         )
 
         fun requiredHotspotPermissions(): Array<String> {
+            // Some Android 13+ OEM ROMs still check ACCESS_FINE_LOCATION inside startLocalOnlyHotspot.
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+                arrayOf(
+                    Manifest.permission.NEARBY_WIFI_DEVICES,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                )
             } else {
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
             }
@@ -48,21 +56,68 @@ class HotspotController(private val context: Context) {
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         }
 
+        /**
+         * Returns true when the phone's regular Mobile Hotspot / SoftAP appears to be enabled.
+         * Uses WifiManager reflection plus strict hotspot-interface inspection (no location perm needed).
+         */
+        fun isHotspotEnabled(context: Context): Boolean {
+            try {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm != null) {
+                    try {
+                        val m = wm.javaClass.getDeclaredMethod("isWifiApEnabled")
+                        m.isAccessible = true
+                        if (m.invoke(wm) == true) return true
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        val m = wm.javaClass.getDeclaredMethod("getWifiApState")
+                        m.isAccessible = true
+                        val st = m.invoke(wm) as? Int
+                        // 13 == WifiManager.WIFI_AP_STATE_ENABLED
+                        if (st == 13) return true
+                    } catch (_: Throwable) {
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            return detectStrictHotspotIpv4() != null
+        }
+
+        /** Opens Android's Hotspot & Tethering settings screen with safe fallbacks. */
+        fun openHotspotSettings(context: Context) {
+            val intents = listOf(
+                Intent().setComponent(
+                    ComponentName("com.android.settings", "com.android.settings.TetherSettings")
+                ),
+                Intent("android.settings.TETHER_SETTINGS"),
+                Intent(Settings.ACTION_WIRELESS_SETTINGS),
+                Intent(Settings.ACTION_WIFI_SETTINGS)
+            )
+            for (intent in intents) {
+                try {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
         private fun isPrivateOrLinkLocal(addr: Inet4Address): Boolean {
             if (addr.isLoopbackAddress) return false
             return addr.isSiteLocalAddress || addr.isLinkLocalAddress
         }
 
         /**
-         * Inspects live network interfaces to find the real hotspot IPv4 assigned by Android
-         * (e.g., ap0, swlan0, softap0, wlan1) without assuming 192.168.43.1.
+         * Strictly checks SoftAP / tethering interfaces (ap*, swlan*, softap*, p2p*, rndis*, wlan1+)
+         * so a normal home Wi-Fi connection on wlan0 is not mistaken for an active hotspot.
          */
-        fun detectHotspotIpv4(): String? {
+        fun detectStrictHotspotIpv4(): String? {
             return try {
                 val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
                 var softApIp: String? = null
                 var secondaryWlanIp: String? = null
-                var primaryWlanIp: String? = null
                 for (iface in ifaces) {
                     if (!iface.isUp || iface.isLoopback) continue
                     val name = iface.name.lowercase()
@@ -71,22 +126,47 @@ class HotspotController(private val context: Context) {
                         if (addr !is Inet4Address || !isPrivateOrLinkLocal(addr)) continue
                         val ip = addr.hostAddress ?: continue
                         when {
-                            name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") || name.startsWith("p2p") ->
+                            name.startsWith("ap") || name.startsWith("swlan") ||
+                                name.startsWith("softap") || name.startsWith("p2p") ||
+                                name.startsWith("rndis") || name.startsWith("tether") ->
                                 if (softApIp == null) softApIp = ip
                             name.startsWith("wlan") && name != "wlan0" ->
                                 if (secondaryWlanIp == null) secondaryWlanIp = ip
-                            name == "wlan0" ->
-                                if (primaryWlanIp == null) primaryWlanIp = ip
                         }
                     }
                 }
-                softApIp ?: secondaryWlanIp ?: primaryWlanIp
+                softApIp ?: secondaryWlanIp
             } catch (_: Exception) {
                 null
             }
         }
 
-        /** Discovers the active local Wi-Fi IPv4 (ignoring cellular and VPN interfaces). */
+        /**
+         * Inspects live network interfaces to find the real hotspot IPv4 assigned by Android
+         * (e.g., ap0, swlan0, softap0, wlan1, or wlan0 when hosting) without assuming 192.168.43.1.
+         */
+        fun detectHotspotIpv4(): String? {
+            detectStrictHotspotIpv4()?.let { return it }
+            return try {
+                val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                for (iface in ifaces) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val name = iface.name.lowercase()
+                    if (name == "wlan0") {
+                        for (addr in iface.inetAddresses.toList()) {
+                            if (addr is Inet4Address && isPrivateOrLinkLocal(addr)) {
+                                return addr.hostAddress
+                            }
+                        }
+                    }
+                }
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /** Discovers the active local Wi-Fi or hotspot IPv4 (ignoring cellular and VPN interfaces). */
         fun detectWifiIpv4(): String? {
             return try {
                 val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
@@ -113,6 +193,32 @@ class HotspotController(private val context: Context) {
         }
     }
 
+    /**
+     * Prefers an already-enabled Mobile Hotspot (zero permissions required!), otherwise falls back
+     * to LocalOnlyHotspot only if runtime permissions are granted.
+     */
+    fun useActiveHotspotOrStart(
+        onStarted: (ssid: String, password: String, ip: String, isSystemHotspot: Boolean) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val activeIp = detectStrictHotspotIpv4()
+            ?: if (isHotspotEnabled(context)) detectHotspotIpv4() else null
+        if (!activeIp.isNullOrBlank()) {
+            onStarted("", "", activeIp, true)
+            return
+        }
+
+        if (!hasHotspotPermission(context)) {
+            onError("Turn on your phone's Mobile Hotspot first (no Location permission needed), then tap Continue.")
+            return
+        }
+
+        startLocalOnlyHotspot(
+            onStarted = { ssid, pass, ip -> onStarted(ssid, pass, ip, false) },
+            onError = onError
+        )
+    }
+
     fun startLocalOnlyHotspot(
         onStarted: (ssid: String, password: String, ip: String) -> Unit,
         onError: (String) -> Unit
@@ -123,7 +229,7 @@ class HotspotController(private val context: Context) {
             return
         }
         if (!hasHotspotPermission(context)) {
-            onError("Hotspot permission is required before starting Android Hotspot.")
+            onError("Turn on your phone's Mobile Hotspot first, or grant Nearby Wi-Fi & Location permissions.")
             return
         }
         stopHotspot()
@@ -142,17 +248,28 @@ class HotspotController(private val context: Context) {
 
                 override fun onFailed(reason: Int) {
                     reservation = null
+                    // If regular hotspot turned out to be active, use it directly!
+                    val existingIp = detectStrictHotspotIpv4() ?: detectHotspotIpv4()
+                    if (reason == ERROR_INCOMPATIBLE_MODE && !existingIp.isNullOrBlank()) {
+                        onStarted("", "", existingIp)
+                        return
+                    }
                     val detail = when (reason) {
                         ERROR_TETHERING_DISALLOWED -> "Hotspot is restricted by device policy."
-                        ERROR_INCOMPATIBLE_MODE -> "Turn off your regular hotspot or Wi-Fi sharing first and try again."
+                        ERROR_INCOMPATIBLE_MODE -> "Turn on your regular Mobile Hotspot directly and tap Continue."
                         ERROR_NO_CHANNEL -> "No Wi-Fi channel available for hotspot."
-                        else -> "Could not start Android LocalOnlyHotspot (code $reason). Try Existing Wi-Fi mode instead."
+                        else -> "Could not auto-start hotspot (code $reason). Turn on Mobile Hotspot manually and tap Continue."
                     }
                     onError(detail)
                 }
             }, mainHandler)
         } catch (e: SecurityException) {
-            onError("Permission denied starting hotspot: ${e.message}")
+            val existingIp = detectStrictHotspotIpv4()
+            if (!existingIp.isNullOrBlank()) {
+                onStarted("", "", existingIp)
+            } else {
+                onError("Turn on your phone's Mobile Hotspot directly in Settings (avoids Location permission), then try again.")
+            }
         } catch (e: Throwable) {
             onError("Hotspot error: ${e.message}")
         }
@@ -172,7 +289,7 @@ class HotspotController(private val context: Context) {
         }
         if (attemptsLeft <= 0) {
             stopHotspot()
-            onError("Hotspot started, but Android did not assign an IPv4 interface address. Try Existing Wi-Fi mode.")
+            onError("Hotspot started, but Android did not assign an IPv4 interface address. Turn on regular Mobile Hotspot or use Existing Wi-Fi mode.")
             return
         }
         mainHandler.postDelayed({

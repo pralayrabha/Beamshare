@@ -104,11 +104,15 @@ impl ServerState {
         self.last_client_ms.store(0, Ordering::Relaxed);
         let next_pin = {
             let old = self.current_pin();
-            let candidate = generate_random_pin(Some(&old));
-            if let Ok(mut g) = self.pin.write() {
-                *g = candidate.clone();
+            if old.trim().is_empty() {
+                String::new()
+            } else {
+                let candidate = generate_random_pin(Some(&old));
+                if let Ok(mut g) = self.pin.write() {
+                    *g = candidate.clone();
+                }
+                candidate
             }
-            candidate
         };
         if let Ok(mut g) = self.stream_token.write() {
             *g = random_token();
@@ -210,7 +214,7 @@ async fn auth_pin_middleware(
 
     let path = req.uri().path();
     let current_pin = state.current_pin();
-    let pin_ok = ct_eq_str(&current_pin, supplied_pin);
+    let pin_ok = current_pin.is_empty() || ct_eq_str(&current_pin, supplied_pin);
     let is_download = path.ends_with("/download");
     let token_ok = if is_download {
         let current_tok = state.current_stream_token();

@@ -330,3 +330,43 @@ async fn move_copy_and_connection_tracking_work() {
         .unwrap();
     assert_eq!(new_r.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn pin_free_mode_allows_requests_and_keeps_pin_empty_on_disconnect() {
+    let tmp = TempDir::new().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    tokio::fs::write(tmp.path().join("sample.txt"), b"pinless").await.unwrap();
+    let state = ServerState::new(root, String::new());
+    let state_chk = state.clone();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // No X-Auth-Pin header -> 200 OK
+    let r = client.get(format!("{base}/api/files?path=")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let entries: Vec<FileEntry> = r.json().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "sample.txt");
+
+    // Path traversal is still blocked even without PIN
+    let trav = client
+        .get(format!("{base}/api/files?path=../../etc"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+
+    // Disconnect keeps PIN empty instead of generating a 6-digit PIN
+    let disc = client.post(format!("{base}/api/disconnect")).send().await.unwrap();
+    assert_eq!(disc.status(), StatusCode::OK);
+    assert!(state_chk.current_pin().is_empty());
+
+    let ping = client.get(format!("{base}/api/ping")).send().await.unwrap();
+    assert_eq!(ping.status(), StatusCode::OK);
+}

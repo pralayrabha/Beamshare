@@ -9,7 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use android_server::mdns::detect_local_ipv4;
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use shared::{FileEntry, DEFAULT_PORT, SERVICE_TYPE};
 use tokio::runtime::Runtime;
@@ -1111,6 +1110,7 @@ struct XShareApp {
     logo_tex: Option<egui::TextureHandle>,
 
     view: ActiveView,
+    view_history: Vec<ActiveView>,
     menu_open: bool,
     view_grid: bool,
     settings: AppSettings,
@@ -1120,8 +1120,6 @@ struct XShareApp {
     // Client / Browse & Stream state
     host_input: String,
     port_input: String,
-    pin_input: String,
-    show_pin: bool,
     client: Option<ApiClient>,
     stream_token: String,
     session_id: Option<String>,
@@ -1159,7 +1157,6 @@ struct XShareApp {
     share_root: String,
     share_port: String,
     share_running: bool,
-    share_pin: String,
     share_ip: String,
     share_error: Option<String>,
 }
@@ -1186,6 +1183,7 @@ impl XShareApp {
             rx,
             logo_tex,
             view: ActiveView::Home,
+            view_history: Vec::new(),
             menu_open: false,
             view_grid: true,
             settings,
@@ -1193,8 +1191,6 @@ impl XShareApp {
             own_name,
             host_input: String::new(),
             port_input: DEFAULT_PORT.to_string(),
-            pin_input: String::new(),
-            show_pin: false,
             client: None,
             stream_token: String::new(),
             session_id: None,
@@ -1224,7 +1220,6 @@ impl XShareApp {
             share_root: default_root,
             share_port: DEFAULT_PORT.to_string(),
             share_running: false,
-            share_pin: String::new(),
             share_ip: detect_local_ipv4().map(|i| i.to_string()).unwrap_or_default(),
             share_error: None,
         }
@@ -1271,14 +1266,32 @@ impl XShareApp {
         }
     }
 
+    fn navigate_to(&mut self, next: ActiveView) {
+        if self.view != next {
+            self.view_history.push(self.view);
+            if self.view_history.len() > 24 {
+                self.view_history.remove(0);
+            }
+            self.view = next;
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        if self.menu_open {
+            self.menu_open = false;
+            return;
+        }
+        if let Some(prev) = self.view_history.pop() {
+            self.view = prev;
+        } else if self.view != ActiveView::Home {
+            self.view = ActiveView::Home;
+        }
+    }
+
     fn poll_background(&mut self) {
-        // Host: refresh auto-rotated PIN & drain client-reported history events.
+        // Host: drain client-reported history events.
         if self.share_running && self.last_host_poll_at.elapsed().as_millis() >= 1200 {
             self.last_host_poll_at = std::time::Instant::now();
-            let live_pin = android_server::current_pin();
-            if !live_pin.is_empty() && live_pin != self.share_pin {
-                self.share_pin = live_pin;
-            }
             let incoming = android_server::drain_history_events();
             if !incoming.is_empty() {
                 for ev in incoming {
@@ -1300,7 +1313,7 @@ impl XShareApp {
             }
         }
 
-        // Client: heartbeat ping every 2s to detect host stopping server or rotating PIN.
+        // Client: heartbeat ping every 2s to detect host stopping server.
         if let Some(client) = self.client.clone() {
             if !self.ping_inflight && self.last_ping_at.elapsed().as_millis() >= 2000 {
                 self.last_ping_at = std::time::Instant::now();
@@ -1499,12 +1512,8 @@ impl XShareApp {
             self.error_banner = Some("Select a discovered device or enter its IP address.".into());
             return;
         }
-        if self.pin_input.trim().len() < 4 {
-            self.error_banner = Some("Enter the 6-digit PIN shown on the host device.".into());
-            return;
-        }
 
-        match ApiClient::new(&host, port, &self.pin_input) {
+        match ApiClient::new(&host, port, "") {
             Ok(client) => {
                 self.error_banner = None;
                 self.status_note = None;
@@ -1979,20 +1988,13 @@ impl XShareApp {
         });
     }
 
-    fn start_share_server(&mut self, force_new_pin: bool) {
+    fn start_share_server(&mut self) {
         self.share_error = None;
         let port = self.share_port.trim().parse::<u16>().unwrap_or(DEFAULT_PORT);
-        let pin = if force_new_pin || self.share_pin.len() < 4 {
-            let n: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
-            format!("{n:06}")
-        } else {
-            self.share_pin.clone()
-        };
 
-        match android_server::start_server(self.share_root.trim().to_string(), pin.clone(), port) {
+        match android_server::start_server(self.share_root.trim().to_string(), String::new(), port) {
             Ok(()) => {
                 self.share_running = true;
-                self.share_pin = pin;
                 self.share_port = port.to_string();
                 self.share_ip = detect_local_ipv4()
                     .map(|i| i.to_string())
@@ -2022,6 +2024,17 @@ impl XShareApp {
             if ui.add(menu_btn).on_hover_text("Menu").clicked() {
                 self.menu_open = !self.menu_open;
             }
+            if self.view != ActiveView::Home {
+                ui.add_space(4.0);
+                let back_btn = egui::Button::new(RichText::new("← Back").size(13.5).strong())
+                    .fill(surface_bg(dark))
+                    .stroke(Stroke::new(1.0_f32, card_border(dark)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .min_size(Vec2::new(68.0, 34.0));
+                if ui.add(back_btn).on_hover_text("Go back").clicked() {
+                    self.navigate_back();
+                }
+            }
             ui.add_space(6.0);
             render_brand_logo(ui, self.logo_tex.as_ref(), 30.0);
             ui.add_space(4.0);
@@ -2032,7 +2045,7 @@ impl XShareApp {
                 )
                 .clicked()
             {
-                self.view = ActiveView::Home;
+                self.navigate_to(ActiveView::Home);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.share_running {
@@ -2133,7 +2146,7 @@ impl XShareApp {
                         .corner_radius(egui::CornerRadius::same(10))
                         .min_size(Vec2::new(ui.available_width(), 36.0));
                     if ui.add(btn).clicked() {
-                        self.view = target;
+                        self.navigate_to(target);
                         self.menu_open = false;
                     }
                     ui.add_space(2.0);
@@ -2216,7 +2229,7 @@ impl XShareApp {
                 .corner_radius(egui::CornerRadius::same(10))
                 .min_size(Vec2::new(ui.available_width(), 34.0));
                 if ui.add(priv_btn).clicked() {
-                    self.view = ActiveView::Privacy;
+                    self.navigate_to(ActiveView::Privacy);
                     self.menu_open = false;
                 }
 
@@ -2300,7 +2313,7 @@ impl XShareApp {
                         )
                         .clicked()
                     {
-                        self.view = ActiveView::Browse;
+                        self.navigate_to(ActiveView::Browse);
                     }
                 });
 
@@ -2361,7 +2374,7 @@ impl XShareApp {
                     )
                     .clicked()
                 {
-                    self.view = ActiveView::Share;
+                    self.navigate_to(ActiveView::Share);
                 }
             });
         });
@@ -2378,7 +2391,7 @@ impl XShareApp {
                         )
                         .clicked()
                     {
-                        self.view = ActiveView::History;
+                        self.navigate_to(ActiveView::History);
                     }
                 });
             });
@@ -2632,22 +2645,21 @@ impl XShareApp {
                 ui.add_space(4.0);
                 if let Some(idx) = paint_radar_orbit_stage(ui, &phones, &self.host_input, &self.port_input, dark) {
                     if let Some(p) = phones.get(idx) {
-                        self.host_input = p.host.clone();
-                        self.port_input = p.port.to_string();
-                        self.connected_name = p.name.clone();
-                        self.connected_platform = p.platform.clone();
+                        let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                        self.connect(Some(target));
                     }
                 }
             }
 
             if !phones.is_empty() && !self.busy {
                 ui.add_space(8.0);
+                let mut connect_target: Option<(String, u16, String, String)> = None;
                 for p in &phones {
                     let selected =
                         self.host_input == p.host && self.port_input == p.port.to_string();
                     let icon = device_icon_emoji(&p.platform);
                     let btn = egui::Button::new(
-                        RichText::new(format!("{icon}  {}   ({}:{})", p.name, p.host, p.port))
+                        RichText::new(format!("{icon}  {}   ({}:{})  •  Click to connect", p.name, p.host, p.port))
                             .strong()
                             .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
                     )
@@ -2669,38 +2681,27 @@ impl XShareApp {
                     .corner_radius(egui::CornerRadius::same(12))
                     .min_size(Vec2::new(ui.available_width(), 38.0));
                     if ui.add(btn).clicked() {
-                        self.host_input = p.host.clone();
-                        self.port_input = p.port.to_string();
-                        self.connected_name = p.name.clone();
-                        self.connected_platform = p.platform.clone();
+                        connect_target = Some((p.host.clone(), p.port, p.name.clone(), p.platform.clone()));
                     }
                     ui.add_space(4.0);
+                }
+                if let Some(target) = connect_target {
+                    self.connect(Some(target));
                 }
             }
         });
 
         ui.add_space(12.0);
         modern_card(dark, None).show(ui, |ui| {
-            ui.label(RichText::new("Connect with PIN").size(15.5).strong());
+            ui.label(RichText::new("Manual Connect").size(15.5).strong());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("IP:").strong());
-                ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(190.0));
+                let ip_resp = ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(190.0));
                 ui.label(RichText::new("Port:").strong());
-                ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(72.0));
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("6-Digit PIN:").strong());
-                let pin_edit = egui::TextEdit::singleline(&mut self.pin_input)
-                    .password(!self.show_pin)
-                    .hint_text("PIN shown on host")
-                    .desired_width(160.0);
-                let resp = ui.add(pin_edit);
-                if ui.button(if self.show_pin { "Hide" } else { "Show" }).clicked() {
-                    self.show_pin = !self.show_pin;
-                }
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let port_resp = ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(72.0));
+                let enter = (ip_resp.lost_focus() || port_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let connect_btn = egui::Button::new(
                     RichText::new(if self.busy { "Connecting…" } else { "Connect" })
                         .color(Color32::WHITE)
@@ -2716,7 +2717,7 @@ impl XShareApp {
             });
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Connection address and PIN are hidden automatically once connected.")
+                RichText::new("Click any discovered device above to connect automatically — no PIN required. Address hides once connected.")
                     .small()
                     .color(muted),
             );
@@ -3294,7 +3295,7 @@ impl XShareApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Connection address and PIN are hidden while a device is connected.")
+                        RichText::new("Connection address is hidden while a device is connected.")
                             .color(muted),
                     );
                     ui.add_space(16.0);
@@ -3366,54 +3367,33 @@ impl XShareApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Address:").color(muted));
                             ui.label(
-                                RichText::new(format!("{}:{}", self.share_ip, self.share_port))
+                                RichText::new(format!("http://{}:{}/", self.share_ip, self.share_port))
                                     .monospace()
-                                    .size(15.5)
-                                    .strong(),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("6-Digit PIN:").color(muted));
-                            ui.label(
-                                RichText::new(&self.share_pin)
-                                    .monospace()
-                                    .size(26.0)
+                                    .size(16.0)
                                     .strong()
                                     .color(blue),
                             );
                         });
                         ui.label(
-                            RichText::new("PIN rotates automatically after every connection.")
+                            RichText::new("Click this PC in the other device's radar to connect automatically — no PIN needed.")
                                 .small()
                                 .color(muted),
                         );
                     });
                 });
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
-                                .fill(Color32::from_rgb(225, 29, 72))
-                                .stroke(Stroke::NONE)
-                                .corner_radius(egui::CornerRadius::same(99))
-                                .min_size(Vec2::new(136.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        self.stop_share_server();
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new("↻ New PIN")
-                                .corner_radius(egui::CornerRadius::same(99))
-                                .min_size(Vec2::new(108.0, 36.0)),
-                        )
-                        .clicked()
-                    {
-                        self.start_share_server(true);
-                    }
-                });
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(225, 29, 72))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(99))
+                            .min_size(Vec2::new(136.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    self.stop_share_server();
+                }
             } else if ui
                 .add(
                     egui::Button::new(RichText::new("Start Server").color(Color32::WHITE).strong())
@@ -3424,7 +3404,7 @@ impl XShareApp {
                 )
                 .clicked()
             {
-                self.start_share_server(true);
+                self.start_share_server();
             }
         });
     }
@@ -3512,7 +3492,7 @@ impl XShareApp {
                     ui.label("All traffic goes directly between your devices over local Wi-Fi or hotspot with no cloud storage or third-party servers.");
                     ui.add_space(10.0);
                     ui.label(RichText::new("Security").strong());
-                    ui.label("Access requires a random 6-digit PIN (and stream token for media playback). Connection address and PIN are hidden automatically once devices connect. Use only on trusted Wi-Fi or your personal hotspot.");
+                    ui.label("Local file access uses short-lived stream tokens over local Wi-Fi or hotspot with no PIN required for quick device-to-device sharing. The local address is hidden automatically once devices connect. Use only on trusted Wi-Fi or your personal hotspot.");
                     ui.add_space(10.0);
                     ui.label(RichText::new("Permissions & Local Storage").strong());
                     ui.label("Only the folder you choose to share is accessible to paired devices. Downloaded/cached media stays strictly in your local Downloads or cache folder and can be deleted anytime.");

@@ -170,7 +170,7 @@ class PcDirectService : Service() {
             totalBytes += filesArr.optJSONObject(i)?.optLong("size", 0L) ?: 0L
         }
 
-        val (username, password) = generateSessionCredentials()
+        val (username, password) = "" to ""
         startForeground(NOTIFICATION_ID, buildNotification("Preparing PC Direct Transfer…", ""))
         acquireLocks()
 
@@ -187,11 +187,11 @@ class PcDirectService : Service() {
         )
 
         if (mode == "hotspot") {
-            hotspotController?.startLocalOnlyHotspot(
-                onStarted = { ssid, pass, ip ->
+            hotspotController?.useActiveHotspotOrStart(
+                onStarted = { ssid, pass, ip, isSystemHotspot ->
                     _state.value = _state.value.copy(
-                        hotspotSsid = ssid,
-                        hotspotPassword = pass,
+                        hotspotSsid = if (isSystemHotspot) "" else ssid,
+                        hotspotPassword = if (isSystemHotspot) "" else pass,
                         bindIp = ip
                     )
                     launchRustServer(
@@ -249,6 +249,7 @@ class PcDirectService : Service() {
                 .put("port", preferredPort)
                 .put("username", username)
                 .put("password", password)
+                .put("require_auth", false)
                 .put("buffer_size_bytes", bufferMb * 1024 * 1024)
                 .put("session_ttl_secs", SESSION_TTL_SECS)
                 .put("share_kind", shareKind)

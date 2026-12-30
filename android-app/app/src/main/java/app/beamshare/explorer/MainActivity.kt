@@ -15,6 +15,7 @@ import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -363,6 +364,27 @@ private fun PhoneStreamRoot(
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var currentPage by remember { mutableStateOf(AppPage.HOME) }
+    val pageHistory = remember { mutableStateListOf<AppPage>() }
+    val navigateTo: (AppPage) -> Unit = { target ->
+        if (target != currentPage) {
+            pageHistory.add(currentPage)
+            currentPage = target
+        }
+    }
+    val navigateBack: () -> Unit = {
+        if (pageHistory.isNotEmpty()) {
+            currentPage = pageHistory.removeAt(pageHistory.lastIndex)
+        } else if (currentPage != AppPage.HOME) {
+            currentPage = AppPage.HOME
+        }
+    }
+    BackHandler(enabled = drawerState.isOpen || currentPage != AppPage.HOME) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else {
+            navigateBack()
+        }
+    }
     var history by remember { mutableStateOf(loadHistory(context)) }
     var downloadDirOrUri by remember { mutableStateOf(loadDownloadDirSetting(context)) }
     var shareRootPath by remember { mutableStateOf(loadShareRootSetting(context)) }
@@ -440,6 +462,7 @@ private fun PhoneStreamRoot(
                     label = { Text("Home") },
                     selected = currentPage == AppPage.HOME,
                     onClick = {
+                        pageHistory.clear()
                         currentPage = AppPage.HOME
                         scope.launch { drawerState.close() }
                     },
@@ -450,7 +473,7 @@ private fun PhoneStreamRoot(
                     label = { Text("Stream Device") },
                     selected = currentPage == AppPage.BROWSE,
                     onClick = {
-                        currentPage = AppPage.BROWSE
+                        navigateTo(AppPage.BROWSE)
                         scope.launch { drawerState.close() }
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
@@ -460,7 +483,7 @@ private fun PhoneStreamRoot(
                     label = { Text("Share Device") },
                     selected = currentPage == AppPage.SHARE,
                     onClick = {
-                        currentPage = AppPage.SHARE
+                        navigateTo(AppPage.SHARE)
                         scope.launch { drawerState.close() }
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
@@ -480,7 +503,7 @@ private fun PhoneStreamRoot(
                     },
                     selected = currentPage == AppPage.PC_DIRECT,
                     onClick = {
-                        currentPage = AppPage.PC_DIRECT
+                        navigateTo(AppPage.PC_DIRECT)
                         scope.launch { drawerState.close() }
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
@@ -490,7 +513,7 @@ private fun PhoneStreamRoot(
                     label = { Text("History (${history.size})") },
                     selected = currentPage == AppPage.HISTORY,
                     onClick = {
-                        currentPage = AppPage.HISTORY
+                        navigateTo(AppPage.HISTORY)
                         scope.launch { drawerState.close() }
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
@@ -500,7 +523,7 @@ private fun PhoneStreamRoot(
                     label = { Text("Settings") },
                     selected = currentPage == AppPage.SETTINGS,
                     onClick = {
-                        currentPage = AppPage.SETTINGS
+                        navigateTo(AppPage.SETTINGS)
                         scope.launch { drawerState.close() }
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
@@ -535,7 +558,7 @@ private fun PhoneStreamRoot(
                     label = { Text("Privacy & Policy") },
                     selected = currentPage == AppPage.PRIVACY,
                     onClick = {
-                        currentPage = AppPage.PRIVACY
+                        navigateTo(AppPage.PRIVACY)
                         scope.launch { drawerState.close() }
                     },
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
@@ -557,8 +580,15 @@ private fun PhoneStreamRoot(
             topBar = {
                 TopAppBar(
                     navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(Icons.Rounded.Menu, contentDescription = "Open menu")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (currentPage != AppPage.HOME) {
+                                IconButton(onClick = navigateBack) {
+                                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
+                                }
+                            }
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Rounded.Menu, contentDescription = "Open menu")
+                            }
                         }
                     },
                     title = {
@@ -589,9 +619,9 @@ private fun PhoneStreamRoot(
                     AppPage.HOME -> HomeScreen(
                         serviceStatus = serviceStatus,
                         recentHistory = history.take(10),
-                        onOpenStream = { currentPage = AppPage.BROWSE },
-                        onOpenShare = { currentPage = AppPage.SHARE },
-                        onOpenHistory = { currentPage = AppPage.HISTORY }
+                        onOpenStream = { navigateTo(AppPage.BROWSE) },
+                        onOpenShare = { navigateTo(AppPage.SHARE) },
+                        onOpenHistory = { navigateTo(AppPage.HISTORY) }
                     )
                     AppPage.SHARE -> SharePhoneScreen(
                         serviceStatus = serviceStatus,
@@ -1006,7 +1036,7 @@ private fun HomeScreen(
                             when {
                                 serviceStatus.running && serviceStatus.clientConnected -> "Active — device connected"
                                 serviceStatus.running -> "Server running — waiting for connection"
-                                else -> "Share this phone's storage offline with PIN protection"
+                                else -> "Share this phone's storage offline (no PIN needed)"
                             },
                             fontSize = 12.sp,
                             color = if (serviceStatus.running) Color(0xFF059669) else Color(0xFF64748B)
@@ -1268,7 +1298,8 @@ private fun SharePhoneScreen(
 ) {
     val context = LocalContext.current
     var localIp by remember { mutableStateOf(NetworkUtils.getLocalIpv4()) }
-    var pin by remember { mutableStateOf(serviceStatus.pin.ifEmpty { NetworkUtils.generatePin() }) }
+    var hotspotOn by remember { mutableStateOf(HotspotController.isHotspotEnabled(context)) }
+    var showHotspotReminder by remember { mutableStateOf(false) }
     val port = 8080
     val running = serviceStatus.running
     val clientConnected = running && serviceStatus.clientConnected
@@ -1285,8 +1316,21 @@ private fun SharePhoneScreen(
         }
     }
 
-    LaunchedEffect(serviceStatus.pin) {
-        if (serviceStatus.pin.isNotEmpty()) pin = serviceStatus.pin
+    val doStartServer: () -> Unit = {
+        localIp = NetworkUtils.getLocalIpv4()
+        hotspotOn = HotspotController.isHotspotEnabled(context)
+        onStartServer("", port, shareRootPath)
+    }
+
+    if (showHotspotReminder) {
+        HotspotReminderDialog(
+            onDismiss = { showHotspotReminder = false },
+            onOpenSettings = { HotspotController.openHotspotSettings(context) },
+            onContinue = {
+                showHotspotReminder = false
+                doStartServer()
+            }
+        )
     }
 
     Column(
@@ -1339,7 +1383,7 @@ private fun SharePhoneScreen(
             label = "share_state"
         ) { isConnected ->
             if (isConnected) {
-                // HIDE connection address & PIN completely once a device connects!
+                // HIDE connection address completely once a device connects!
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFFECFDF5)),
                     shape = RoundedCornerShape(24.dp),
@@ -1363,7 +1407,7 @@ private fun SharePhoneScreen(
                             Text("Connected — File Sharing Active", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF065F46))
                         }
                         Text(
-                            "Connection address and PIN are hidden while a device is connected. PIN rotates automatically after disconnect.",
+                            "Connection address is hidden while a device is connected.",
                             fontSize = 13.sp,
                             color = Color(0xFF047857)
                         )
@@ -1431,14 +1475,15 @@ private fun SharePhoneScreen(
                                         color = if (running) Color(0xFF059669) else Color(0xFF64748B)
                                     )
                                 }
-                                IconButton(onClick = { localIp = NetworkUtils.getLocalIpv4() }) {
+                                IconButton(onClick = {
+                                    localIp = NetworkUtils.getLocalIpv4()
+                                    hotspotOn = HotspotController.isHotspotEnabled(context)
+                                }) {
                                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh IP")
                                 }
                             }
 
-                    InfoRow("LOCAL IP & PORT", "$localIp:$port") { copyText(context, "Address", "$localIp:$port") }
-                    HorizontalDivider(color = Color(0xFFE2E8F0))
-                    InfoRow("6-DIGIT PAIRING PIN (AUTO-CHANGES)", pin, large = true) { copyText(context, "PIN", pin) }
+                    InfoRow("LOCAL ADDRESS", "http://$localIp:$port/") { copyText(context, "Address", "http://$localIp:$port/") }
                     HorizontalDivider(color = Color(0xFFE2E8F0))
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("SHARED FOLDER", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
@@ -1465,7 +1510,7 @@ private fun SharePhoneScreen(
                         }
                     }
                     Text(
-                        "mDNS: _xshare._tcp.local. • PIN changes automatically after every connection.",
+                        "Tap this device in the other device's radar to connect automatically — no PIN needed.",
                         fontSize = 12.sp,
                         color = Color(0xFF64748B)
                     )
@@ -1476,8 +1521,12 @@ private fun SharePhoneScreen(
                 if (!running) {
                     Button(
                         onClick = {
-                            localIp = NetworkUtils.getLocalIpv4()
-                            onStartServer(pin, port, shareRootPath)
+                            hotspotOn = HotspotController.isHotspotEnabled(context)
+                            if (!hotspotOn && !HotspotController.isWifiConnected(context)) {
+                                showHotspotReminder = true
+                            } else {
+                                doStartServer()
+                            }
                         },
                         modifier = Modifier.weight(1f).height(52.dp),
                         shape = RoundedCornerShape(999.dp)
@@ -1487,11 +1536,21 @@ private fun SharePhoneScreen(
                         Text("Start Server", fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
-                        onClick = { pin = NetworkUtils.generatePin() },
+                        onClick = {
+                            hotspotOn = HotspotController.isHotspotEnabled(context)
+                            if (!hotspotOn) {
+                                showHotspotReminder = true
+                            } else {
+                                Toast.makeText(context, "Mobile Hotspot is ON!", Toast.LENGTH_SHORT).show()
+                                doStartServer()
+                            }
+                        },
                         modifier = Modifier.height(52.dp),
                         shape = RoundedCornerShape(999.dp)
                     ) {
-                        Text("New PIN")
+                        Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (hotspotOn) "Hotspot ON" else "Hotspot")
                     }
                 } else {
                     Button(
@@ -1636,7 +1695,6 @@ private fun BrowseAndStreamScreen(
     var host by remember { mutableStateOf("") }
     var portStr by remember { mutableStateOf("8080") }
     var pin by remember { mutableStateOf("") }
-    var showPin by remember { mutableStateOf(false) }
 
     var connected by remember { mutableStateOf(false) }
     var connectedLabel by remember { mutableStateOf("") }
@@ -2205,13 +2263,21 @@ private fun BrowseAndStreamScreen(
                         }
                     }
 
+                    var showHotspotReminder by remember { mutableStateOf(false) }
+                    if (showHotspotReminder) {
+                        HotspotReminderDialog(
+                            onDismiss = { showHotspotReminder = false },
+                            onOpenSettings = { HotspotController.openHotspotSettings(context) },
+                            onContinue = { showHotspotReminder = false }
+                        )
+                    }
                     AnimatedVisibility(
                         visible = discovered.isNotEmpty() && !busy,
                         enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.94f),
                         exit = fadeOut(tween(160))
                     ) {
                         Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("NEARBY DEVICES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("NEARBY DEVICES (TAP TO CONNECT)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             discovered.forEachIndexed { idx, d ->
                                 val selected = host == d.host && portNum == d.port
                                 val cardScale by animateFloatAsState(
@@ -2236,8 +2302,26 @@ private fun BrowseAndStreamScreen(
                                         .clickable {
                                             host = d.host
                                             portStr = d.port.toString()
+                                            pin = ""
                                             connectedLabel = d.name
                                             connectedPlatform = d.platform
+                                            loadDir(d.host, d.port, "", "") {
+                                                sessionId = ""
+                                                connected = true
+                                                scope.launch {
+                                                    streamToken = withContext(Dispatchers.IO) {
+                                                        PhoneStreamClient.getStreamToken(d.host, d.port, "")
+                                                    }
+                                                }
+                                                scope.launch {
+                                                    val pingRes = withContext(Dispatchers.IO) {
+                                                        PhoneStreamClient.ping(d.host, d.port, "")
+                                                    }
+                                                    if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
+                                                        sessionId = pingRes.sessionId
+                                                    }
+                                                }
+                                            }
                                         }
                                 ) {
                                     Row(
@@ -2264,7 +2348,7 @@ private fun BrowseAndStreamScreen(
                                         }
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text("${d.host}:${d.port}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text("${d.host}:${d.port} • Tap to connect", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                         if (selected) {
                                             PulsingStatusDot(color = Color(0xFF06B6D4), active = true, size = 12.dp)
@@ -2273,6 +2357,20 @@ private fun BrowseAndStreamScreen(
                                 }
                             }
                         }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (!HotspotController.isHotspotEnabled(context)) {
+                                showHotspotReminder = true
+                            } else {
+                                Toast.makeText(context, "Mobile Hotspot is ON", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Use Hotspot", fontSize = 12.sp)
                     }
                 }
             }
@@ -2292,42 +2390,28 @@ private fun BrowseAndStreamScreen(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth()
             )
-            OutlinedTextField(
-                value = pin,
-                onValueChange = { pin = it },
-                label = { Text("6-Digit PIN") },
-                singleLine = true,
-                visualTransformation = if (showPin) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                trailingIcon = {
-                    IconButton(onClick = { showPin = !showPin }) {
-                        Icon(if (showPin) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = null)
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            )
 
             errorMsg?.let { Text(it, color = Color(0xFFDC2626), fontSize = 13.sp) }
 
             Button(
-                enabled = !busy && host.isNotBlank() && pin.trim().length >= 4,
+                enabled = !busy && host.isNotBlank(),
                 onClick = {
                     val h = host.trim()
                     val p = portNum
-                    val k = pin.trim()
+                    pin = ""
                     val label = connectedLabel.ifBlank { "Remote Device" }
-                    loadDir(h, p, k, "") {
+                    loadDir(h, p, "", "") {
                         connectedLabel = label
                         sessionId = ""
                         connected = true
                         scope.launch {
                             streamToken = withContext(Dispatchers.IO) {
-                                PhoneStreamClient.getStreamToken(h, p, k)
+                                PhoneStreamClient.getStreamToken(h, p, "")
                             }
                         }
                         scope.launch {
                             val pingRes = withContext(Dispatchers.IO) {
-                                PhoneStreamClient.ping(h, p, k)
+                                PhoneStreamClient.ping(h, p, "")
                             }
                             if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
                                 sessionId = pingRes.sessionId
@@ -3168,7 +3252,7 @@ private fun PrivacyPolicyPage() {
             )
         }
         PolicySection("100% Offline Transfers", "All file transfers and media streams happen directly between your devices over local Wi-Fi or hotspot with no cloud servers.")
-        PolicySection("Security & Consent", "Access uses a random 6-digit PIN and stream token over local HTTP. Connection address and PIN are hidden automatically once a device connects. Use only on trusted Wi-Fi or your personal hotspot.")
+        PolicySection("Security & Consent", "Local file access uses short-lived stream tokens over local Wi-Fi or hotspot with no PIN required for quick device-to-device sharing. The local address is hidden automatically once a device connects. Use only on trusted Wi-Fi or your personal hotspot.")
         PolicySection("Permissions Explained", "All Files Access is used solely to share your storage with your own paired devices. Local Wi-Fi/multicast is used for device discovery. Notifications show active server status.")
         PolicySection("Local Storage Only", "Cached media and downloaded files stay strictly on your device and can be deleted anytime. Uninstalling removes all app data.")
         PolicySection("External Links", "No ads or trackers are embedded. GitHub opens in your browser only when you tap Feedback or the button below.")
@@ -3208,6 +3292,83 @@ private fun InfoRow(label: String, value: String, large: Boolean = false, onCopy
         }
         IconButton(onClick = onCopy) {
             Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy $label", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun HotspotReminderDialog(
+    onDismiss: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onContinue: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .background(Color(0xFFF59E0B).copy(alpha = 0.16f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.WifiTethering,
+                                contentDescription = null,
+                                tint = Color(0xFFD97706),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Text(
+                            "Turn On Mobile Hotspot",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close")
+                    }
+                }
+                Text(
+                    "Your mobile hotspot appears to be OFF. Turn it on in Settings, connect your other device to it, then tap Continue to start offline sharing.",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                ) {
+                    Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open Hotspot Settings", fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = onContinue,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text("Continue", fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            }
         }
     }
 }

@@ -109,8 +109,13 @@ pub struct DirectTransferConfig {
     pub bind_ip: String,
     #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub password: String,
+    /// When `Some(false)` (or when both username and password are empty), skips HTTP authentication.
+    #[serde(default)]
+    pub require_auth: Option<bool>,
     #[serde(default = "default_buffer_bytes")]
     pub buffer_size_bytes: usize,
     #[serde(default = "default_session_ttl")]
@@ -224,6 +229,7 @@ pub struct WebDavState {
     pub port: u16,
     pub username: String,
     password: String,
+    pub require_auth: bool,
     nonce: String,
     pub buffer_size_bytes: usize,
     pub expires_at: Instant,
@@ -327,6 +333,10 @@ impl WebDavState {
 
         let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
+        let require_auth = config
+            .require_auth
+            .unwrap_or(!config.username.trim().is_empty() || !config.password.trim().is_empty());
+
         Ok(Self {
             share_kind,
             root_label,
@@ -334,6 +344,7 @@ impl WebDavState {
             port: bound_port,
             username: config.username,
             password: config.password,
+            require_auth,
             nonce,
             buffer_size_bytes: buf_bytes,
             expires_at: Instant::now() + Duration::from_secs(ttl),
@@ -460,7 +471,10 @@ pub fn start_direct_server_with_lister(
     opener: FdOpener,
     lister: Option<TreeLister>,
 ) -> Result<RunningDirectServer, String> {
-    if config.username.trim().is_empty() || config.password.trim().len() < 6 {
+    let require_auth = config
+        .require_auth
+        .unwrap_or(!config.username.trim().is_empty() || !config.password.trim().is_empty());
+    if require_auth && (config.username.trim().is_empty() || config.password.trim().len() < 6) {
         return Err("Session username and a strong password (6+ chars) are required.".into());
     }
     let has_root = config
@@ -660,8 +674,15 @@ async fn handle_webdav(
             .unwrap();
     }
 
-    // Authenticate every PROPFIND / GET / HEAD request with Digest (primary) or Basic Auth.
-    if !verify_auth(&headers, &method, req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/"), &state) {
+    // Authenticate PROPFIND / GET / HEAD when session credentials are enabled.
+    if state.require_auth
+        && !verify_auth(
+            &headers,
+            &method,
+            req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/"),
+            &state,
+        )
+    {
         return unauthorized_response(&state.nonce);
     }
 

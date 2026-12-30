@@ -64,7 +64,7 @@ export function PrivacyPolicyScreen({ onBack }: { onBack: () => void }) {
               Security &amp; Consent
             </div>
             <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Send/Receive transfers use direct TLS 1.3 encryption, SHA-256 integrity checks, and require explicit receiver approval before any file starts transferring. File Access/X-Share uses a random 6-digit PIN and stream token over local HTTP — use it only on trusted Wi-Fi or your personal hotspot. Connection details are hidden after devices connect.
+              Send/Receive transfers use direct TLS 1.3 encryption, SHA-256 integrity checks, and require explicit receiver approval before any file starts transferring. File Access/X-Share works directly over trusted local Wi-Fi or your personal mobile hotspot — connection details are hidden after devices connect.
             </p>
           </div>
 

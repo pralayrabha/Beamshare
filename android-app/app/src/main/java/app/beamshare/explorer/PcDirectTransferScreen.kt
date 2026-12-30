@@ -443,14 +443,14 @@ private fun SendToPcScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Send to Windows PC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            "Zero-install read-only drive via Windows File Explorer or browser",
+                            "Simple, read-only local link for Windows File Explorer or browser",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
                 Text(
-                    "Share specific files, a folder tree, or your entire internal storage over local Wi-Fi or hotspot with unique session credentials.",
+                    "Share specific files, a folder tree, or your entire internal storage over Mobile Hotspot or Wi-Fi — no username or password needed.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -696,7 +696,7 @@ private fun SendToPcScreen(
                                 Icon(Icons.Rounded.CheckCircle, contentDescription = "Ready", tint = Color(0xFF059669))
                             }
                             Text(
-                                "Strictly read-only with symlink-escape & path-traversal protection, private LAN IP filtering, Digest Auth, and automatic credential revocation when stopped.",
+                                "Strictly read-only with symlink-escape & path-traversal protection and local-network IP filtering.",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -754,7 +754,7 @@ private fun SendToPcScreen(
                 }
                 AnimatedVisibility(visible = showSmbNote) {
                     Text(
-                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3 Explorer browsing. PC Direct Transfer serves authenticated read-only WebDAV (works in File Explorer via Add a Network Location) plus a built-in HTTP browser explorer with no file-size limit.",
+                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3 Explorer browsing. PC Direct Transfer serves read-only WebDAV (works in File Explorer via Add a Network Location) plus a built-in HTTP browser explorer with no file-size limit.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -797,18 +797,18 @@ private fun ConnectionModeScreen(
     val context = LocalContext.current
     var wifiIp by remember { mutableStateOf(HotspotController.detectWifiIpv4()) }
     var wifiConnected by remember { mutableStateOf(HotspotController.isWifiConnected(context)) }
-    var hasHotspotPerm by remember { mutableStateOf(HotspotController.hasHotspotPermission(context)) }
+    var hotspotOn by remember { mutableStateOf(HotspotController.isHotspotEnabled(context)) }
+    var showHotspotReminder by remember { mutableStateOf(false) }
 
-    val permLauncher = rememberLauncherForActivityResult(
+    val fallbackPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        hasHotspotPerm = HotspotController.hasHotspotPermission(context)
-        if (chosenMode == "hotspot" && hasHotspotPerm) {
+        if (HotspotController.isHotspotEnabled(context) || HotspotController.hasHotspotPermission(context)) {
             onStartApproved()
-        } else if (chosenMode == "hotspot") {
+        } else {
             Toast.makeText(
                 context,
-                "Location / Nearby Wi-Fi permission is required to start Android Hotspot.",
+                "Turn on Mobile Hotspot in Settings to share without Location permission.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -820,20 +820,17 @@ private fun ConnectionModeScreen(
         onStartApproved()
     }
 
-    val requestAndStart: () -> Unit = {
-        val permsToAsk = ArrayList<String>()
-        if (chosenMode == "hotspot" && !HotspotController.hasHotspotPermission(context)) {
-            permsToAsk.addAll(HotspotController.requiredHotspotPermissions())
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permsToAsk.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (chosenMode == "hotspot" && !HotspotController.hasHotspotPermission(context)) {
-            permLauncher.launch(permsToAsk.distinct().toTypedArray())
+    val launchStartNow: () -> Unit = {
+        hotspotOn = HotspotController.isHotspotEnabled(context)
+        wifiIp = HotspotController.detectWifiIpv4()
+        wifiConnected = HotspotController.isWifiConnected(context)
+
+        if (chosenMode == "hotspot" && !hotspotOn && !HotspotController.hasHotspotPermission(context)) {
+            fallbackPermLauncher.launch(HotspotController.requiredHotspotPermissions())
         } else if (chosenMode == "wifi" && !wifiConnected && wifiIp.isNullOrBlank()) {
             Toast.makeText(
                 context,
-                "Connect to Wi-Fi first or switch to Android Hotspot mode.",
+                "Connect to Wi-Fi first or switch to Mobile Hotspot mode.",
                 Toast.LENGTH_LONG
             ).show()
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -844,6 +841,31 @@ private fun ConnectionModeScreen(
         } else {
             onStartApproved()
         }
+    }
+
+    val requestAndStart: () -> Unit = {
+        hotspotOn = HotspotController.isHotspotEnabled(context)
+        if (chosenMode == "hotspot" && !hotspotOn) {
+            showHotspotReminder = true
+        } else {
+            launchStartNow()
+        }
+    }
+
+    if (showHotspotReminder) {
+        HotspotReminderDialog(
+            onDismiss = { showHotspotReminder = false },
+            onOpenSettings = { HotspotController.openHotspotSettings(context) },
+            onContinue = {
+                showHotspotReminder = false
+                hotspotOn = HotspotController.isHotspotEnabled(context)
+                if (hotspotOn) {
+                    onStartApproved()
+                } else {
+                    launchStartNow()
+                }
+            }
+        )
     }
 
     Column(
@@ -874,7 +896,7 @@ private fun ConnectionModeScreen(
             IconButton(onClick = {
                 wifiIp = HotspotController.detectWifiIpv4()
                 wifiConnected = HotspotController.isWifiConnected(context)
-                hasHotspotPerm = HotspotController.hasHotspotPermission(context)
+                hotspotOn = HotspotController.isHotspotEnabled(context)
             }) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "Refresh network status")
             }
@@ -895,9 +917,17 @@ private fun ConnectionModeScreen(
             icon = Icons.Rounded.WifiTethering,
             accent = Color(0xFF059669),
             title = "Android Hotspot (Offline)",
-            subtitle = "Starts a temporary LocalOnlyHotspot with auto-generated SSID & password. Works anywhere with zero router.",
-            status = if (hasHotspotPerm) "Permission ready" else "Will ask Nearby Wi-Fi / Location permission",
-            onClick = { if (!starting) onSelectMode("hotspot") }
+            subtitle = "Uses your phone's Mobile Hotspot directly with zero Location permission required. Works anywhere without a router.",
+            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Mobile Hotspot is OFF — tap to turn on or continue",
+            onClick = {
+                if (!starting) {
+                    onSelectMode("hotspot")
+                    hotspotOn = HotspotController.isHotspotEnabled(context)
+                    if (!hotspotOn) {
+                        showHotspotReminder = true
+                    }
+                }
+            }
         )
 
         ModeOptionCard(
@@ -923,9 +953,9 @@ private fun ConnectionModeScreen(
                 Icon(Icons.Rounded.Shield, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(20.dp))
                 Text(
                     when (shareKind) {
-                        "storage" -> "Sharing your full internal storage (read-only) starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing."
-                        "folder" -> "Sharing your selected folder (read-only) starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing."
-                        else -> "Sharing starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing."
+                        "storage" -> "Sharing your full internal storage (read-only, no password) starts only after you approve below and stops automatically after 30 minutes or when you tap Stop Sharing."
+                        "folder" -> "Sharing your selected folder (read-only, no password) starts only after you approve below and stops automatically after 30 minutes or when you tap Stop Sharing."
+                        else -> "Sharing starts only after you approve below, stays strictly read-only on your local network, and stops when you tap Stop Sharing."
                     },
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -946,7 +976,7 @@ private fun ConnectionModeScreen(
                 ) {
                     CircularProgressIndicator()
                     Text(
-                        if (chosenMode == "hotspot") "Starting Android Hotspot & detecting IP…" else "Starting WebDAV server…",
+                        if (chosenMode == "hotspot") "Preparing hotspot & starting server…" else "Starting server…",
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
                         textAlign = TextAlign.Center
@@ -1028,14 +1058,14 @@ private fun WaitingForWindowsScreen(
     val context = LocalContext.current
     var showGuide by remember { mutableStateOf(true) }
     val httpUrl = "http://${state.bindIp}:${state.port}/"
-    val uncPath = "\\\\${state.bindIp}@${state.port}\\DavWWWRoot\\"
+    val uncFallback = "\\\\${state.bindIp}@${state.port}\\DavWWWRoot\\"
     val ttlMin = (state.remainingTtlSecs / 60L).coerceAtLeast(0L)
     val ttlSec = (state.remainingTtlSecs % 60L).coerceAtLeast(0L)
 
     val headline = when (state.shareKind) {
-        "storage" -> if (state.activeClientIp.isNotBlank()) "Storage Connected" else "Storage Ready for Windows…"
-        "folder" -> if (state.activeClientIp.isNotBlank()) "Folder Connected" else "Folder Ready for Windows…"
-        else -> "Waiting for Windows PC…"
+        "storage" -> if (state.activeClientIp.isNotBlank()) "Storage Connected" else "Storage Ready for Windows"
+        "folder" -> if (state.activeClientIp.isNotBlank()) "Folder Connected" else "Folder Ready for Windows"
+        else -> "Ready for Windows PC"
     }
     val subline = when (state.shareKind) {
         "storage", "folder" -> {
@@ -1045,7 +1075,7 @@ private fun WaitingForWindowsScreen(
         }
         else -> String.format(
             Locale.US,
-            "%d file(s) • %s • Session expires in %02d:%02d",
+            "%d file(s) • %s • Expires in %02d:%02d",
             state.totalFiles, formatSize(state.totalBytes), ttlMin, ttlSec
         )
     }
@@ -1057,46 +1087,44 @@ private fun WaitingForWindowsScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Simple clean status card (no radar animation)
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(24.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(
+            Row(
                 modifier = Modifier.fillMaxWidth().padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                RadarField(accent = Color(0xFF10B981), size = 148.dp, active = true) {
-                    Box(
-                        modifier = Modifier.size(62.dp).background(Color(0xFF10B981), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val icon = when (state.shareKind) {
-                            "storage" -> Icons.Rounded.Storage
-                            "folder" -> Icons.Rounded.Folder
-                            else -> Icons.Rounded.Computer
-                        }
-                        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(32.dp))
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .background(Color(0xFF10B981).copy(alpha = 0.16f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val icon = when (state.shareKind) {
+                        "storage" -> Icons.Rounded.Storage
+                        "folder" -> Icons.Rounded.Folder
+                        else -> Icons.Rounded.Computer
                     }
+                    Icon(icon, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(28.dp))
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 11.dp)
-                    Text(headline, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                }
-                Text(
-                    subline,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                if (state.activeClientIp.isNotBlank() && state.shareKind != "files") {
-                    Text(
-                        "Connected PC: ${state.activeClientIp}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF059669)
-                    )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                        Text(headline, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text(subline, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (state.activeClientIp.isNotBlank() && state.shareKind != "files") {
+                        Text(
+                            "Connected PC: ${state.activeClientIp}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF059669)
+                        )
+                    }
                 }
             }
         }
@@ -1118,7 +1146,7 @@ private fun WaitingForWindowsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("1. Connect Windows to Hotspot", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF059669))
+                    Text("1. Connect Windows to Temporary Hotspot", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF059669))
                     DirectCopyRow("HOTSPOT SSID", state.hotspotSsid) {
                         copyText(context, "Hotspot SSID", state.hotspotSsid)
                     }
@@ -1130,6 +1158,7 @@ private fun WaitingForWindowsScreen(
             }
         }
 
+        // One simple address for BOTH File Explorer & Browser — no username or password!
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(20.dp),
@@ -1137,44 +1166,27 @@ private fun WaitingForWindowsScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (state.mode == "hotspot") "2. Open in Windows File Explorer or Browser" else "Open in Windows File Explorer or Browser",
+                    "Open in Windows File Explorer or Browser",
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.primary
                 )
-                DirectCopyRow("BROWSER / WEBDAV URL", httpUrl) {
+                DirectCopyRow("CONNECTION ADDRESS", httpUrl) {
                     copyText(context, "Address", httpUrl)
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                DirectCopyRow("WINDOWS EXPLORER PATH", uncPath) {
-                    copyText(context, "Explorer path", uncPath)
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                DirectCopyRow("USERNAME", state.username) {
-                    copyText(context, "Username", state.username)
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                DirectCopyRow("SESSION PASSWORD", state.sessionPassword) {
-                    copyText(context, "Password", state.sessionPassword)
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = { copyText(context, "Address", httpUrl) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Copy Address", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(
-                        onClick = { copyText(context, "Credentials", "Username: ${state.username}\nPassword: ${state.sessionPassword}") },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text("Copy Login", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
+                Text(
+                    "No username or password required. Paste this address in Edge/Chrome or File Explorer → This PC → Add a network location.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = { copyText(context, "Address", httpUrl) },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Copy Address", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1190,23 +1202,23 @@ private fun WaitingForWindowsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Windows 10 / 11 Instructions", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("Windows 10 / 11 Tips", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Icon(if (showGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null)
                 }
                 AnimatedVisibility(visible = showGuide) {
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(
-                            "• File Explorer: Press Win+R and paste the Explorer path above, OR right-click This PC → Add a network location → enter the URL and sign in with the username/password above (Digest Auth supported).",
+                            "• File Explorer: Right-click This PC → Add a network location → paste $httpUrl (or press Win+R with $uncFallback if your Windows build asks for UNC format).",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            "• Large files (50 MB – 100 GB): Windows File Explorer's built-in WebClient enforces a 50 MB default limit unless FileSizeLimitInBytes is raised in the Windows registry. For huge files with zero registry changes, open the URL above in Edge or Chrome (folder browsing & breadcrumbs included).",
+                            "• Large files (50 MB – 100 GB): Windows File Explorer's built-in WebClient enforces a 50 MB default limit unless FileSizeLimitInBytes is raised in the Windows registry. For huge files with zero registry changes, open $httpUrl in Edge or Chrome.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            "• If Windows cannot connect on shared Wi-Fi, the router may have guest/AP isolation enabled or Windows Firewall may block private discovery — switch to Android Hotspot mode.",
+                            "• If Windows cannot connect on shared Wi-Fi, the router may isolate devices — switch to Mobile Hotspot mode.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1248,7 +1260,7 @@ private fun DirectCopyRow(label: String, value: String, onCopy: () -> Unit) {
             Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
                 value,
-                fontSize = 14.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 2,
@@ -1501,7 +1513,7 @@ private fun CompletedTransferScreen(
                 }
 
                 Text(
-                    "Tap Done or Send More Files to immediately revoke session credentials and turn off the temporary hotspot.",
+                    "Tap Done or Send More Files to stop sharing and close the server.",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

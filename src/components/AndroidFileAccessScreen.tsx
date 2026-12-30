@@ -7,8 +7,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  Eye,
-  EyeOff,
   File as FileIcon,
   FileArchive,
   FileAudio,
@@ -349,8 +347,6 @@ export function AndroidFileAccessScreen({
   const [devices, setDevices] = useState<ExplorerDevice[]>([]);
   const [host, setHost] = useState("");
   const [port, setPort] = useState("8080");
-  const [pin, setPin] = useState("");
-  const [showPin, setShowPin] = useState(false);
 
   const [connected, setConnected] = useState(false);
   const [connectedLabel, setConnectedLabel] = useState("");
@@ -390,7 +386,7 @@ export function AndroidFileAccessScreen({
   const [hostPort, setHostPort] = useState("8080");
   const [hostBusy, setHostBusy] = useState(false);
   const [hostErr, setHostErr] = useState<string | null>(null);
-  const [copiedField, setCopiedField] = useState<"addr" | "pin" | null>(null);
+  const [copiedField, setCopiedField] = useState<"addr" | null>(null);
 
   const copyTimerRef = useRef<number | null>(null);
   const activeTidRef = useRef<string | null>(null);
@@ -447,7 +443,7 @@ export function AndroidFileAccessScreen({
     };
   }, [tab, connected]);
 
-  // Load host file server status & poll every 2s so connection status hides IP/PIN live
+  // Load host file server status & poll every 2s so connection status hides address live
   const loadHostStatus = useCallback(async () => {
     try {
       const s = await getFileServerStatus();
@@ -504,14 +500,10 @@ export function AndroidFileAccessScreen({
     if (e) e.preventDefault();
     const targetHost = (overrideHost ?? host).trim();
     const targetPort = overridePort ?? parsedPort;
-    const targetPin = pin.trim();
+    const targetPin = "";
 
     if (!targetHost) {
       setClientErr("Select a discovered device or enter its local IP address.");
-      return;
-    }
-    if (targetPin.length < 4) {
-      setClientErr("Enter the 6-digit PIN shown on the other device.");
       return;
     }
 
@@ -526,7 +518,7 @@ export function AndroidFileAccessScreen({
       setConnected(true);
       setConnectedLabel(label || "Remote Device");
       setConnectedPlatform(platform || "");
-      // Fetch session token so folder image/video thumbnails load cleanly without PIN in URLs.
+      // Fetch session token so folder image/video thumbnails load cleanly.
       getExplorerStreamToken(targetHost, targetPort, targetPin)
         .then((tok) => setStreamToken(tok))
         .catch(() => setStreamToken(""));
@@ -542,7 +534,7 @@ export function AndroidFileAccessScreen({
       markTidClosed(tid);
       await cancelExplorerTransfer(tid).catch(() => {});
     }
-    await disconnectExplorer(host, parsedPort, pin.trim());
+    await disconnectExplorer(host, parsedPort, "");
     setConnected(false);
     setConnectedLabel("");
     setConnectedPlatform("");
@@ -578,7 +570,7 @@ export function AndroidFileAccessScreen({
       try {
         let tok = streamToken;
         if (!tok) {
-          tok = await getExplorerStreamToken(host, parsedPort, pin.trim());
+          tok = await getExplorerStreamToken(host, parsedPort, "");
           setStreamToken(tok);
         }
         if (!tok) {
@@ -633,7 +625,7 @@ export function AndroidFileAccessScreen({
       const saved = await downloadExplorerFile(
         host,
         parsedPort,
-        pin.trim(),
+        "",
         entry.path,
         entry.name,
         !isAndroid,
@@ -692,7 +684,7 @@ export function AndroidFileAccessScreen({
       const uploadedFiles = await uploadExplorerFiles(
         host,
         parsedPort,
-        pin.trim(),
+        "",
         currentPath,
         paths,
         tid
@@ -716,7 +708,7 @@ export function AndroidFileAccessScreen({
         `${uploadedFiles.length} file${uploadedFiles.length === 1 ? "" : "s"} uploaded`,
         "success"
       );
-      await fetchDir(host, parsedPort, pin.trim(), currentPath);
+      await fetchDir(host, parsedPort, "", currentPath);
     } catch (e) {
       if (tid) markTidClosed(tid);
       const msg = e instanceof Error ? e.message : String(e);
@@ -740,7 +732,7 @@ export function AndroidFileAccessScreen({
     setActionEntry(null);
     setFolderPicker({ mode, item, path: currentPath, folders: [], loading: true });
     try {
-      const list = await listExplorerFiles(host, parsedPort, pin.trim(), currentPath);
+      const list = await listExplorerFiles(host, parsedPort, "", currentPath);
       setFolderPicker({
         mode,
         item,
@@ -758,7 +750,7 @@ export function AndroidFileAccessScreen({
     if (!folderPicker) return;
     setFolderPicker({ ...folderPicker, loading: true });
     try {
-      const list = await listExplorerFiles(host, parsedPort, pin.trim(), nextPath);
+      const list = await listExplorerFiles(host, parsedPort, "", nextPath);
       setFolderPicker({
         ...folderPicker,
         path: nextPath,
@@ -778,10 +770,10 @@ export function AndroidFileAccessScreen({
     const destDisplay = folderPicker.path ? `/${folderPicker.path}` : "/";
     try {
       if (folderPicker.mode === "move") {
-        await moveExplorerEntry(host, parsedPort, pin.trim(), folderPicker.item.path, folderPicker.path);
+        await moveExplorerEntry(host, parsedPort, "", folderPicker.item.path, folderPicker.path);
         onNotify("Moved", `${folderPicker.item.name} → ${destDisplay}`, "success");
       } else {
-        await copyExplorerEntry(host, parsedPort, pin.trim(), folderPicker.item.path, folderPicker.path);
+        await copyExplorerEntry(host, parsedPort, "", folderPicker.item.path, folderPicker.path);
         onNotify("Copied", `${folderPicker.item.name} → ${destDisplay}`, "success");
       }
       onRecordHistory?.([
@@ -796,7 +788,7 @@ export function AndroidFileAccessScreen({
         },
       ]);
       setFolderPicker(null);
-      await fetchDir(host, parsedPort, pin.trim(), currentPath);
+      await fetchDir(host, parsedPort, "", currentPath);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setClientErr(msg);
@@ -811,9 +803,9 @@ export function AndroidFileAccessScreen({
     setActionEntry(null);
     setClientErr(null);
     try {
-      await deleteExplorerEntry(host, parsedPort, pin.trim(), entry.path);
+      await deleteExplorerEntry(host, parsedPort, "", entry.path);
       onNotify("Removed", entry.name, "success");
-      await fetchDir(host, parsedPort, pin.trim(), currentPath);
+      await fetchDir(host, parsedPort, "", currentPath);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setClientErr(msg);
@@ -821,14 +813,14 @@ export function AndroidFileAccessScreen({
     }
   }
 
-  async function handleStartHost(forceNewPin = false) {
+  async function handleStartHost() {
     setHostBusy(true);
     setHostErr(null);
     try {
       const portNum = Math.max(1024, Math.min(65535, Number(hostPort) || 8080));
       const next = await startFileServer({
         rootPath: hostRoot.trim() || undefined,
-        pin: forceNewPin ? undefined : serverStatus?.pin || undefined,
+        pin: "",
         port: portNum,
       });
       setServerStatus(next);
@@ -836,8 +828,8 @@ export function AndroidFileAccessScreen({
       setHostPort(String(next.port));
       onServerStatusChange?.(true);
       onNotify(
-        forceNewPin ? "PIN regenerated" : "File server started",
-        `Share PIN ${next.pin} on local Wi-Fi`,
+        "File server started",
+        "Tap this device from another device's radar to connect",
         "success"
       );
     } catch (e) {
@@ -864,7 +856,7 @@ export function AndroidFileAccessScreen({
     }
   }
 
-  async function copyText(val: string, field: "addr" | "pin") {
+  async function copyText(val: string, field: "addr") {
     try {
       await navigator.clipboard.writeText(val);
       setCopiedField(field);
@@ -1001,9 +993,7 @@ export function AndroidFileAccessScreen({
                           onClick={() => {
                             setHost(dev.host);
                             setPort(String(dev.port));
-                            if (pin.trim().length >= 4) {
-                              handleConnect(undefined, dev.host, dev.port, dev.name, dev.platform);
-                            }
+                            handleConnect(undefined, dev.host, dev.port, dev.name, dev.platform);
                           }}
                           className={`flex items-center gap-3 rounded-2xl border p-3.5 text-left transition ${
                             selected
@@ -1029,7 +1019,7 @@ export function AndroidFileAccessScreen({
                 )}
               </div>
 
-              {/* Manual IP + PIN form */}
+              {/* Manual IP form */}
               <form onSubmit={handleConnect} className="space-y-3 border-t border-slate-100 pt-4 dark:border-slate-800">
                 <div className="grid gap-3 sm:grid-cols-3">
                   <div className="sm:col-span-2">
@@ -1059,40 +1049,14 @@ export function AndroidFileAccessScreen({
                   </div>
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    6-Digit Access PIN
-                  </label>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <input
-                        type={showPin ? "text" : "password"}
-                        inputMode="numeric"
-                        maxLength={12}
-                        value={pin}
-                        onChange={(e) => setPin(e.target.value)}
-                        placeholder="Enter PIN shown on host device"
-                        className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-4 pr-10 font-mono text-sm tracking-widest text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPin((v) => !v)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                        aria-label={showPin ? "Hide PIN" : "Show PIN"}
-                      >
-                        {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                      </button>
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="inline-flex shrink-0 items-center gap-2 rounded-2xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
-                    >
-                      {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-                      Connect
-                    </button>
-                  </div>
-                </div>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                  Connect
+                </button>
 
                 {clientErr && (
                   <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
@@ -1101,7 +1065,7 @@ export function AndroidFileAccessScreen({
                 )}
 
                 <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                  Address and PIN are hidden automatically once connected. Use only on trusted Wi-Fi or your personal mobile hotspot.
+                  Tap any discovered device above to connect automatically — no PIN required. Use only on trusted Wi-Fi or your personal mobile hotspot.
                 </p>
               </form>
             </div>
@@ -1165,7 +1129,7 @@ export function AndroidFileAccessScreen({
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => fetchDir(host, parsedPort, pin.trim(), currentPath).catch(() => {})}
+                    onClick={() => fetchDir(host, parsedPort, "", currentPath).catch(() => {})}
                     className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     aria-label="Refresh folder"
                   >
@@ -1187,7 +1151,7 @@ export function AndroidFileAccessScreen({
                   {currentPath && (
                     <button
                       type="button"
-                      onClick={() => fetchDir(host, parsedPort, pin.trim(), parentPath).catch(() => {})}
+                      onClick={() => fetchDir(host, parsedPort, "", parentPath).catch(() => {})}
                       className="mr-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-slate-100 text-slate-600 transition hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                       aria-label="Up one folder"
                     >
@@ -1196,7 +1160,7 @@ export function AndroidFileAccessScreen({
                   )}
                   <button
                     type="button"
-                    onClick={() => fetchDir(host, parsedPort, pin.trim(), "").catch(() => {})}
+                    onClick={() => fetchDir(host, parsedPort, "", "").catch(() => {})}
                     className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold transition ${
                       currentPath === ""
                         ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
@@ -1211,7 +1175,7 @@ export function AndroidFileAccessScreen({
                       <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
                       <button
                         type="button"
-                        onClick={() => fetchDir(host, parsedPort, pin.trim(), crumb.path).catch(() => {})}
+                        onClick={() => fetchDir(host, parsedPort, "", crumb.path).catch(() => {})}
                         className={`max-w-[160px] truncate rounded-full px-2.5 py-1 font-semibold transition ${
                           idx === breadcrumbs.length - 1
                             ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
@@ -1302,7 +1266,7 @@ export function AndroidFileAccessScreen({
                         type="button"
                         onClick={() => {
                           if (entry.is_dir) {
-                            fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
+                            fetchDir(host, parsedPort, "", entry.path).catch(() => {});
                           } else {
                             setActionEntry(entry);
                           }
@@ -1323,7 +1287,7 @@ export function AndroidFileAccessScreen({
                           type="button"
                           onClick={() => {
                             if (entry.is_dir) {
-                              fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
+                              fetchDir(host, parsedPort, "", entry.path).catch(() => {});
                             } else {
                               setActionEntry(entry);
                             }
@@ -1361,7 +1325,7 @@ export function AndroidFileAccessScreen({
                         type="button"
                         onClick={() => {
                           if (entry.is_dir) {
-                            fetchDir(host, parsedPort, pin.trim(), entry.path).catch(() => {});
+                            fetchDir(host, parsedPort, "", entry.path).catch(() => {});
                           } else {
                             setActionEntry(entry);
                           }
@@ -1450,7 +1414,7 @@ export function AndroidFileAccessScreen({
           )}
 
           {serverStatus?.running && serverStatus.client_connected ? (
-            /* HIDE connection address & PIN completely once connected! */
+            /* HIDE connection address completely once connected! */
             <div className="space-y-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-6 text-center dark:border-emerald-500/30 dark:bg-emerald-500/10">
               <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500 text-white shadow-md shadow-emerald-500/30">
                 <Check className="h-7 w-7" />
@@ -1460,7 +1424,7 @@ export function AndroidFileAccessScreen({
                   Connected — File Sharing Active
                 </p>
                 <p className="mt-1 text-xs text-emerald-700 dark:text-emerald-300/90">
-                  Connection address and PIN are hidden for privacy while a device is connected.
+                  Connection address is hidden for privacy while a device is connected.
                 </p>
               </div>
               <button
@@ -1542,53 +1506,31 @@ export function AndroidFileAccessScreen({
                     Waiting for device · {serverStatus.service_type}
                   </div>
 
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
-                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                        Local Address
-                      </p>
-                      <div className="mt-1 flex items-center justify-between gap-2">
-                        <span className="truncate font-mono text-sm font-bold text-slate-900 dark:text-white">
-                          {serverStatus.ip}:{serverStatus.port}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => copyText(`${serverStatus.ip}:${serverStatus.port}`, "addr")}
-                          className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          aria-label="Copy address"
-                        >
-                          {copiedField === "addr" ? (
-                            <Check className="h-4 w-4 text-emerald-500" />
-                          ) : (
-                            <Copy className="h-4 w-4" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
-                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                        Access PIN
-                      </p>
-                      <div className="mt-1 flex items-center justify-between gap-2">
-                        <span className="font-mono text-2xl font-extrabold tracking-[0.2em] text-blue-600 dark:text-blue-400">
-                          {serverStatus.pin}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => copyText(serverStatus.pin, "pin")}
-                          className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          aria-label="Copy PIN"
-                        >
-                          {copiedField === "pin" ? (
-                            <Check className="h-4 w-4 text-emerald-500" />
-                          ) : (
-                            <Copy className="h-4 w-4" />
-                          )}
-                        </button>
-                      </div>
+                  <div className="rounded-2xl bg-white p-3.5 shadow-xs dark:bg-slate-900">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      Local Address
+                    </p>
+                    <div className="mt-1 flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-sm font-bold text-slate-900 dark:text-white">
+                        http://{serverStatus.ip}:{serverStatus.port}/
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(`http://${serverStatus.ip}:${serverStatus.port}/`, "addr")}
+                        className="rounded-full p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        aria-label="Copy address"
+                      >
+                        {copiedField === "addr" ? (
+                          <Check className="h-4 w-4 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-4 w-4" />
+                        )}
+                      </button>
                     </div>
                   </div>
+                  <p className="text-xs text-emerald-800/80 dark:text-emerald-200/80">
+                    Tap this device in the other device&apos;s radar to connect automatically — no PIN required.
+                  </p>
 
                   <div className="flex flex-wrap gap-2 pt-1">
                     <button
@@ -1600,26 +1542,17 @@ export function AndroidFileAccessScreen({
                       <Square className="h-3.5 w-3.5 fill-current" />
                       Stop Server
                     </button>
-                    <button
-                      type="button"
-                      disabled={hostBusy}
-                      onClick={() => handleStartHost(true)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      New PIN
-                    </button>
                   </div>
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Address and PIN hide automatically once another device connects.
+                    Tap this device from another device&apos;s radar to connect — no PIN needed. Address hides once connected.
                   </p>
                   <button
                     type="button"
                     disabled={hostBusy}
-                    onClick={() => handleStartHost(false)}
+                    onClick={handleStartHost}
                     className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-6 py-3 text-sm font-bold text-white shadow-md shadow-blue-600/25 transition hover:bg-blue-700 disabled:opacity-60"
                   >
                     {hostBusy ? (

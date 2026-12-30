@@ -95,6 +95,7 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
             root_path: None,
             tree_uri: None,
             root_label: String::new(),
+            require_auth: None,
             files: vec![
                 SharedDirectFile {
                     id: "f1".into(),
@@ -284,6 +285,7 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
             root_path: None,
             tree_uri: None,
             root_label: String::new(),
+            require_auth: None,
             files: vec![],
         },
         make_local_opener(),
@@ -323,6 +325,7 @@ async fn folder_and_storage_local_fs_browse_stream_and_block_escape() {
             root_path: Some(root_dir.path().display().to_string()),
             tree_uri: None,
             root_label: "Internal Storage".into(),
+            require_auth: None,
             files: vec![],
         },
         make_local_opener(),
@@ -474,6 +477,7 @@ async fn saf_tree_lister_browses_nested_folder_lazily() {
             root_path: None,
             tree_uri: Some("content://fake/tree".into()),
             root_label: "My Videos".into(),
+            require_auth: None,
             files: vec![],
         },
         make_local_opener(),
@@ -526,6 +530,71 @@ async fn saf_tree_lister_browses_nested_folder_lazily() {
     assert_eq!(dl.status(), 200);
     assert_eq!(dl.bytes().await.unwrap().as_ref(), clip_bytes);
     assert!(!srv.state.snapshot(true).completed);
+
+    srv.stop();
+}
+
+#[tokio::test]
+async fn passwordless_webdav_allows_browse_and_download_but_stays_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("open.txt");
+    std::fs::write(&file_path, b"open-share-bytes").unwrap();
+
+    let srv = start_direct_server(
+        DirectTransferConfig {
+            bind_ip: "127.0.0.1".into(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            buffer_size_bytes: 1024 * 1024,
+            session_ttl_secs: 600,
+            share_kind: "storage".into(),
+            root_path: Some(dir.path().display().to_string()),
+            tree_uri: None,
+            root_label: "Open Share".into(),
+            require_auth: Some(false),
+            files: vec![],
+        },
+        make_local_opener(),
+    )
+    .expect("start passwordless server");
+
+    let base = format!("http://127.0.0.1:{}", srv.state.port);
+    let client = reqwest::Client::new();
+    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+    // No credentials required for PROPFIND or GET
+    let pf = client
+        .request(propfind, format!("{base}/"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pf.status(), 207);
+    assert!(pf.text().await.unwrap().contains("<D:href>/open.txt</D:href>"));
+
+    let dl = client.get(format!("{base}/open.txt")).send().await.unwrap();
+    assert_eq!(dl.status(), 200);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), b"open-share-bytes");
+
+    // Read-only enforcement & traversal protection remain active
+    let put = client
+        .put(format!("{base}/evil.txt"))
+        .body("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 403);
+
+    let del = client.delete(format!("{base}/open.txt")).send().await.unwrap();
+    assert_eq!(del.status(), 403);
+
+    let trav = client
+        .get(format!("{base}/sub%2F..%2F..%2Fetc%2Fpasswd"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), 403);
 
     srv.stop();
 }

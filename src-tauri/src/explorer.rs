@@ -478,6 +478,7 @@ fn default_share_root_str() -> String {
     }
 }
 
+#[allow(dead_code)]
 fn generate_pin() -> String {
     let n: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
     format!("{n:06}")
@@ -652,8 +653,7 @@ pub async fn start_file_server(
     let chosen_port = port.unwrap_or(DEFAULT_PORT);
     let chosen_pin = pin
         .map(|p| p.trim().to_string())
-        .filter(|p| p.len() >= 4)
-        .unwrap_or_else(generate_pin);
+        .unwrap_or_default();
 
     let chosen_root = root_path
         .map(|r| r.trim().to_string())
