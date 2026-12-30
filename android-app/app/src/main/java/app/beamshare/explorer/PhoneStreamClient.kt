@@ -76,7 +76,7 @@ data class DownloadTarget(
 )
 
 object PhoneStreamClient {
-    private const val SERVICE_TYPE = "_phonestream._tcp."
+    private const val SERVICE_TYPE = "_xshare._tcp."
     private const val PIN_HEADER = "X-Auth-Pin"
 
     private fun baseUrl(host: String, port: Int): String {
@@ -264,7 +264,7 @@ object PhoneStreamClient {
     }
 
     fun folderDisplayLabel(pathOrUri: String): String {
-        if (pathOrUri.isBlank()) return "Downloads/PhoneStream"
+        if (pathOrUri.isBlank()) return "Downloads/X-Share"
         if (pathOrUri.startsWith("content://")) {
             val uri = Uri.parse(pathOrUri)
             val resolved = resolveTreeUriToPath(uri)
@@ -296,7 +296,7 @@ object PhoneStreamClient {
     /**
      * Opens a writable destination for Download or Move-to-This-Device.
      * NEVER forces saves into Android/data — prefers user's chosen folder (direct File or SAF tree),
-     * otherwise public Downloads/PhoneStream (direct File or MediaStore.Downloads).
+     * otherwise public Downloads/X-Share (direct File or MediaStore.Downloads).
      */
     fun openDownloadTarget(
         context: Context,
@@ -354,14 +354,14 @@ object PhoneStreamClient {
             }
         }
 
-        // 2. Default: Public Downloads/PhoneStream (NOT Android/data!)
-        val publicDownloads = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PhoneStream")
+        // 2. Default: Public Downloads/X-Share (NOT Android/data!)
+        val publicDownloads = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "X-Share")
         try {
             if ((publicDownloads.exists() || publicDownloads.mkdirs()) && publicDownloads.canWrite()) {
                 val dest = uniqueFile(publicDownloads, cleanName)
                 return DownloadTarget(
                     outputStream = FileOutputStream(dest),
-                    displayLabel = "Downloads/PhoneStream",
+                    displayLabel = "Downloads/X-Share",
                     fullPathLabel = dest.absolutePath,
                     onAbort = { if (dest.exists()) dest.delete() }
                 )
@@ -369,22 +369,22 @@ object PhoneStreamClient {
         } catch (_: Exception) {
         }
 
-        // 3. Android 10+ Scoped Storage fallback: MediaStore.Downloads (still public Downloads/PhoneStream!)
+        // 3. Android 10+ Scoped Storage fallback: MediaStore.Downloads (still public Downloads/X-Share!)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PhoneStream")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/X-Share")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val itemUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw RuntimeException("Could not save to Downloads/PhoneStream. Choose a folder in Settings.")
+                ?: throw RuntimeException("Could not save to Downloads/X-Share. Choose a folder in Settings.")
             val out = context.contentResolver.openOutputStream(itemUri)
                 ?: throw RuntimeException("Could not open Downloads output stream.")
             return DownloadTarget(
                 outputStream = out,
-                displayLabel = "Downloads/PhoneStream",
-                fullPathLabel = "Downloads/PhoneStream/$cleanName",
+                displayLabel = "Downloads/X-Share",
+                fullPathLabel = "Downloads/X-Share/$cleanName",
                 onAbort = {
                     try { context.contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
                 },
@@ -580,7 +580,7 @@ object PhoneStreamClient {
         for ((index, uri) in uris.withIndex()) {
             if (cancel.get()) throw InterruptedException("Cancelled")
             val (fileName, totalBytes) = queryDisplayNameAndSize(context, uri)
-            val boundary = "----PhoneStream${UUID.randomUUID().toString().replace("-", "")}"
+            val boundary = "----X-Share${UUID.randomUUID().toString().replace("-", "")}"
             val url = URL("${baseUrl(host, port)}/api/upload?path=${encode(remoteDir)}")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6000

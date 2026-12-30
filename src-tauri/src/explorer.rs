@@ -119,7 +119,7 @@ impl ExplorerState {
                                         fullname
                                             .split('.')
                                             .next()
-                                            .unwrap_or("PhoneStream Device")
+                                            .unwrap_or("X-Share Device")
                                             .to_string()
                                     });
                                 let platform = info

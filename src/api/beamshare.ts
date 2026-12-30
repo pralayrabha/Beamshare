@@ -272,7 +272,7 @@ export async function getFileServerStatus(): Promise<FileServerStatus> {
       port: 8080,
       pin: "",
       root_path: "/storage/emulated/0",
-      service_type: "_phonestream._tcp.local.",
+      service_type: "_xshare._tcp.local.",
       client_connected: false,
       all_files_access: true,
     };
@@ -317,7 +317,7 @@ export async function startFileServer(opts?: {
       port: opts?.port || 8080,
       pin: opts?.pin || "482910",
       root_path: opts?.rootPath || "/storage/emulated/0",
-      service_type: "_phonestream._tcp.local.",
+      service_type: "_xshare._tcp.local.",
       client_connected: false,
       all_files_access: true,
     };

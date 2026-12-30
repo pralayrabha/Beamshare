@@ -72,6 +72,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -418,17 +419,18 @@ private fun PhoneStreamRoot(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Box(
+                    Image(
+                        painter = painterResource(id = R.drawable.xshare_logo),
+                        contentDescription = "X-Share logo",
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(40.dp)
-                            .background(Color(0xFF2563EB), RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Wifi, contentDescription = null, tint = Color.White)
-                    }
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                    )
                     Column {
-                        Text("PhoneStream", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("Offline Explorer & Stream", fontSize = 12.sp, color = Color(0xFF64748B))
+                        Text("X-Share", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Text("Offline Explorer & Stream", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
@@ -562,7 +564,7 @@ private fun PhoneStreamRoot(
                     title = {
                         Text(
                             text = when (currentPage) {
-                                AppPage.HOME -> "PhoneStream"
+                                AppPage.HOME -> "X-Share"
                                 AppPage.SHARE -> "Share Device"
                                 AppPage.BROWSE -> "Stream Device"
                                 AppPage.PC_DIRECT -> "PC Direct Transfer"
@@ -923,12 +925,28 @@ private fun HomeScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("PhoneStream", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "Offline wireless file explorer & streaming over local Wi-Fi or hotspot.",
-            fontSize = 13.sp,
-            color = Color(0xFF64748B)
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.xshare_logo),
+                contentDescription = "X-Share logo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+            )
+            Column {
+                Text("X-Share", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Offline wireless file explorer & streaming over local Wi-Fi or hotspot.",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
 
         Card(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF2563EB)),
@@ -1183,7 +1201,7 @@ private fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             onUpdateDownloadDir("")
-                            Toast.makeText(context, "Reset to Downloads/PhoneStream", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Reset to Downloads/X-Share", Toast.LENGTH_SHORT).show()
                         },
                         shape = RoundedCornerShape(999.dp)
                     ) {
@@ -1444,7 +1462,7 @@ private fun SharePhoneScreen(
                         }
                     }
                     Text(
-                        "mDNS: _phonestream._tcp.local. • PIN changes automatically after every connection.",
+                        "mDNS: _xshare._tcp.local. • PIN changes automatically after every connection.",
                         fontSize = 12.sp,
                         color = Color(0xFF64748B)
                     )
@@ -1968,12 +1986,12 @@ private fun BrowseAndStreamScreen(
                             val baseDir = if (directRootPath != null) {
                                 File(directRootPath)
                             } else {
-                                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "PhoneStream").also {
+                                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "X-Share").also {
                                     if (!it.exists() && !it.mkdirs()) {
-                                        throw RuntimeException("Cannot create Downloads/PhoneStream. Choose a folder in Move picker.")
+                                        throw RuntimeException("Cannot create Downloads/X-Share. Choose a folder in Move picker.")
                                     }
                                     if (!it.canWrite()) {
-                                        throw RuntimeException("Cannot write to Downloads/PhoneStream. Choose a folder in Move picker.")
+                                        throw RuntimeException("Cannot write to Downloads/X-Share. Choose a folder in Move picker.")
                                     }
                                 }
                             }
@@ -2174,7 +2192,7 @@ private fun BrowseAndStreamScreen(
                                     }
                                 }
                                 Text(
-                                    if (discovered.isEmpty()) "Scanning for _phonestream._tcp.local. devices…"
+                                    if (discovered.isEmpty()) "Scanning for _xshare._tcp.local. devices…"
                                     else "${discovered.size} nearby device${if (discovered.size == 1) "" else "s"} ready",
                                     fontSize = 12.sp,
                                     fontWeight = if (discovered.isEmpty()) FontWeight.Normal else FontWeight.Bold,
@@ -2809,7 +2827,7 @@ private fun BrowseAndStreamScreen(
                         }
                     } else if (lms.treeUri.isBlank()) {
                         Text(
-                            "Tap Browse… to pick any folder on this phone, or tap Move Here to save into public Downloads/PhoneStream.",
+                            "Tap Browse… to pick any folder on this phone, or tap Move Here to save into public Downloads/X-Share.",
                             fontSize = 12.sp,
                             color = Color(0xFF64748B)
                         )

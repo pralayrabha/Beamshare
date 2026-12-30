@@ -289,7 +289,7 @@ async fn move_copy_and_connection_tracking_work() {
             "file_name": "photo.jpg",
             "size": 8,
             "client_name": "Test-PC",
-            "detail": "Saved to Downloads/PhoneStream"
+            "detail": "Saved to Downloads/X-Share"
         }))
         .send()
         .await
@@ -299,7 +299,7 @@ async fn move_copy_and_connection_tracking_work() {
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].action, "download");
     assert_eq!(drained[0].peer_name, "Test-PC");
-    assert_eq!(drained[0].detail, "Saved to Downloads/PhoneStream");
+    assert_eq!(drained[0].detail, "Saved to Downloads/X-Share");
 
     // Explicit disconnect clears connected flag AND auto-rotates 6-digit PIN
     let r = client

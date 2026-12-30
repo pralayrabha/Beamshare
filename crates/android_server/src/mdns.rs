@@ -73,7 +73,7 @@ pub fn current_platform() -> &'static str {
     }
 }
 
-/// Broadcasts `_phonestream._tcp.local.` via mDNS/DNS-SD so clients discover this device automatically.
+/// Broadcasts `_xshare._tcp.local.` via mDNS/DNS-SD so clients discover this device automatically.
 pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
     let daemon = match ServiceDaemon::new() {
         Ok(d) => d,

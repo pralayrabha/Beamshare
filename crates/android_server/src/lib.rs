@@ -98,7 +98,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
     let thread = std::thread::Builder::new()
-        .name("phonestream-server".into())
+        .name("xshare-server".into())
         .spawn(move || {
             rt.block_on(async move {
                 let listener = match TcpListener::bind(bind_addr).await {
@@ -109,7 +109,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
                     }
                 };
                 let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                info!("PhoneStream server listening on 0.0.0.0:{bound_port}");
+                info!("X-Share server listening on 0.0.0.0:{bound_port}");
                 let _ = ready_tx.send(Ok(bound_port));
 
                 let serve_res = axum::serve(TunedListener(listener), router)

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PhoneStream"
+rootProject.name = "X-Share"
 include(":app")

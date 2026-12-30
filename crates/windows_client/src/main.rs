@@ -60,10 +60,17 @@ fn default_download_dir() -> PathBuf {
     dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("PhoneStream")
+        .join("X-Share")
 }
 
 fn settings_file_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("X-Share")
+        .join("settings.json")
+}
+
+fn legacy_settings_file_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("PhoneStream")
@@ -72,6 +79,7 @@ fn settings_file_path() -> PathBuf {
 
 fn load_settings() -> AppSettings {
     std::fs::read_to_string(settings_file_path())
+        .or_else(|_| std::fs::read_to_string(legacy_settings_file_path()))
         .ok()
         .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
         .filter(|s| !s.download_dir.trim().is_empty())
@@ -115,12 +123,20 @@ struct HistoryEntry {
 fn history_file_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
+        .join("X-Share")
+        .join("history.json")
+}
+
+fn legacy_history_file_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
         .join("PhoneStream")
         .join("history.json")
 }
 
 fn load_history() -> Vec<HistoryEntry> {
     std::fs::read_to_string(history_file_path())
+        .or_else(|_| std::fs::read_to_string(legacy_history_file_path()))
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<HistoryEntry>>(&raw).ok())
         .unwrap_or_default()
@@ -253,7 +269,7 @@ fn classify_entry(entry: &FileEntry) -> FileVisual {
     }
 }
 
-/// Paints crisp Material-style vector icons so desktop cards match Android PhoneStream
+/// Paints crisp Material-style vector icons so desktop cards match Android X-Share
 /// and never fall back to missing-glyph boxes or hollow outlines.
 fn draw_entry_icon(painter: &egui::Painter, center: egui::Pos2, size: f32, kind: EntryKind, fg: Color32) {
     let s = size;
@@ -630,16 +646,83 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, pulse: bool) {
     painter.circle_filled(center, 4.0, color);
 }
 
-/// Draws a compact brand icon tile in PhoneStream's sapphire-to-cyan identity.
-fn paint_brand_tile(ui: &mut egui::Ui, size: f32) {
+const XSHARE_ICON_PNG: &[u8] = include_bytes!("../assets/xshare_icon_256.png");
+const XSHARE_LOGO_PNG: &[u8] = include_bytes!("../assets/xshare_logo_128.png");
+
+fn decode_rgba_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in raw.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in raw.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &v in raw {
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let (width, height, rgba) = decode_rgba_png(XSHARE_ICON_PNG)?;
+    Some(egui::IconData { rgba, width, height })
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let (w, h, rgba) = decode_rgba_png(XSHARE_LOGO_PNG)?;
+    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    Some(ctx.load_texture("xshare_logo", img, egui::TextureOptions::LINEAR))
+}
+
+/// Renders the X-Share brand logo (with a subtle border so the white tile pops on both light and dark UIs).
+fn render_brand_logo(ui: &mut egui::Ui, logo: Option<&egui::TextureHandle>, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same((size * 0.28) as u8), Color32::from_rgb(37, 99, 235));
-    let c = rect.center();
-    let s = size * 0.34;
-    painter.circle_stroke(c, s, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(125, 211, 252, 220)));
-    painter.circle_stroke(c, s * 0.55, Stroke::new(1.8_f32, Color32::WHITE));
-    painter.circle_filled(c, s * 0.2, Color32::WHITE);
+    let radius = egui::CornerRadius::same((size * 0.24).round().clamp(4.0, 20.0) as u8);
+    if let Some(tex) = logo {
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let border_alpha = if ui.visuals().dark_mode { 48 } else { 26 };
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(15, 23, 42, border_alpha)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_filled(rect, radius, Color32::WHITE);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// Paints an AirDrop-inspired ambient radar (3 expanding waves + rotating scan arc + glowing core).
@@ -1020,11 +1103,12 @@ enum AppMsg {
     Deleted(String),
 }
 
-struct PhoneStreamApp {
+struct XShareApp {
     rt: Runtime,
     discovery: DiscoveryHandle,
     tx: Sender<AppMsg>,
     rx: Receiver<AppMsg>,
+    logo_tex: Option<egui::TextureHandle>,
 
     view: ActiveView,
     menu_open: bool,
@@ -1080,11 +1164,12 @@ struct PhoneStreamApp {
     share_error: Option<String>,
 }
 
-impl PhoneStreamApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+impl XShareApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let rt = Runtime::new().expect("Failed to initialize Tokio runtime");
         let discovery = DiscoveryHandle::start();
         let (tx, rx) = mpsc::channel();
+        let logo_tex = load_logo_texture(&cc.egui_ctx);
         let settings = load_settings();
         let default_root = dirs::download_dir()
             .or_else(dirs::home_dir)
@@ -1099,6 +1184,7 @@ impl PhoneStreamApp {
             discovery,
             tx,
             rx,
+            logo_tex,
             view: ActiveView::Home,
             menu_open: false,
             view_grid: true,
@@ -1911,7 +1997,7 @@ impl PhoneStreamApp {
                 self.share_ip = detect_local_ipv4()
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "0.0.0.0".to_string());
-                self.status_note = Some("PhoneStream server started.".to_string());
+                self.status_note = Some("X-Share server started.".to_string());
             }
             Err(e) => {
                 self.share_error = Some(e.to_string());
@@ -1937,11 +2023,11 @@ impl PhoneStreamApp {
                 self.menu_open = !self.menu_open;
             }
             ui.add_space(6.0);
-            paint_brand_tile(ui, 30.0);
+            render_brand_logo(ui, self.logo_tex.as_ref(), 30.0);
             ui.add_space(4.0);
             if ui
                 .add(
-                    egui::Label::new(RichText::new("PhoneStream").size(19.0).strong())
+                    egui::Label::new(RichText::new("X-Share").size(19.0).strong())
                         .sense(egui::Sense::click()),
                 )
                 .clicked()
@@ -1993,16 +2079,16 @@ impl PhoneStreamApp {
             .stroke(Stroke::new(1.0_f32, card_border(dark)))
             .inner_margin(egui::Margin::symmetric(14, 14));
 
-        egui::SidePanel::left("phonestream_menu")
+        egui::SidePanel::left("xshare_menu")
             .resizable(false)
             .exact_width(248.0)
             .frame(drawer_frame)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    paint_brand_tile(ui, 32.0);
+                    render_brand_logo(ui, self.logo_tex.as_ref(), 34.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("PhoneStream").size(16.0).strong());
+                        ui.label(RichText::new("X-Share").size(16.0).strong());
                         ui.label(RichText::new("Offline Explorer").size(11.0).color(muted_text(dark)));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2162,8 +2248,10 @@ impl PhoneStreamApp {
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
+            render_brand_logo(ui, self.logo_tex.as_ref(), 52.0);
+            ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("Welcome to PhoneStream").size(26.0).strong());
+                ui.label(RichText::new("Welcome to X-Share").size(26.0).strong());
                 ui.label(
                     RichText::new("Offline wireless file explorer & live media streaming over Wi-Fi or hotspot.")
                         .size(13.5)
@@ -2530,7 +2618,7 @@ impl PhoneStreamApp {
                     ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
                     ui.label(
                         RichText::new(if phones.is_empty() {
-                            "Scanning for devices running PhoneStream or Beamshare File Access…".to_string()
+                            "Scanning for devices running X-Share or Beamshare File Access…".to_string()
                         } else {
                             format!(
                                 "{} device{} found nearby — click a device on the radar or list.",
@@ -3418,7 +3506,7 @@ impl PhoneStreamApp {
                             .color(Color32::from_rgb(5, 150, 105)),
                     );
                     ui.add_space(6.0);
-                    ui.label("PhoneStream does not collect personal information, files, file names, usage analytics, crash logs, tracking identifiers, or telemetry.");
+                    ui.label("X-Share does not collect personal information, files, file names, usage analytics, crash logs, tracking identifiers, or telemetry.");
                     ui.add_space(10.0);
                     ui.label(RichText::new("100% Offline Local Transfers").strong());
                     ui.label("All traffic goes directly between your devices over local Wi-Fi or hotspot with no cloud storage or third-party servers.");
@@ -3925,7 +4013,7 @@ impl PhoneStreamApp {
     }
 }
 
-impl eframe::App for PhoneStreamApp {
+impl eframe::App for XShareApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let dark = resolve_dark_mode(ctx, self.settings.theme);
         if self.applied_dark != Some(dark) {
@@ -4068,17 +4156,21 @@ fn format_ts(ts: u64) -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("X-Share")
+        .with_inner_size([1040.0, 700.0])
+        .with_min_inner_size([680.0, 480.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PhoneStream")
-            .with_inner_size([1040.0, 700.0])
-            .with_min_inner_size([680.0, 480.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
-        "PhoneStream",
+        "X-Share",
         options,
-        Box::new(|cc| Ok(Box::new(PhoneStreamApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(XShareApp::new(cc)))),
     )
 }

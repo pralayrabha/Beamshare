@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -29,11 +30,11 @@ data class ServerStatus(
 )
 
 /**
- * Foreground Service keeping the Rust Tokio/Axum HTTP + mDNS PhoneStream server alive reliably.
+ * Foreground Service keeping the Rust Tokio/Axum HTTP + mDNS X-Share server alive reliably.
  */
 class FileServerService : Service() {
     companion object {
-        const val CHANNEL_ID = "phonestream_server"
+        const val CHANNEL_ID = "xshare_server"
         const val NOTIFICATION_ID = 4780
         const val ACTION_START = "app.beamshare.explorer.START"
         const val ACTION_STOP = "app.beamshare.explorer.STOP"
@@ -185,7 +186,7 @@ class FileServerService : Service() {
         try {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (multicastLock == null) {
-                multicastLock = wifi?.createMulticastLock("phonestream-mdns")?.apply {
+                multicastLock = wifi?.createMulticastLock("xshare-mdns")?.apply {
                     setReferenceCounted(false)
                 }
             }
@@ -208,10 +209,10 @@ class FileServerService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "PhoneStream",
+                "X-Share",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows PhoneStream server status while file sharing is active"
+                description = "Shows X-Share server status while file sharing is active"
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
@@ -235,9 +236,11 @@ class FileServerService : Service() {
         } else {
             "$ip:$port  •  PIN: $pin"
         }
+        val largeIcon = BitmapFactory.decodeResource(resources, R.drawable.xshare_logo)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("PhoneStream Running")
+            .setSmallIcon(R.drawable.ic_stat_xshare)
+            .setLargeIcon(largeIcon)
+            .setContentTitle("X-Share Running")
             .setContentText(contentText)
             .setOngoing(true)
             .setContentIntent(openIntent)

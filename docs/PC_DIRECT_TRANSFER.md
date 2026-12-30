@@ -1,8 +1,8 @@
-# PC Direct Transfer (PhoneStream Android → Windows File Explorer)
+# PC Direct Transfer (X-Share Android → Windows File Explorer)
 
-**PC Direct Transfer** lets Android users send selected files directly to a Windows 10/11 PC using Windows File Explorer (or any modern browser) **without installing PhoneStream or any client software on Windows**.
+**PC Direct Transfer** lets Android users send selected files directly to a Windows 10/11 PC using Windows File Explorer (or any modern browser) **without installing X-Share or any client software on Windows**.
 
-It lives inside the **3-bar menu** of the PhoneStream Android app and reuses the existing Rust native library (`libandroid_server.so`).
+It lives inside the **3-bar menu** of the X-Share Android app and reuses the existing Rust native library (`libandroid_server.so`).
 
 ---
 

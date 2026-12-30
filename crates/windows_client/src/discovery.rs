@@ -20,7 +20,7 @@ impl DiscoveredPhone {
     }
 }
 
-/// Continuously browses `_phonestream._tcp.local.` in the background via `mdns-sd`.
+/// Continuously browses `_xshare._tcp.local.` in the background via `mdns-sd`.
 pub struct DiscoveryHandle {
     devices: Arc<Mutex<HashMap<String, DiscoveredPhone>>>,
     daemon: Option<ServiceDaemon>,

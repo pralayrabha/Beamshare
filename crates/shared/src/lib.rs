@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// mDNS / DNS-SD service type broadcast by the Android server and discovered by the Windows client.
-pub const SERVICE_TYPE: &str = "_phonestream._tcp.local.";
+pub const SERVICE_TYPE: &str = "_xshare._tcp.local.";
 
 /// Default HTTP port for the local-network file explorer server.
 pub const DEFAULT_PORT: u16 = 8080;

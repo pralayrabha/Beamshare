@@ -38,7 +38,7 @@ export function PrivacyPolicyScreen({ onBack }: { onBack: () => void }) {
               Privacy &amp; Policy
             </h2>
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              Effective for Beamshare and PhoneStream (Windows, Linux, and Android).
+              Effective for Beamshare and X-Share (Windows, Linux, and Android).
             </p>
           </div>
         </div>
@@ -64,7 +64,7 @@ export function PrivacyPolicyScreen({ onBack }: { onBack: () => void }) {
               Security &amp; Consent
             </div>
             <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Send/Receive transfers use direct TLS 1.3 encryption, SHA-256 integrity checks, and require explicit receiver approval before any file starts transferring. File Access/PhoneStream uses a random 6-digit PIN and stream token over local HTTP — use it only on trusted Wi-Fi or your personal hotspot. Connection details are hidden after devices connect.
+              Send/Receive transfers use direct TLS 1.3 encryption, SHA-256 integrity checks, and require explicit receiver approval before any file starts transferring. File Access/X-Share uses a random 6-digit PIN and stream token over local HTTP — use it only on trusted Wi-Fi or your personal hotspot. Connection details are hidden after devices connect.
             </p>
           </div>
 

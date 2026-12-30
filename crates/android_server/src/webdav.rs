@@ -34,7 +34,7 @@ pub const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 60; // 30 minutes
 const POOL_SLOTS_PER_STREAM: usize = 4; // 4–16 MiB bounded RAM per active stream
-const REALM: &str = "PhoneStream PC Direct";
+const REALM: &str = "X-Share PC Direct";
 
 /// RFC 3986 path-segment encode set (keeps unreserved chars literal for clean WebDAV hrefs).
 const PATH_SEG_ENCODE: &AsciiSet = &CONTROLS
@@ -544,7 +544,7 @@ fn unauthorized_response(nonce: &str) -> Response<Body> {
         .status(StatusCode::UNAUTHORIZED)
         .header(header::WWW_AUTHENTICATE, digest)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from("Authentication required for PhoneStream PC Direct Transfer."))
+        .body(Body::from("Authentication required for X-Share PC Direct Transfer."))
         .unwrap()
 }
 
@@ -566,7 +566,7 @@ fn handle_propfind(state: &WebDavState, rel_path: &str, headers: &HeaderMap) -> 
               <D:href>/</D:href>\
               <D:propstat>\
                 <D:prop>\
-                  <D:displayname>PhoneStream Share</D:displayname>\
+                  <D:displayname>X-Share Share</D:displayname>\
                   <D:resourcetype><D:collection/></D:resourcetype>\
                   <D:getlastmodified>{now_rfc}</D:getlastmodified>\
                   <D:supportedlock/>\
@@ -676,7 +676,7 @@ fn handle_browser_index(state: &WebDavState) -> Response<Body> {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PhoneStream PC Direct Transfer</title>
+<title>X-Share PC Direct Transfer</title>
 <style>
   :root {{ color-scheme: light dark; font-family: "Segoe UI", system-ui, sans-serif; }}
   body {{ margin: 0; background: #f4f7fc; color: #0f172a; padding: 24px; }}
@@ -702,7 +702,7 @@ fn handle_browser_index(state: &WebDavState) -> Response<Body> {
 <div class="wrap">
   <div class="card">
     <span class="badge">Read-Only Local Share · Browser Fallback</span>
-    <h1>PhoneStream PC Direct Transfer</h1>
+    <h1>X-Share PC Direct Transfer</h1>
     <div class="sub">{count} file(s) · {total_str} total · Resumable byte-range streaming enabled</div>
     <div style="margin-top:16px">{rows}</div>
   </div>

@@ -79,8 +79,9 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
         .collect();
     f1.write_all(&payload).unwrap();
 
+    let p2_bytes = b"hello xshare webdav";
     let p2 = dir.path().join("notes & info.txt");
-    std::fs::write(&p2, b"hello phonestream webdav").unwrap();
+    std::fs::write(&p2, p2_bytes).unwrap();
 
     let srv = start_direct_server(
         DirectTransferConfig {
@@ -103,7 +104,7 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
                     id: "f2".into(),
                     name: "notes & info.txt".into(),
                     uri: p2.display().to_string(),
-                    size: 24,
+                    size: p2_bytes.len() as u64,
                     mime_type: "text/plain".into(),
                     modified_unix: 1_700_000_010,
                 },
@@ -189,7 +190,7 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
         .unwrap();
     assert_eq!(idx.status(), 200);
     let html = idx.text().await.unwrap();
-    assert!(html.contains("PhoneStream PC Direct Transfer"));
+    assert!(html.contains("X-Share PC Direct Transfer"));
     assert!(html.contains("holiday%20video.mp4"));
 
     // 7. Traversal attempt rejected
@@ -256,14 +257,14 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
         .await
         .unwrap();
     assert_eq!(full2.status(), 200);
-    assert_eq!(full2.text().await.unwrap(), "hello phonestream webdav");
+    assert_eq!(full2.text().await.unwrap(), "hello xshare webdav");
 
     // Allow Drop guard on StreamGuard to run
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     let st = srv.state.snapshot(true);
     assert!(st.completed);
     assert_eq!(st.completed_files, 2);
-    assert!(st.bytes_transferred >= payload.len() as u64 + 24);
+    assert!(st.bytes_transferred >= payload.len() as u64 + p2_bytes.len() as u64);
     assert_eq!(st.active_client_ip, "127.0.0.1");
 
     // 11. Public bind IP refused

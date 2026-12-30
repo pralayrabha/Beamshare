@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
@@ -72,7 +73,7 @@ data class PcDirectState(
  */
 class PcDirectService : Service() {
     companion object {
-        const val CHANNEL_ID = "phonestream_pc_direct"
+        const val CHANNEL_ID = "xshare_pc_direct"
         const val NOTIFICATION_ID = 4785
         const val ACTION_START = "app.beamshare.explorer.PC_DIRECT_START"
         const val ACTION_STOP = "app.beamshare.explorer.PC_DIRECT_STOP"
@@ -375,7 +376,7 @@ class PcDirectService : Service() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (wakeLock == null) {
-                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phonestream:pc_direct_wake")
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xshare:pc_direct_wake")
             }
             wakeLock?.acquire(2 * 60 * 60 * 1000L) // Max 2 hours safety cap
         } catch (_: Throwable) {
@@ -389,7 +390,7 @@ class PcDirectService : Service() {
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
             if (wifiLock == null) {
-                wifiLock = wm?.createWifiLock(lockMode, "phonestream:pc_direct_wifi")?.apply {
+                wifiLock = wm?.createWifiLock(lockMode, "xshare:pc_direct_wifi")?.apply {
                     setReferenceCounted(false)
                 }
             }
@@ -451,7 +452,7 @@ class PcDirectService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "PC Direct Transfer",
+                "X-Share PC Direct Transfer",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Keeps PC Direct Transfer active while sending files to Windows Explorer"
@@ -477,8 +478,10 @@ class PcDirectService : Service() {
             Intent(this, PcDirectService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val largeIcon = BitmapFactory.decodeResource(resources, R.drawable.xshare_logo)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_stat_xshare)
+            .setLargeIcon(largeIcon)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)
