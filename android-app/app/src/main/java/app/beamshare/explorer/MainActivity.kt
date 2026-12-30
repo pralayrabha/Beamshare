@@ -1695,6 +1695,7 @@ private fun BrowseAndStreamScreen(
     var host by remember { mutableStateOf("") }
     var portStr by remember { mutableStateOf("8080") }
     var pin by remember { mutableStateOf("") }
+    var manualMode by remember { mutableStateOf(false) }
 
     var connected by remember { mutableStateOf(false) }
     var connectedLabel by remember { mutableStateOf("") }
@@ -1844,8 +1845,8 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    DisposableEffect(connected) {
-        if (!connected) {
+    DisposableEffect(connected, manualMode) {
+        if (!connected && !manualMode) {
             val stop = PhoneStreamClient.startDiscovery(context) { list ->
                 discovered = list
             }
@@ -2215,218 +2216,270 @@ private fun BrowseAndStreamScreen(
             Text("Connect to PC or Android", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text("Browse, preview, move, download, upload, and stream live media over Wi-Fi or hotspot.", fontSize = 13.sp, color = Color(0xFF64748B))
 
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(24.dp),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+            var showHotspotReminder by remember { mutableStateOf(false) }
+            if (showHotspotReminder) {
+                HotspotReminderDialog(
+                    onDismiss = { showHotspotReminder = false },
+                    onOpenSettings = { HotspotController.openHotspotSettings(context) },
+                    onContinue = { showHotspotReminder = false }
+                )
+            }
+
+            if (!manualMode) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(24.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    AnimatedContent(
-                        targetState = busy,
-                        transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
-                        label = "radar_or_wave"
-                    ) { isConnecting ->
-                        if (isConnecting) {
-                            ConnectionWaveBridge(
-                                receiverLabel = connectedLabel.ifBlank { host.ifBlank { "Host" } },
-                                receiverPlatform = connectedPlatform,
-                                statusLabel = "Connecting…"
-                            )
-                        } else {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                RadarField(accent = Color(0xFF2563EB), size = 148.dp, active = true) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(56.dp)
-                                            .background(Color(0xFF2563EB), CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Rounded.Radar, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
-                                    }
-                                }
-                                Text(
-                                    if (discovered.isEmpty()) "Scanning for _xshare._tcp.local. devices…"
-                                    else "${discovered.size} nearby device${if (discovered.size == 1) "" else "s"} ready",
-                                    fontSize = 12.sp,
-                                    fontWeight = if (discovered.isEmpty()) FontWeight.Normal else FontWeight.Bold,
-                                    color = if (discovered.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AnimatedContent(
+                            targetState = busy,
+                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
+                            label = "radar_or_wave"
+                        ) { isConnecting ->
+                            if (isConnecting) {
+                                ConnectionWaveBridge(
+                                    receiverLabel = connectedLabel.ifBlank { host.ifBlank { "Host" } },
+                                    receiverPlatform = connectedPlatform,
+                                    statusLabel = "Connecting…"
                                 )
+                            } else {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    RadarField(accent = Color(0xFF2563EB), size = 148.dp, active = true) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(56.dp)
+                                                .background(Color(0xFF2563EB), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Rounded.Radar, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+                                        }
+                                    }
+                                    Text(
+                                        if (discovered.isEmpty()) "Scanning for _xshare._tcp.local. devices…"
+                                        else "${discovered.size} nearby device${if (discovered.size == 1) "" else "s"} ready",
+                                        fontSize = 12.sp,
+                                        fontWeight = if (discovered.isEmpty()) FontWeight.Normal else FontWeight.Bold,
+                                        color = if (discovered.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    var showHotspotReminder by remember { mutableStateOf(false) }
-                    if (showHotspotReminder) {
-                        HotspotReminderDialog(
-                            onDismiss = { showHotspotReminder = false },
-                            onOpenSettings = { HotspotController.openHotspotSettings(context) },
-                            onContinue = { showHotspotReminder = false }
-                        )
-                    }
-                    AnimatedVisibility(
-                        visible = discovered.isNotEmpty() && !busy,
-                        enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.94f),
-                        exit = fadeOut(tween(160))
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("NEARBY DEVICES (TAP TO CONNECT)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            discovered.forEachIndexed { idx, d ->
-                                val selected = host == d.host && portNum == d.port
-                                val cardScale by animateFloatAsState(
-                                    targetValue = if (selected) 1.03f else 1f,
-                                    animationSpec = spring(stiffness = 320f, dampingRatio = 0.72f),
-                                    label = "dev_scale"
-                                )
-                                val bobY = if (reduceMotion) 0f else (if (idx % 2 == 0) floatClock else -floatClock)
-                                Card(
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                    ),
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .scale(cardScale)
-                                        .border(
-                                            width = if (selected) 2.dp else 1.dp,
-                                            color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
-                                            shape = RoundedCornerShape(16.dp)
-                                        )
-                                        .clickable {
-                                            host = d.host
-                                            portStr = d.port.toString()
-                                            pin = ""
-                                            connectedLabel = d.name
-                                            connectedPlatform = d.platform
-                                            loadDir(d.host, d.port, "", "") {
-                                                sessionId = ""
-                                                connected = true
-                                                scope.launch {
-                                                    streamToken = withContext(Dispatchers.IO) {
-                                                        PhoneStreamClient.getStreamToken(d.host, d.port, "")
+                        AnimatedVisibility(
+                            visible = discovered.isNotEmpty() && !busy,
+                            enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.94f),
+                            exit = fadeOut(tween(160))
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("NEARBY DEVICES (TAP TO CONNECT)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                discovered.forEachIndexed { idx, d ->
+                                    val selected = host == d.host && portNum == d.port
+                                    val cardScale by animateFloatAsState(
+                                        targetValue = if (selected) 1.03f else 1f,
+                                        animationSpec = spring(stiffness = 320f, dampingRatio = 0.72f),
+                                        label = "dev_scale"
+                                    )
+                                    val bobY = if (reduceMotion) 0f else (if (idx % 2 == 0) floatClock else -floatClock)
+                                    Card(
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                        ),
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .scale(cardScale)
+                                            .border(
+                                                width = if (selected) 2.dp else 1.dp,
+                                                color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
+                                                shape = RoundedCornerShape(16.dp)
+                                            )
+                                            .clickable {
+                                                host = d.host
+                                                portStr = d.port.toString()
+                                                pin = ""
+                                                connectedLabel = d.name
+                                                connectedPlatform = d.platform
+                                                loadDir(d.host, d.port, "", "") {
+                                                    sessionId = ""
+                                                    connected = true
+                                                    scope.launch {
+                                                        streamToken = withContext(Dispatchers.IO) {
+                                                            PhoneStreamClient.getStreamToken(d.host, d.port, "")
+                                                        }
                                                     }
-                                                }
-                                                scope.launch {
-                                                    val pingRes = withContext(Dispatchers.IO) {
-                                                        PhoneStreamClient.ping(d.host, d.port, "")
-                                                    }
-                                                    if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
-                                                        sessionId = pingRes.sessionId
+                                                    scope.launch {
+                                                        val pingRes = withContext(Dispatchers.IO) {
+                                                            PhoneStreamClient.ping(d.host, d.port, "")
+                                                        }
+                                                        if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
+                                                            sessionId = pingRes.sessionId
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .graphicsLayer { translationY = bobY }
-                                                .size(44.dp)
-                                                .background(
-                                                    if (selected) Color(0xFF06B6D4).copy(alpha = 0.22f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                                                    CircleShape
-                                                )
-                                                .border(
-                                                    width = if (selected) 2.dp else 0.dp,
-                                                    color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
-                                                    shape = CircleShape
-                                                ),
-                                            contentAlignment = Alignment.Center
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                                         ) {
-                                            Icon(deviceIcon(d.platform), contentDescription = null, tint = Color(0xFF2563EB))
-                                        }
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text("${d.host}:${d.port} • Tap to connect", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        if (selected) {
-                                            PulsingStatusDot(color = Color(0xFF06B6D4), active = true, size = 12.dp)
+                                            Box(
+                                                modifier = Modifier
+                                                    .graphicsLayer { translationY = bobY }
+                                                    .size(44.dp)
+                                                    .background(
+                                                        if (selected) Color(0xFF06B6D4).copy(alpha = 0.22f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                                        CircleShape
+                                                    )
+                                                    .border(
+                                                        width = if (selected) 2.dp else 0.dp,
+                                                        color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
+                                                        shape = CircleShape
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(deviceIcon(d.platform), contentDescription = null, tint = Color(0xFF2563EB))
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("${d.host}:${d.port} • Tap to connect", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                            if (selected) {
+                                                PulsingStatusDot(color = Color(0xFF06B6D4), active = true, size = 12.dp)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+
+                        OutlinedButton(
+                            onClick = {
+                                if (!HotspotController.isHotspotEnabled(context)) {
+                                    showHotspotReminder = true
+                                } else {
+                                    Toast.makeText(context, "Mobile Hotspot is ON", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Use Hotspot", fontSize = 12.sp)
+                        }
                     }
-                    OutlinedButton(
+                }
+
+                errorMsg?.let { Text(it, color = Color(0xFFDC2626), fontSize = 13.sp) }
+
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    TextButton(
                         onClick = {
-                            if (!HotspotController.isHotspotEnabled(context)) {
-                                showHotspotReminder = true
-                            } else {
-                                Toast.makeText(context, "Mobile Hotspot is ON", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        shape = RoundedCornerShape(999.dp)
+                            errorMsg = null
+                            manualMode = true
+                        }
                     ) {
-                        Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Use Hotspot", fontSize = 12.sp)
+                        Text(
+                            "Connect manually",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF2563EB)
+                        )
                     }
                 }
-            }
-
-            OutlinedTextField(
-                value = host,
-                onValueChange = { host = it },
-                label = { Text("Device IP Address") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = portStr,
-                onValueChange = { portStr = it },
-                label = { Text("Port") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            errorMsg?.let { Text(it, color = Color(0xFFDC2626), fontSize = 13.sp) }
-
-            Button(
-                enabled = !busy && host.isNotBlank(),
-                onClick = {
-                    val h = host.trim()
-                    val p = portNum
-                    pin = ""
-                    val label = connectedLabel.ifBlank { "Remote Device" }
-                    loadDir(h, p, "", "") {
-                        connectedLabel = label
-                        sessionId = ""
-                        connected = true
-                        scope.launch {
-                            streamToken = withContext(Dispatchers.IO) {
-                                PhoneStreamClient.getStreamToken(h, p, "")
+            } else {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(24.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Connect manually", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            TextButton(
+                                onClick = {
+                                    errorMsg = null
+                                    manualMode = false
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Auto", fontWeight = FontWeight.SemiBold)
                             }
                         }
-                        scope.launch {
-                            val pingRes = withContext(Dispatchers.IO) {
-                                PhoneStreamClient.ping(h, p, "")
+
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = { host = it },
+                            label = { Text("Device IP Address") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = portStr,
+                            onValueChange = { portStr = it },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        errorMsg?.let { Text(it, color = Color(0xFFDC2626), fontSize = 13.sp) }
+
+                        Button(
+                            enabled = !busy && host.isNotBlank(),
+                            onClick = {
+                                val h = host.trim()
+                                val p = portNum
+                                pin = ""
+                                val label = connectedLabel.ifBlank { "Remote Device" }
+                                loadDir(h, p, "", "") {
+                                    connectedLabel = label
+                                    sessionId = ""
+                                    connected = true
+                                    scope.launch {
+                                        streamToken = withContext(Dispatchers.IO) {
+                                            PhoneStreamClient.getStreamToken(h, p, "")
+                                        }
+                                    }
+                                    scope.launch {
+                                        val pingRes = withContext(Dispatchers.IO) {
+                                            PhoneStreamClient.ping(h, p, "")
+                                        }
+                                        if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
+                                            sessionId = pingRes.sessionId
+                                        }
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.fillMaxWidth().height(50.dp)
+                        ) {
+                            if (busy) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
                             }
-                            if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
-                                sessionId = pingRes.sessionId
-                            }
+                            Text("Connect", fontWeight = FontWeight.Bold)
                         }
                     }
-                },
-                shape = RoundedCornerShape(999.dp),
-                modifier = Modifier.fillMaxWidth().height(50.dp)
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
                 }
-                Text("Connect", fontWeight = FontWeight.Bold)
             }
         }
     } else {

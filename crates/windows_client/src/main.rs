@@ -1120,6 +1120,7 @@ struct XShareApp {
     // Client / Browse & Stream state
     host_input: String,
     port_input: String,
+    manual_mode: bool,
     client: Option<ApiClient>,
     stream_token: String,
     session_id: Option<String>,
@@ -1191,6 +1192,7 @@ impl XShareApp {
             own_name,
             host_input: String::new(),
             port_input: DEFAULT_PORT.to_string(),
+            manual_mode: false,
             client: None,
             stream_token: String::new(),
             session_id: None,
@@ -2618,110 +2620,144 @@ impl XShareApp {
         );
         ui.add_space(12.0);
 
-        modern_card(dark, None).show(ui, |ui| {
-            if self.busy {
-                let target_name = if self.connected_name.is_empty() {
-                    if self.host_input.is_empty() { "Host" } else { self.host_input.as_str() }
+        if !self.manual_mode {
+            modern_card(dark, None).show(ui, |ui| {
+                if self.busy {
+                    let target_name = if self.connected_name.is_empty() {
+                        if self.host_input.is_empty() { "Host" } else { self.host_input.as_str() }
+                    } else {
+                        self.connected_name.as_str()
+                    };
+                    paint_connection_wave(ui, target_name, &self.connected_platform, dark);
                 } else {
-                    self.connected_name.as_str()
-                };
-                paint_connection_wave(ui, target_name, &self.connected_platform, dark);
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
-                    ui.label(
-                        RichText::new(if phones.is_empty() {
-                            "Scanning for devices running X-Share or Beamshare File Access…".to_string()
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
+                        ui.label(
+                            RichText::new(if phones.is_empty() {
+                                "Scanning for devices running X-Share or Beamshare File Access…".to_string()
+                            } else {
+                                format!(
+                                    "{} device{} found nearby — click a device on the radar or list.",
+                                    phones.len(),
+                                    if phones.len() == 1 { "" } else { "s" }
+                                )
+                            })
+                            .color(if phones.is_empty() { muted } else { Color32::from_rgb(16, 185, 129) }),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    if let Some(idx) = paint_radar_orbit_stage(ui, &phones, &self.host_input, &self.port_input, dark) {
+                        if let Some(p) = phones.get(idx) {
+                            let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                            self.connect(Some(target));
+                        }
+                    }
+                }
+
+                if !phones.is_empty() && !self.busy {
+                    ui.add_space(8.0);
+                    let mut connect_target: Option<(String, u16, String, String)> = None;
+                    for p in &phones {
+                        let selected =
+                            self.host_input == p.host && self.port_input == p.port.to_string();
+                        let icon = device_icon_emoji(&p.platform);
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{icon}  {}   ({}:{})  •  Click to connect", p.name, p.host, p.port))
+                                .strong()
+                                .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
+                        )
+                        .fill(if selected {
+                            Color32::from_rgb(37, 99, 235)
+                        } else if dark {
+                            Color32::from_rgb(30, 41, 59)
                         } else {
-                            format!(
-                                "{} device{} found nearby — click a device on the radar or list.",
-                                phones.len(),
-                                if phones.len() == 1 { "" } else { "s" }
-                            )
+                            Color32::from_rgb(241, 245, 249)
                         })
-                        .color(if phones.is_empty() { muted } else { Color32::from_rgb(16, 185, 129) }),
-                    );
-                });
-                ui.add_space(4.0);
-                if let Some(idx) = paint_radar_orbit_stage(ui, &phones, &self.host_input, &self.port_input, dark) {
-                    if let Some(p) = phones.get(idx) {
-                        let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if selected {
+                                Color32::from_rgb(6, 182, 212)
+                            } else {
+                                card_border(dark)
+                            },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .min_size(Vec2::new(ui.available_width(), 38.0));
+                        if ui.add(btn).clicked() {
+                            connect_target = Some((p.host.clone(), p.port, p.name.clone(), p.platform.clone()));
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if let Some(target) = connect_target {
                         self.connect(Some(target));
                     }
                 }
-            }
+            });
 
-            if !phones.is_empty() && !self.busy {
-                ui.add_space(8.0);
-                let mut connect_target: Option<(String, u16, String, String)> = None;
-                for p in &phones {
-                    let selected =
-                        self.host_input == p.host && self.port_input == p.port.to_string();
-                    let icon = device_icon_emoji(&p.platform);
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{icon}  {}   ({}:{})  •  Click to connect", p.name, p.host, p.port))
-                            .strong()
-                            .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
-                    )
-                    .fill(if selected {
-                        Color32::from_rgb(37, 99, 235)
-                    } else if dark {
-                        Color32::from_rgb(30, 41, 59)
-                    } else {
-                        Color32::from_rgb(241, 245, 249)
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if selected {
-                            Color32::from_rgb(6, 182, 212)
-                        } else {
-                            card_border(dark)
-                        },
-                    ))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .min_size(Vec2::new(ui.available_width(), 38.0));
-                    if ui.add(btn).clicked() {
-                        connect_target = Some((p.host.clone(), p.port, p.name.clone(), p.platform.clone()));
-                    }
-                    ui.add_space(4.0);
-                }
-                if let Some(target) = connect_target {
-                    self.connect(Some(target));
-                }
-            }
-        });
-
-        ui.add_space(12.0);
-        modern_card(dark, None).show(ui, |ui| {
-            ui.label(RichText::new("Manual Connect").size(15.5).strong());
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("IP:").strong());
-                let ip_resp = ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(190.0));
-                ui.label(RichText::new("Port:").strong());
-                let port_resp = ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(72.0));
-                let enter = (ip_resp.lost_focus() || port_resp.lost_focus())
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let connect_btn = egui::Button::new(
-                    RichText::new(if self.busy { "Connecting…" } else { "Connect" })
-                        .color(Color32::WHITE)
-                        .strong(),
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| {
+                let manual_link = egui::Button::new(
+                    RichText::new("Connect manually")
+                        .size(14.0)
+                        .strong()
+                        .color(Color32::from_rgb(37, 99, 235)),
                 )
-                .fill(Color32::from_rgb(37, 99, 235))
-                .stroke(Stroke::NONE)
-                .corner_radius(egui::CornerRadius::same(99))
-                .min_size(Vec2::new(112.0, 34.0));
-                if (ui.add_enabled(!self.busy, connect_btn).clicked() || enter) && !self.busy {
-                    self.connect(None);
+                .frame(false);
+                if ui.add(manual_link).clicked() {
+                    self.error_banner = None;
+                    self.manual_mode = true;
                 }
             });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Click any discovered device above to connect automatically — no PIN required. Address hides once connected.")
-                    .small()
-                    .color(muted),
-            );
-        });
+        } else {
+            modern_card(dark, None).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Connect manually").size(16.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let auto_btn = egui::Button::new(
+                            RichText::new("Auto")
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::from_rgb(37, 99, 235)),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(37, 99, 235, if dark { 42 } else { 24 }))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(99))
+                        .min_size(Vec2::new(72.0, 30.0));
+                        if ui.add(auto_btn).clicked() {
+                            self.error_banner = None;
+                            self.manual_mode = false;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("IP:").strong());
+                    let ip_resp = ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(190.0));
+                    ui.label(RichText::new("Port:").strong());
+                    let port_resp = ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(72.0));
+                    let enter = (ip_resp.lost_focus() || port_resp.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let connect_btn = egui::Button::new(
+                        RichText::new(if self.busy { "Connecting…" } else { "Connect" })
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(Color32::from_rgb(37, 99, 235))
+                    .stroke(Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(99))
+                    .min_size(Vec2::new(112.0, 34.0));
+                    if (ui.add_enabled(!self.busy, connect_btn).clicked() || enter) && !self.busy {
+                        self.connect(None);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Enter the IP address and port shown on the host device. Address hides once connected.")
+                        .small()
+                        .color(muted),
+                );
+            });
+        }
     }
 
     fn render_explorer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {

@@ -347,6 +347,7 @@ export function AndroidFileAccessScreen({
   const [devices, setDevices] = useState<ExplorerDevice[]>([]);
   const [host, setHost] = useState("");
   const [port, setPort] = useState("8080");
+  const [manualMode, setManualMode] = useState(false);
 
   const [connected, setConnected] = useState(false);
   const [connectedLabel, setConnectedLabel] = useState("");
@@ -423,9 +424,9 @@ export function AndroidFileAccessScreen({
     };
   }, [markTidClosed]);
 
-  // Poll mDNS explorer devices while browsing & disconnected
+  // Poll mDNS explorer devices while browsing, disconnected, and in auto mode
   useEffect(() => {
-    if (tab !== "browse" || connected) return;
+    if (tab !== "browse" || connected || manualMode) return;
     let active = true;
     const poll = async () => {
       try {
@@ -441,7 +442,7 @@ export function AndroidFileAccessScreen({
       active = false;
       window.clearInterval(timer);
     };
-  }, [tab, connected]);
+  }, [tab, connected, manualMode]);
 
   // Load host file server status & poll every 2s so connection status hides address live
   const loadHostStatus = useCallback(async () => {
@@ -960,114 +961,154 @@ export function AndroidFileAccessScreen({
                 </div>
               )}
 
-              {/* Discovered devices */}
-              <div>
-                <div className="mb-2.5 flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Nearby Devices (_xshare._tcp)
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
-                    <Radio className="h-3.5 w-3.5 animate-pulse" />
-                    Scanning…
-                  </span>
-                </div>
-
-                {devices.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center dark:border-slate-700 dark:bg-slate-800/40">
-                    <Wifi className="mb-2 h-5 w-5 text-slate-400" />
-                    <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      No file server detected yet
-                    </p>
-                    <p className="mt-1 max-w-sm text-[11px] text-slate-500 dark:text-slate-400">
-                      Open <strong>Share This Device</strong> (or <strong>X-Share</strong>) on the other device and tap <strong>Start Sharing</strong>. You can also enter the IP manually below.
-                    </p>
-                  </div>
-                ) : (
-                  <div className={`grid gap-2.5 sm:grid-cols-2 ${isAndroid ? "" : "lg:grid-cols-3"}`}>
-                    {devices.map((dev) => {
-                      const selected = host === dev.host && Number(port) === dev.port;
-                      return (
-                        <button
-                          key={`${dev.host}:${dev.port}`}
-                          type="button"
-                          onClick={() => {
-                            setHost(dev.host);
-                            setPort(String(dev.port));
-                            handleConnect(undefined, dev.host, dev.port, dev.name, dev.platform);
-                          }}
-                          className={`flex items-center gap-3 rounded-2xl border p-3.5 text-left transition ${
-                            selected
-                              ? "border-blue-500 bg-blue-50/70 dark:bg-blue-500/15"
-                              : "border-slate-200 bg-slate-50 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800/70"
-                          }`}
-                        >
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-blue-600 shadow-xs dark:bg-slate-900 dark:text-blue-400">
-                            <DeviceKindIcon platform={dev.platform} />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
-                              {dev.name}
-                            </p>
-                            <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                              {dev.host}:{dev.port}
-                            </p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Manual IP form */}
-              <form onSubmit={handleConnect} className="space-y-3 border-t border-slate-100 pt-4 dark:border-slate-800">
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div className="sm:col-span-2">
-                    <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                      Device IP Address
-                    </label>
-                    <input
-                      type="text"
-                      value={host}
-                      onChange={(e) => setHost(e.target.value)}
-                      placeholder="e.g. 192.168.43.1"
-                      className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                    />
-                  </div>
+              {!manualMode ? (
+                <>
+                  {/* Discovered devices */}
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                      Port
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={65535}
-                      value={port}
-                      onChange={(e) => setPort(e.target.value)}
-                      className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                    />
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                        Nearby Devices (_xshare._tcp)
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                        <Radio className="h-3.5 w-3.5 animate-pulse" />
+                        Scanning…
+                      </span>
+                    </div>
+
+                    {devices.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-6 text-center dark:border-slate-700 dark:bg-slate-800/40">
+                        <Wifi className="mb-2 h-5 w-5 text-slate-400" />
+                        <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          No file server detected yet
+                        </p>
+                        <p className="mt-1 max-w-sm text-[11px] text-slate-500 dark:text-slate-400">
+                          Open <strong>Share This Device</strong> (or <strong>X-Share</strong>) on the other device and tap <strong>Start Sharing</strong>.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className={`grid gap-2.5 sm:grid-cols-2 ${isAndroid ? "" : "lg:grid-cols-3"}`}>
+                        {devices.map((dev) => {
+                          const selected = host === dev.host && Number(port) === dev.port;
+                          return (
+                            <button
+                              key={`${dev.host}:${dev.port}`}
+                              type="button"
+                              onClick={() => {
+                                setHost(dev.host);
+                                setPort(String(dev.port));
+                                handleConnect(undefined, dev.host, dev.port, dev.name, dev.platform);
+                              }}
+                              className={`flex items-center gap-3 rounded-2xl border p-3.5 text-left transition ${
+                                selected
+                                  ? "border-blue-500 bg-blue-50/70 dark:bg-blue-500/15"
+                                  : "border-slate-200 bg-slate-50 hover:border-blue-400 dark:border-slate-700 dark:bg-slate-800/70"
+                              }`}
+                            >
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-blue-600 shadow-xs dark:bg-slate-900 dark:text-blue-400">
+                                <DeviceKindIcon platform={dev.platform} />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                                  {dev.name}
+                                </p>
+                                <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                  {dev.host}:{dev.port}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                </div>
 
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
-                >
-                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-                  Connect
-                </button>
+                  {clientErr && (
+                    <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                      {clientErr}
+                    </div>
+                  )}
 
-                {clientErr && (
-                  <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
-                    {clientErr}
+                  <div className="border-t border-slate-100 pt-4 text-center dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClientErr(null);
+                        setManualMode(true);
+                      }}
+                      className="text-sm font-semibold text-blue-600 hover:underline dark:text-sky-400"
+                    >
+                      Connect manually
+                    </button>
                   </div>
-                )}
+                </>
+              ) : (
+                /* Manual IP form */
+                <form onSubmit={handleConnect} className="space-y-3 border-t border-slate-100 pt-4 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      Connect manually
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClientErr(null);
+                        setManualMode(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 transition hover:bg-blue-100 dark:bg-blue-500/15 dark:text-sky-400 dark:hover:bg-blue-500/25"
+                    >
+                      <Radio className="h-3.5 w-3.5" />
+                      Auto
+                    </button>
+                  </div>
 
-                <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                  Tap any discovered device above to connect automatically — no PIN required. Use only on trusted Wi-Fi or your personal mobile hotspot.
-                </p>
-              </form>
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        Device IP Address
+                      </label>
+                      <input
+                        type="text"
+                        value={host}
+                        onChange={(e) => setHost(e.target.value)}
+                        placeholder="e.g. 192.168.43.1"
+                        className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        Port
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={port}
+                        onChange={(e) => setPort(e.target.value)}
+                        className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+                  >
+                    {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Connect
+                  </button>
+
+                  {clientErr && (
+                    <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                      {clientErr}
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                    Enter the IP address and port shown on the host device. Use only on trusted Wi-Fi or your personal mobile hotspot.
+                  </p>
+                </form>
+              )}
             </div>
           ) : (
             <div className="space-y-4">

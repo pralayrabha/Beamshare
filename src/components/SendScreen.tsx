@@ -311,64 +311,88 @@ export function SendScreen({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                  Looking for nearby devices…
+                  {manualOpen ? "Connect manually" : "Looking for nearby devices…"}
                 </h2>
                 <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
                   Sending {files.length} file{files.length === 1 ? "" : "s"} ({formatBytes(totalBytes)})
                 </p>
               </div>
-              <motion.button
-                whileTap={{ scale: 0.95 }}
-                type="button"
-                onClick={() => {
-                  setSelectedDevice(null);
-                  setDiscovering(false);
-                }}
-                className="inline-flex items-center gap-1 rounded-full border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <X className="h-3.5 w-3.5" />
-                Cancel
-              </motion.button>
-            </div>
-
-            <RadarDiscoveryStage
-              devices={devices}
-              selectedDeviceId={null}
-              onSelectDevice={handleSelectDevice}
-              compact={isAndroid}
-            />
-
-            {/* Direct IP fallback for strict hotspots where mDNS multicast is blocked */}
-            <div className="mt-6 border-t border-slate-100 pt-4 text-center dark:border-slate-800">
-              {!manualOpen ? (
-                <button
+              <div className="flex shrink-0 items-center gap-2">
+                {manualOpen && (
+                  <motion.button
+                    whileTap={{ scale: 0.95 }}
+                    type="button"
+                    onClick={() => {
+                      setManualErr("");
+                      setManualOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 transition hover:bg-blue-100 dark:bg-blue-500/15 dark:text-sky-400 dark:hover:bg-blue-500/25"
+                  >
+                    <Radar className="h-3.5 w-3.5" />
+                    Auto
+                  </motion.button>
+                )}
+                <motion.button
+                  whileTap={{ scale: 0.95 }}
                   type="button"
-                  onClick={() => setManualOpen(true)}
-                  className="text-xs font-semibold text-blue-600 hover:underline dark:text-sky-400"
+                  onClick={() => {
+                    setSelectedDevice(null);
+                    setManualOpen(false);
+                    setDiscovering(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
-                  Don’t see your device? Enter hotspot IP manually
-                </button>
-              ) : (
-                <form onSubmit={handleManualSubmit} className="mx-auto flex max-w-sm flex-col gap-2">
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      placeholder="e.g. 192.168.43.1:47700"
-                      value={manualAddr}
-                      onChange={(e) => setManualAddr(e.target.value)}
-                      className="min-w-0 flex-1 rounded-full border border-slate-200 bg-slate-50 px-4 py-2 font-mono text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                    />
-                    <button
-                      type="submit"
-                      className="rounded-full bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
-                    >
-                      Connect
-                    </button>
-                  </div>
-                  {manualErr && <p className="text-xs text-rose-500">{manualErr}</p>}
-                </form>
-              )}
+                  <X className="h-3.5 w-3.5" />
+                  Cancel
+                </motion.button>
+              </div>
             </div>
+
+            {!manualOpen ? (
+              <>
+                <RadarDiscoveryStage
+                  devices={devices}
+                  selectedDeviceId={null}
+                  onSelectDevice={handleSelectDevice}
+                  compact={isAndroid}
+                />
+
+                <div className="mt-6 border-t border-slate-100 pt-4 text-center dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualErr("");
+                      setManualOpen(true);
+                    }}
+                    className="text-xs font-semibold text-blue-600 hover:underline dark:text-sky-400"
+                  >
+                    Connect manually
+                  </button>
+                </div>
+              </>
+            ) : (
+              <form onSubmit={handleManualSubmit} className="mt-6 space-y-3 border-t border-slate-100 pt-5 dark:border-slate-800">
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Receiver IP &amp; Port
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 192.168.43.1:47700"
+                    value={manualAddr}
+                    onChange={(e) => setManualAddr(e.target.value)}
+                    className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 font-mono text-sm text-slate-900 outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </div>
+                {manualErr && <p className="text-xs font-medium text-rose-500">{manualErr}</p>}
+                <button
+                  type="submit"
+                  className="w-full rounded-full bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700"
+                >
+                  Connect
+                </button>
+              </form>
+            )}
           </motion.section>
         )}
 
