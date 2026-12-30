@@ -23,7 +23,33 @@ fn main() {
     }
 
     let rc_path = out_dir.join("xshare.rc");
-    if let Err(e) = std::fs::write(&rc_path, "1 ICON \"xshare.ico\"\n") {
+    let rc_content = r#"1 ICON "xshare.ico"
+1 VERSIONINFO
+FILEVERSION 27,1,0,0
+PRODUCTVERSION 27,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "X-Share"
+      VALUE "FileDescription", "X-Share Desktop"
+      VALUE "FileVersion", "27.01.0"
+      VALUE "InternalName", "X-Share"
+      VALUE "OriginalFilename", "X-Share-Windows-x64.exe"
+      VALUE "ProductName", "X-Share"
+      VALUE "ProductVersion", "27.01.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"#;
+    if let Err(e) = std::fs::write(&rc_path, rc_content) {
         println!("cargo:warning=Could not write xshare.rc: {e}");
         return;
     }

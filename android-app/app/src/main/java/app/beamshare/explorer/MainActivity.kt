@@ -452,7 +452,7 @@ private fun PhoneStreamRoot(
                     )
                     Column {
                         Text("X-Share", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("Offline Explorer & Stream", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Offline Explorer & Stream • v27.01.0", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))

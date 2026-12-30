@@ -2093,7 +2093,7 @@ impl XShareApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(RichText::new("X-Share").size(16.0).strong());
-                        ui.label(RichText::new("Offline Explorer").size(11.0).color(muted_text(dark)));
+                        ui.label(RichText::new("Offline Explorer • v27.01.0").size(11.0).color(muted_text(dark)));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if close_x_button(ui, "drawer_close_x", "Close menu").clicked() {
