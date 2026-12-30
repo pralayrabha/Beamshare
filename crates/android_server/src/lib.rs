@@ -372,7 +372,7 @@ pub fn direct_status_json_internal() -> String {
         .and_then(|g| g.as_ref().map(|s| s.state.snapshot(true)));
     match status {
         Some(st) => serde_json::to_string(&st).unwrap_or_else(|_| r#"{"running":false}"#.into()),
-        None => r#"{"running":false,"expired":false,"cancelled":false,"completed":false,"active_streams":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":2}"#.into(),
+        None => r#"{"running":false,"share_kind":"files","root_label":"","expired":false,"cancelled":false,"completed":false,"active_streams":0,"current_file_bytes":0,"current_file_size":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":2}"#.into(),
     }
 }
 
@@ -407,7 +407,7 @@ pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_startDirectSer
         }
     };
     // Kotlin `object` non-@JvmStatic external methods receive the singleton instance (`jobject`),
-    // so resolve its `jclass` explicitly before invoking static method `openContentUriFd`.
+    // so resolve its `jclass` explicitly before invoking static callback methods.
     let bridge_cls = match env.get_object_class(&thiz) {
         Ok(c) => c,
         Err(e) => {
@@ -426,6 +426,7 @@ pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_startDirectSer
         vm,
         bridge_class: global_ref,
     });
+    let bridge_list = bridge.clone();
 
     let opener: crate::webdav::FdOpener = std::sync::Arc::new(move |uri: &str| {
         #[cfg(unix)]
@@ -462,8 +463,39 @@ pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_startDirectSer
         }
     });
 
+    let lister: crate::webdav::TreeLister = std::sync::Arc::new(move |tree_uri: &str, rel_path: &str| {
+        let mut env = bridge_list
+            .vm
+            .attach_current_thread()
+            .map_err(|e| format!("JNI attach failed: {e}"))?;
+        let jtree = env
+            .new_string(tree_uri)
+            .map_err(|e| format!("JNI string failed: {e}"))?;
+        let jrel = env
+            .new_string(rel_path)
+            .map_err(|e| format!("JNI string failed: {e}"))?;
+        let res_obj = env
+            .call_static_method(
+                &bridge_list.bridge_class,
+                "listTreeDirJson",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[(&jtree).into(), (&jrel).into()],
+            )
+            .map_err(|e| format!("listTreeDirJson call failed: {e}"))?
+            .l()
+            .map_err(|e| format!("listTreeDirJson return error: {e}"))?;
+        let jstr = jni::objects::JString::from(res_obj);
+        let raw_json: String = env
+            .get_string(&jstr)
+            .map_err(|e| format!("listTreeDirJson decode error: {e}"))?
+            .into();
+        let entries: Vec<crate::webdav::DavEntry> = serde_json::from_str(&raw_json)
+            .map_err(|e| format!("Invalid folder listing JSON: {e}"))?;
+        Ok(entries)
+    });
+
     stop_direct_server_internal();
-    match crate::webdav::start_direct_server(config, opener) {
+    match crate::webdav::start_direct_server_with_lister(config, opener, Some(lister)) {
         Ok(srv) => {
             let port = srv.state.port as jint;
             if let Ok(mut g) = direct_slot().lock() {

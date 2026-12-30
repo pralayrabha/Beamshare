@@ -1,17 +1,23 @@
 //! Temporary, authenticated, read-only WebDAV + HTTP browser-fallback server
 //! for PC Direct Transfer (Android -> Windows File Explorer without any Windows install).
 //!
+//! Supported sharing scopes (all strictly read-only):
+//! - Selected Files (`files`): flat list of user-selected SAF `content://` URIs.
+//! - Selected Folder (`folder`): recursive folder tree via direct filesystem path or SAF `OpenDocumentTree`.
+//! - Entire Storage (`storage`): recursive `/storage/emulated/0` access (requires `MANAGE_EXTERNAL_STORAGE`),
+//!   protected by canonicalized path traversal and symlink-escape blocking (`path_guard`).
+//!
 //! Features:
-//! - Strictly scoped to user-selected files (no filesystem path traversal or unrestricted storage).
 //! - HTTP Digest Auth (RFC 2617, MD5, qop="auth") primary challenge so Windows 10/11 WebClient
 //!   works over local HTTP without disabling BasicAuth restrictions, plus constant-time Basic fallback.
 //! - Zero-copy bounded-buffer streaming (`Bytes::from_owner` recycling 1–4 MiB buffers) with
-//!   backpressure and cancellation, reading directly from detached Android SAF file descriptors.
+//!   backpressure and cancellation, reading directly from detached Android SAF file descriptors or `std::fs::File`.
 //! - Private-network IP filter, session TTL auto-expiry, and instant credential revocation on stop.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,11 +35,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::path_guard::{resolve_existing_path, to_relative_posix};
+
 pub const MIN_BUFFER_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 60; // 30 minutes
 const POOL_SLOTS_PER_STREAM: usize = 4; // 4–16 MiB bounded RAM per active stream
+const SAF_DIR_CACHE_TTL: Duration = Duration::from_secs(3);
+const SAF_DIR_CACHE_MAX: usize = 64;
 const REALM: &str = "X-Share PC Direct";
 
 /// RFC 3986 path-segment encode set (keeps unreserved chars literal for clean WebDAV hrefs).
@@ -63,6 +73,7 @@ const PATH_SEG_ENCODE: &AsciiSet = &CONTROLS
     .add(b',');
 
 pub type FdOpener = Arc<dyn Fn(&str) -> Result<std::fs::File, String> + Send + Sync>;
+pub type TreeLister = Arc<dyn Fn(&str, &str) -> Result<Vec<DavEntry>, String> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedDirectFile {
@@ -76,6 +87,24 @@ pub struct SharedDirectFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DavEntry {
+    pub name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub modified_unix: u64,
+    #[serde(default)]
+    pub uri: String,
+    #[serde(default)]
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectTransferConfig {
     pub bind_ip: String,
     #[serde(default)]
@@ -86,6 +115,19 @@ pub struct DirectTransferConfig {
     pub buffer_size_bytes: usize,
     #[serde(default = "default_session_ttl")]
     pub session_ttl_secs: u64,
+    /// `"files"` | `"folder"` | `"storage"` (empty inferred from `root_path` / `tree_uri` / `files`).
+    #[serde(default)]
+    pub share_kind: String,
+    /// Canonicalizable local filesystem directory root (used by `storage` or filesystem-backed `folder`).
+    #[serde(default)]
+    pub root_path: Option<String>,
+    /// Android SAF `OpenDocumentTree` URI (used by `folder` when filesystem access is unavailable).
+    #[serde(default)]
+    pub tree_uri: Option<String>,
+    /// Human-readable label shown in Explorer/browser header (e.g. `"DCIM"` or `"Internal Storage"`).
+    #[serde(default)]
+    pub root_label: String,
+    #[serde(default)]
     pub files: Vec<SharedDirectFile>,
 }
 
@@ -97,15 +139,36 @@ fn default_session_ttl() -> u64 {
     DEFAULT_SESSION_TTL_SECS
 }
 
+fn resolve_share_kind(config: &DirectTransferConfig) -> String {
+    match config.share_kind.trim().to_ascii_lowercase().as_str() {
+        "storage" => "storage".into(),
+        "folder" => "folder".into(),
+        "files" => "files".into(),
+        _ => {
+            if config.root_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || config.tree_uri.as_deref().is_some_and(|s| !s.trim().is_empty())
+            {
+                "folder".into()
+            } else {
+                "files".into()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DirectTransferStatus {
     pub running: bool,
+    pub share_kind: String,
+    pub root_label: String,
     pub bind_ip: String,
     pub port: u16,
     pub username: String,
     pub active_client_ip: String,
     pub active_file: String,
     pub active_streams: u32,
+    pub current_file_bytes: u64,
+    pub current_file_size: u64,
     pub bytes_transferred: u64,
     pub total_bytes: u64,
     pub speed_bps: f64,
@@ -125,6 +188,8 @@ struct Metrics {
     active_client_ip: String,
     active_file: String,
     active_streams: u32,
+    current_file_bytes: u64,
+    current_file_size: u64,
     bytes_transferred: u64,
     transfer_started_at: Option<Instant>,
     last_sample_at: Option<Instant>,
@@ -136,8 +201,25 @@ struct Metrics {
     last_error: Option<String>,
 }
 
+enum ShareSource {
+    Files {
+        by_name: Arc<HashMap<String, DavEntry>>,
+        ordered: Arc<Vec<DavEntry>>,
+    },
+    LocalFs {
+        canonical_root: PathBuf,
+    },
+    SafTree {
+        tree_uri: String,
+        lister: TreeLister,
+        cache: Arc<Mutex<HashMap<String, (Instant, Vec<DavEntry>)>>>,
+    },
+}
+
 #[derive(Clone)]
 pub struct WebDavState {
+    pub share_kind: String,
+    pub root_label: String,
     pub bind_ip: String,
     pub port: u16,
     pub username: String,
@@ -146,8 +228,8 @@ pub struct WebDavState {
     pub buffer_size_bytes: usize,
     pub expires_at: Instant,
     pub total_bytes: u64,
-    files_by_name: Arc<HashMap<String, SharedDirectFile>>,
-    files_ordered: Arc<Vec<SharedDirectFile>>,
+    pub total_files: usize,
+    source: Arc<ShareSource>,
     opener: FdOpener,
     metrics: Arc<Mutex<Metrics>>,
     shutdown: CancellationToken,
@@ -158,35 +240,96 @@ impl WebDavState {
         config: DirectTransferConfig,
         bound_port: u16,
         opener: FdOpener,
+        lister: Option<TreeLister>,
         shutdown: CancellationToken,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let buf_bytes = config
             .buffer_size_bytes
             .clamp(MIN_BUFFER_BYTES, MAX_BUFFER_BYTES);
         let ttl = config.session_ttl_secs.clamp(30, 6 * 3600);
-
-        let mut used_names = HashSet::<String>::new();
-        let mut ordered = Vec::with_capacity(config.files.len());
-        let mut by_name = HashMap::with_capacity(config.files.len());
-        let mut total_bytes = 0u64;
-
-        for mut f in config.files {
-            let safe = unique_virtual_name(&sanitize_virtual_name(&f.name), &mut used_names);
-            f.name = safe.clone();
-            if f.mime_type.trim().is_empty() {
-                f.mime_type = guess_mime(&safe).to_string();
+        let share_kind = resolve_share_kind(&config);
+        let root_label = if config.root_label.trim().is_empty() {
+            match share_kind.as_str() {
+                "storage" => "Internal Storage".into(),
+                "folder" => "Shared Folder".into(),
+                _ => "X-Share Share".into(),
             }
-            if f.modified_unix == 0 {
-                f.modified_unix = now_unix();
+        } else {
+            config.root_label.trim().to_string()
+        };
+
+        let (source, total_bytes, total_files) = if let Some(root_raw) =
+            config.root_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let canonical_root = std::fs::canonicalize(root_raw)
+                .map_err(|e| format!("Cannot open shared folder '{root_raw}': {e}"))?;
+            if !canonical_root.is_dir() {
+                return Err(format!("Shared path '{root_raw}' is not a directory."));
             }
-            total_bytes = total_bytes.saturating_add(f.size);
-            by_name.insert(safe, f.clone());
-            ordered.push(f);
-        }
+            (ShareSource::LocalFs { canonical_root }, 0u64, 0usize)
+        } else if let Some(tree_uri) =
+            config.tree_uri.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let Some(tree_lister) = lister else {
+                return Err("Folder tree browsing callback is not available on this platform.".into());
+            };
+            (
+                ShareSource::SafTree {
+                    tree_uri: tree_uri.to_string(),
+                    lister: tree_lister,
+                    cache: Arc::new(Mutex::new(HashMap::new())),
+                },
+                0u64,
+                0usize,
+            )
+        } else {
+            let mut used_names = HashSet::<String>::new();
+            let mut ordered = Vec::with_capacity(config.files.len());
+            let mut by_name = HashMap::with_capacity(config.files.len());
+            let mut total = 0u64;
+
+            for f in config.files {
+                let safe = unique_virtual_name(&sanitize_virtual_name(&f.name), &mut used_names);
+                let mime = if f.mime_type.trim().is_empty() {
+                    guess_mime(&safe).to_string()
+                } else {
+                    f.mime_type
+                };
+                let modified_unix = if f.modified_unix == 0 {
+                    now_unix()
+                } else {
+                    f.modified_unix
+                };
+                total = total.saturating_add(f.size);
+                let entry = DavEntry {
+                    name: safe.clone(),
+                    rel_path: safe.clone(),
+                    is_dir: false,
+                    size: f.size,
+                    mime_type: mime,
+                    modified_unix,
+                    uri: f.uri,
+                    id: f.id,
+                };
+                by_name.insert(safe, entry.clone());
+                ordered.push(entry);
+            }
+            let count = ordered.len();
+            (
+                ShareSource::Files {
+                    by_name: Arc::new(by_name),
+                    ordered: Arc::new(ordered),
+                },
+                total,
+                count,
+            )
+        };
 
         let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-        Self {
+        Ok(Self {
+            share_kind,
+            root_label,
             bind_ip: config.bind_ip,
             port: bound_port,
             username: config.username,
@@ -195,13 +338,15 @@ impl WebDavState {
             buffer_size_bytes: buf_bytes,
             expires_at: Instant::now() + Duration::from_secs(ttl),
             total_bytes,
-            files_by_name: Arc::new(by_name),
-            files_ordered: Arc::new(ordered),
+            total_files,
+            source: Arc::new(source),
             opener,
             metrics: Arc::new(Mutex::new(Metrics {
                 active_client_ip: String::new(),
                 active_file: String::new(),
                 active_streams: 0,
+                current_file_bytes: 0,
+                current_file_size: 0,
                 bytes_transferred: 0,
                 transfer_started_at: None,
                 last_sample_at: None,
@@ -213,7 +358,7 @@ impl WebDavState {
                 last_error: None,
             })),
             shutdown,
-        }
+        })
     }
 
     pub fn snapshot(&self, running: bool) -> DirectTransferStatus {
@@ -237,25 +382,32 @@ impl WebDavState {
             .expires_at
             .saturating_duration_since(Instant::now())
             .as_secs();
-        let total_files = self.files_ordered.len();
         let completed_files = m.completed_ids.len() as u32;
-        let completed = total_files > 0 && completed_files as usize >= total_files && m.active_streams == 0;
+        // Folder & Storage modes stay mounted/browsable until stopped or expired.
+        let completed = self.share_kind == "files"
+            && self.total_files > 0
+            && completed_files as usize >= self.total_files
+            && m.active_streams == 0;
 
         DirectTransferStatus {
             running: running && !self.shutdown.is_cancelled() && !m.expired,
+            share_kind: self.share_kind.clone(),
+            root_label: self.root_label.clone(),
             bind_ip: self.bind_ip.clone(),
             port: self.port,
             username: self.username.clone(),
             active_client_ip: m.active_client_ip.clone(),
             active_file: m.active_file.clone(),
             active_streams: m.active_streams,
+            current_file_bytes: m.current_file_bytes,
+            current_file_size: m.current_file_size,
             bytes_transferred: m.bytes_transferred,
             total_bytes: self.total_bytes,
             speed_bps: if m.active_streams > 0 { m.speed_bps } else { 0.0 },
             avg_speed_bps,
             elapsed_secs,
             completed_files,
-            total_files,
+            total_files: self.total_files,
             expired: m.expired,
             cancelled: m.cancelled,
             completed,
@@ -299,11 +451,28 @@ pub fn start_direct_server(
     config: DirectTransferConfig,
     opener: FdOpener,
 ) -> Result<RunningDirectServer, String> {
+    start_direct_server_with_lister(config, opener, None)
+}
+
+/// Starts the temporary read-only WebDAV + HTML fallback server with an optional SAF DocumentTree lister.
+pub fn start_direct_server_with_lister(
+    config: DirectTransferConfig,
+    opener: FdOpener,
+    lister: Option<TreeLister>,
+) -> Result<RunningDirectServer, String> {
     if config.username.trim().is_empty() || config.password.trim().len() < 6 {
         return Err("Session username and a strong password (6+ chars) are required.".into());
     }
-    if config.files.is_empty() {
-        return Err("Select at least one file before starting PC Direct Transfer.".into());
+    let has_root = config
+        .root_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_tree = config
+        .tree_uri
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_root && !has_tree && config.files.is_empty() {
+        return Err("Select files, a folder, or storage before starting PC Direct Transfer.".into());
     }
 
     let ip: IpAddr = config
@@ -345,7 +514,13 @@ pub fn start_direct_server(
                     }
                 };
                 let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(requested_port);
-                let state = WebDavState::new(cfg_clone, bound_port, opener, shutdown_srv.clone());
+                let state = match WebDavState::new(cfg_clone, bound_port, opener, lister, shutdown_srv.clone()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
                 let ttl_state = state.clone();
                 let ttl_dur = ttl_state
                     .expires_at
@@ -504,21 +679,234 @@ async fn handle_webdav(
     };
 
     match method.as_str() {
-        "PROPFIND" => handle_propfind(&state, &rel_path, &headers),
-        "HEAD" => handle_head(&state, &rel_path),
+        "PROPFIND" => handle_propfind(&state, &rel_path, &headers).await,
+        "HEAD" => handle_head(&state, &rel_path).await,
         "GET" => {
-            if rel_path.is_empty() {
-                handle_browser_index(&state)
-            } else {
-                let is_download = raw_query.contains("dl=1");
-                handle_get_file(&state, &rel_path, &headers, is_download).await
-            }
+            let is_download = raw_query.contains("dl=1");
+            handle_get(&state, &rel_path, &headers, is_download).await
         }
         _ => Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .header(header::ALLOW, "OPTIONS, GET, HEAD, PROPFIND")
             .body(Body::from("Method not allowed"))
             .unwrap(),
+    }
+}
+
+async fn resolve_entry(state: &WebDavState, rel_path: &str) -> Result<Option<DavEntry>, String> {
+    if rel_path.is_empty() {
+        return Ok(Some(DavEntry {
+            name: state.root_label.clone(),
+            rel_path: String::new(),
+            is_dir: true,
+            size: 0,
+            mime_type: String::new(),
+            modified_unix: now_unix(),
+            uri: String::new(),
+            id: "root".into(),
+        }));
+    }
+
+    match state.source.as_ref() {
+        ShareSource::Files { by_name, .. } => {
+            if rel_path.contains('/') {
+                return Ok(None);
+            }
+            Ok(by_name.get(rel_path).cloned())
+        }
+        ShareSource::LocalFs { canonical_root } => {
+            let root = canonical_root.clone();
+            let rel = rel_path.to_string();
+            tokio::task::spawn_blocking(move || {
+                let target = match resolve_existing_path(&root, &rel) {
+                    Ok(p) => p,
+                    Err(shared::FileExplorerError::NotFound(_)) => return Ok(None),
+                    Err(shared::FileExplorerError::InvalidPath(msg)) => return Err(format!("FORBIDDEN:{msg}")),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let meta = match std::fs::metadata(&target) {
+                    Ok(m) => m,
+                    Err(_) => return Ok(None),
+                };
+                let clean_rel = to_relative_posix(&root, &target);
+                let name = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_dir = meta.is_dir();
+                let size = if is_dir { 0 } else { meta.len() };
+                let modified_unix = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or_else(now_unix);
+                let id = md5_hex(clean_rel.as_bytes());
+                Ok(Some(DavEntry {
+                    name: name.clone(),
+                    rel_path: clean_rel,
+                    is_dir,
+                    size,
+                    mime_type: if is_dir { String::new() } else { guess_mime(&name).to_string() },
+                    modified_unix,
+                    uri: target.display().to_string(),
+                    id,
+                }))
+            })
+            .await
+            .map_err(|e| format!("Directory lookup error: {e}"))?
+        }
+        ShareSource::SafTree { .. } => {
+            let (parent, leaf) = match rel_path.rsplit_once('/') {
+                Some((p, l)) => (p, l),
+                None => ("", rel_path),
+            };
+            let children = list_dir(state, parent).await?;
+            Ok(children.into_iter().find(|c| c.name == leaf))
+        }
+    }
+}
+
+async fn list_dir(state: &WebDavState, rel_path: &str) -> Result<Vec<DavEntry>, String> {
+    match state.source.as_ref() {
+        ShareSource::Files { ordered, .. } => {
+            if rel_path.is_empty() {
+                Ok(ordered.as_ref().clone())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        ShareSource::LocalFs { canonical_root } => {
+            let root = canonical_root.clone();
+            let rel = rel_path.to_string();
+            tokio::task::spawn_blocking(move || {
+                let dir_path = match resolve_existing_path(&root, &rel) {
+                    Ok(p) => p,
+                    Err(shared::FileExplorerError::InvalidPath(msg)) => return Err(format!("FORBIDDEN:{msg}")),
+                    Err(e) => return Err(e.to_string()),
+                };
+                if !dir_path.is_dir() {
+                    return Err("Path is not a directory.".into());
+                }
+                let rd = std::fs::read_dir(&dir_path)
+                    .map_err(|e| format!("Cannot read directory: {e}"))?;
+                let mut out = Vec::new();
+                for item in rd.flatten() {
+                    let path = item.path();
+                    // Verify symlink containment before exposing entries.
+                    let Ok(canon) = std::fs::canonicalize(&path) else {
+                        continue;
+                    };
+                    if !canon.starts_with(&root) {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&canon) else {
+                        continue;
+                    };
+                    let Some(name) = item.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let clean_rel = to_relative_posix(&root, &canon);
+                    if clean_rel.is_empty() {
+                        continue;
+                    }
+                    let is_dir = meta.is_dir();
+                    let size = if is_dir { 0 } else { meta.len() };
+                    let modified_unix = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or_else(now_unix);
+                    out.push(DavEntry {
+                        id: md5_hex(clean_rel.as_bytes()),
+                        mime_type: if is_dir { String::new() } else { guess_mime(&name).to_string() },
+                        uri: canon.display().to_string(),
+                        name,
+                        rel_path: clean_rel,
+                        is_dir,
+                        size,
+                        modified_unix,
+                    });
+                }
+                out.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                });
+                Ok(out)
+            })
+            .await
+            .map_err(|e| format!("Directory read error: {e}"))?
+        }
+        ShareSource::SafTree { tree_uri, lister, cache } => {
+            if let Ok(g) = cache.lock() {
+                if let Some((at, entries)) = g.get(rel_path) {
+                    if at.elapsed() < SAF_DIR_CACHE_TTL {
+                        return Ok(entries.clone());
+                    }
+                }
+            }
+            let tu = tree_uri.clone();
+            let rp = rel_path.to_string();
+            let ls = lister.clone();
+            let mut entries = tokio::task::spawn_blocking(move || ls(&tu, &rp))
+                .await
+                .map_err(|e| format!("Folder lister error: {e}"))??;
+            for e in entries.iter_mut() {
+                if e.rel_path.is_empty() {
+                    e.rel_path = if rel_path.is_empty() {
+                        e.name.clone()
+                    } else {
+                        format!("{rel_path}/{}", e.name)
+                    };
+                }
+                if e.id.is_empty() {
+                    e.id = md5_hex(e.rel_path.as_bytes());
+                }
+                if !e.is_dir && e.mime_type.trim().is_empty() {
+                    e.mime_type = guess_mime(&e.name).to_string();
+                }
+                if e.modified_unix == 0 {
+                    e.modified_unix = now_unix();
+                }
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+            if let Ok(mut g) = cache.lock() {
+                if g.len() >= SAF_DIR_CACHE_MAX {
+                    g.clear();
+                }
+                g.insert(rel_path.to_string(), (Instant::now(), entries.clone()));
+            }
+            Ok(entries)
+        }
+    }
+}
+
+async fn open_entry_file(state: &WebDavState, entry: &DavEntry) -> Result<std::fs::File, String> {
+    match state.source.as_ref() {
+        ShareSource::LocalFs { canonical_root } => {
+            let root = canonical_root.clone();
+            let rel = entry.rel_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let target = resolve_existing_path(&root, &rel).map_err(|e| e.to_string())?;
+                std::fs::File::open(&target).map_err(|e| format!("Cannot open file: {e}"))
+            })
+            .await
+            .map_err(|e| format!("Open error: {e}"))?
+        }
+        ShareSource::Files { .. } | ShareSource::SafTree { .. } => {
+            let opener = state.opener.clone();
+            let uri = entry.uri.clone();
+            tokio::task::spawn_blocking(move || opener(&uri))
+                .await
+                .map_err(|e| format!("Reader error: {e}"))?
+        }
     }
 }
 
@@ -548,42 +936,44 @@ fn unauthorized_response(nonce: &str) -> Response<Body> {
         .unwrap()
 }
 
-fn handle_propfind(state: &WebDavState, rel_path: &str, headers: &HeaderMap) -> Response<Body> {
+async fn handle_propfind(state: &WebDavState, rel_path: &str, headers: &HeaderMap) -> Response<Body> {
     let depth = headers
         .get("depth")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim())
         .unwrap_or("1");
 
-    let mut xml = String::with_capacity(512 + state.files_ordered.len() * 384);
+    let target = match resolve_entry(state, rel_path).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return text_response(StatusCode::NOT_FOUND, "Not found."),
+        Err(e) if e.starts_with("FORBIDDEN:") => return text_response(StatusCode::FORBIDDEN, "Invalid path."),
+        Err(e) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+
+    let mut xml = String::with_capacity(1024);
     xml.push_str(r#"<?xml version="1.0" encoding="utf-8"?>"#);
     xml.push_str(r#"<D:multistatus xmlns:D="DAV:">"#);
 
-    if rel_path.is_empty() {
-        let now_rfc = httpdate::fmt_http_date(SystemTime::now());
-        xml.push_str(&format!(
-            "<D:response>\
-              <D:href>/</D:href>\
-              <D:propstat>\
-                <D:prop>\
-                  <D:displayname>X-Share Share</D:displayname>\
-                  <D:resourcetype><D:collection/></D:resourcetype>\
-                  <D:getlastmodified>{now_rfc}</D:getlastmodified>\
-                  <D:supportedlock/>\
-                </D:prop>\
-                <D:status>HTTP/1.1 200 OK</D:status>\
-              </D:propstat>\
-            </D:response>"
-        ));
+    if target.is_dir {
+        xml.push_str(&dir_propfind_xml(&target));
         if depth != "0" {
-            for f in state.files_ordered.iter() {
-                xml.push_str(&file_propfind_xml(f));
+            let children = match list_dir(state, &target.rel_path).await {
+                Ok(c) => c,
+                Err(e) if e.starts_with("FORBIDDEN:") => {
+                    return text_response(StatusCode::FORBIDDEN, "Invalid path.");
+                }
+                Err(e) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+            };
+            for child in children {
+                if child.is_dir {
+                    xml.push_str(&dir_propfind_xml(&child));
+                } else {
+                    xml.push_str(&file_propfind_xml(&child));
+                }
             }
         }
-    } else if let Some(f) = state.files_by_name.get(rel_path) {
-        xml.push_str(&file_propfind_xml(f));
     } else {
-        return text_response(StatusCode::NOT_FOUND, "File not found.");
+        xml.push_str(&file_propfind_xml(&target));
     }
 
     xml.push_str("</D:multistatus>");
@@ -596,10 +986,38 @@ fn handle_propfind(state: &WebDavState, rel_path: &str, headers: &HeaderMap) -> 
         .unwrap()
 }
 
-fn file_propfind_xml(f: &SharedDirectFile) -> String {
-    let encoded = encode_path_segment(&f.name);
+fn dir_propfind_xml(d: &DavEntry) -> String {
+    let href = if d.rel_path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}/", encode_rel_path(&d.rel_path))
+    };
+    let disp = xml_escape(&d.name);
+    let last_mod = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(d.modified_unix.max(1)));
+    format!(
+        "<D:response>\
+          <D:href>{href}</D:href>\
+          <D:propstat>\
+            <D:prop>\
+              <D:displayname>{disp}</D:displayname>\
+              <D:resourcetype><D:collection/></D:resourcetype>\
+              <D:getlastmodified>{last_mod}</D:getlastmodified>\
+              <D:supportedlock/>\
+            </D:prop>\
+            <D:status>HTTP/1.1 200 OK</D:status>\
+          </D:propstat>\
+        </D:response>"
+    )
+}
+
+fn file_propfind_xml(f: &DavEntry) -> String {
+    let encoded = encode_rel_path(&f.rel_path);
     let disp = xml_escape(&f.name);
-    let mime = xml_escape(&f.mime_type);
+    let mime = xml_escape(if f.mime_type.is_empty() {
+        "application/octet-stream"
+    } else {
+        &f.mime_type
+    });
     let mod_time = UNIX_EPOCH + Duration::from_secs(f.modified_unix);
     let last_mod = httpdate::fmt_http_date(mod_time);
     let etag = format!("\"{}-{}\"", f.id, f.size);
@@ -624,8 +1042,21 @@ fn file_propfind_xml(f: &SharedDirectFile) -> String {
     )
 }
 
-fn handle_head(state: &WebDavState, rel_path: &str) -> Response<Body> {
-    if rel_path.is_empty() {
+async fn handle_head(state: &WebDavState, rel_path: &str) -> Response<Body> {
+    let entry = match resolve_entry(state, rel_path).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap(),
+        Err(e) if e.starts_with("FORBIDDEN:") => {
+            return Response::builder().status(StatusCode::FORBIDDEN).body(Body::empty()).unwrap();
+        }
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::empty())
+                .unwrap();
+        }
+    };
+    if entry.is_dir {
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -634,15 +1065,12 @@ fn handle_head(state: &WebDavState, rel_path: &str) -> Response<Body> {
             .body(Body::empty())
             .unwrap();
     }
-    let Some(f) = state.files_by_name.get(rel_path) else {
-        return Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap();
-    };
-    let last_mod = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(f.modified_unix));
-    let etag = format!("\"{}-{}\"", f.id, f.size);
+    let last_mod = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(entry.modified_unix));
+    let etag = format!("\"{}-{}\"", entry.id, entry.size);
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, safe_header_value(&f.mime_type, "application/octet-stream"))
-        .header(header::CONTENT_LENGTH, f.size.to_string())
+        .header(header::CONTENT_TYPE, safe_header_value(&entry.mime_type, "application/octet-stream"))
+        .header(header::CONTENT_LENGTH, entry.size.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::LAST_MODIFIED, last_mod)
         .header(header::ETAG, etag)
@@ -650,26 +1078,113 @@ fn handle_head(state: &WebDavState, rel_path: &str) -> Response<Body> {
         .unwrap()
 }
 
-fn handle_browser_index(state: &WebDavState) -> Response<Body> {
+async fn handle_get(
+    state: &WebDavState,
+    rel_path: &str,
+    headers: &HeaderMap,
+    force_attachment: bool,
+) -> Response<Body> {
+    let entry = match resolve_entry(state, rel_path).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return text_response(StatusCode::NOT_FOUND, "Not found."),
+        Err(e) if e.starts_with("FORBIDDEN:") => return text_response(StatusCode::FORBIDDEN, "Invalid path."),
+        Err(e) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    if entry.is_dir {
+        handle_browser_index(state, &entry.rel_path).await
+    } else {
+        handle_get_file(state, entry, headers, force_attachment).await
+    }
+}
+
+async fn handle_browser_index(state: &WebDavState, rel_path: &str) -> Response<Body> {
+    let entries = match list_dir(state, rel_path).await {
+        Ok(e) => e,
+        Err(e) if e.starts_with("FORBIDDEN:") => return text_response(StatusCode::FORBIDDEN, "Invalid path."),
+        Err(e) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+
+    let mut breadcrumbs = format!("<a class=\"crumb\" href=\"/\">{}</a>", html_escape(&state.root_label));
+    if !rel_path.is_empty() {
+        let mut acc = Vec::new();
+        for seg in rel_path.split('/') {
+            acc.push(seg);
+            let href = format!("/{}/", encode_rel_path(&acc.join("/")));
+            breadcrumbs.push_str(&format!(
+                " <span class=\"sep\">/</span> <a class=\"crumb\" href=\"{href}\">{}</a>",
+                html_escape(seg)
+            ));
+        }
+    }
+
     let mut rows = String::new();
-    for f in state.files_ordered.iter() {
-        let encoded = encode_path_segment(&f.name);
-        let disp = html_escape(&f.name);
-        let mime = html_escape(&f.mime_type);
-        let size_str = format_bytes_human(f.size);
+    if !rel_path.is_empty() {
+        let parent_href = match rel_path.rsplit_once('/') {
+            Some((p, _)) => format!("/{}/", encode_rel_path(p)),
+            None => "/".to_string(),
+        };
         rows.push_str(&format!(
             r#"<div class="row">
   <div class="meta">
-    <div class="name">{disp}</div>
-    <div class="sub">{size_str} · {mime}</div>
+    <a class="name dirlink" href="{parent_href}">⬆ .. (Parent Folder)</a>
   </div>
-  <a class="btn" href="/{encoded}?dl=1">Download</a>
 </div>"#
         ));
     }
 
-    let total_str = format_bytes_human(state.total_bytes);
-    let count = state.files_ordered.len();
+    let mut dir_count = 0usize;
+    let mut file_count = 0usize;
+    let mut dir_bytes = 0u64;
+
+    for e in &entries {
+        if e.is_dir {
+            dir_count += 1;
+            let href = format!("/{}/", encode_rel_path(&e.rel_path));
+            let disp = html_escape(&e.name);
+            rows.push_str(&format!(
+                r#"<div class="row">
+  <div class="meta">
+    <a class="name dirlink" href="{href}">📁 {disp}</a>
+    <div class="sub">Folder</div>
+  </div>
+  <a class="btn sec" href="{href}">Open</a>
+</div>"#
+            ));
+        } else {
+            file_count += 1;
+            dir_bytes = dir_bytes.saturating_add(e.size);
+            let href = format!("/{}?dl=1", encode_rel_path(&e.rel_path));
+            let disp = html_escape(&e.name);
+            let mime = html_escape(&e.mime_type);
+            let size_str = format_bytes_human(e.size);
+            rows.push_str(&format!(
+                r#"<div class="row">
+  <div class="meta">
+    <div class="name">{disp}</div>
+    <div class="sub">{size_str} · {mime}</div>
+  </div>
+  <a class="btn" href="{href}">Download</a>
+</div>"#
+            ));
+        }
+    }
+
+    if rows.is_empty() {
+        rows.push_str(r#"<div class="row"><div class="sub">This folder is empty.</div></div>"#);
+    }
+
+    let summary = if dir_count > 0 {
+        format!("{dir_count} folder(s) · {file_count} file(s) · {}", format_bytes_human(dir_bytes))
+    } else {
+        format!("{file_count} file(s) · {} in view", format_bytes_human(dir_bytes))
+    };
+
+    let scope_badge = match state.share_kind.as_str() {
+        "storage" => "Read-Only Full Storage · Browser Fallback",
+        "folder" => "Read-Only Shared Folder · Browser Fallback",
+        _ => "Read-Only Local Share · Browser Fallback",
+    };
+
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -684,26 +1199,35 @@ fn handle_browser_index(state: &WebDavState) -> Response<Body> {
     body {{ background: #0b1120; color: #f1f5f9; }}
     .card {{ background: #111827 !important; border-color: #1f2937 !important; }}
     .row {{ border-color: #1f2937 !important; }}
-    .sub {{ color: #94a3b8 !important; }}
+    .sub, .sep {{ color: #94a3b8 !important; }}
+    .crumb, .dirlink {{ color: #60a5fa !important; }}
+    .btn.sec {{ background: #1e293b !important; color: #f1f5f9 !important; }}
   }}
-  .wrap {{ max-width: 780px; margin: 0 auto; }}
+  .wrap {{ max-width: 820px; margin: 0 auto; }}
   .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 18px; padding: 22px; box-shadow: 0 8px 30px rgba(15,23,42,.06); }}
   h1 {{ margin: 0 0 6px; font-size: 22px; }}
   .badge {{ display: inline-block; padding: 4px 10px; border-radius: 999px; background: rgba(16,185,129,.14); color: #059669; font-size: 12px; font-weight: 700; margin-bottom: 12px; }}
+  .crumbs {{ margin: 8px 0 6px; font-size: 13px; word-break: break-word; }}
+  .crumb {{ color: #2563eb; text-decoration: none; font-weight: 600; }}
+  .sep {{ color: #94a3b8; margin: 0 2px; }}
   .sub {{ font-size: 13px; color: #64748b; }}
-  .row {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; border-top: 1px solid #e2e8f0; }}
+  .row {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 0; border-top: 1px solid #e2e8f0; }}
   .meta {{ min-width: 0; flex: 1; }}
   .name {{ font-weight: 600; word-break: break-word; }}
+  .dirlink {{ color: #2563eb; text-decoration: none; }}
+  .dirlink:hover {{ text-decoration: underline; }}
   .btn {{ text-decoration: none; background: #2563eb; color: #fff; padding: 9px 18px; border-radius: 999px; font-weight: 700; font-size: 13px; white-space: nowrap; }}
   .btn:hover {{ background: #1d4ed8; }}
+  .btn.sec {{ background: #e2e8f0; color: #0f172a; }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <span class="badge">Read-Only Local Share · Browser Fallback</span>
+    <span class="badge">{scope_badge}</span>
     <h1>X-Share PC Direct Transfer</h1>
-    <div class="sub">{count} file(s) · {total_str} total · Resumable byte-range streaming enabled</div>
+    <div class="crumbs">{breadcrumbs}</div>
+    <div class="sub">{summary} · Resumable byte-range streaming enabled</div>
     <div style="margin-top:16px">{rows}</div>
   </div>
 </div>
@@ -757,14 +1281,10 @@ impl Drop for StreamGuard {
 
 async fn handle_get_file(
     state: &WebDavState,
-    rel_path: &str,
+    file_meta: DavEntry,
     headers: &HeaderMap,
     force_attachment: bool,
 ) -> Response<Body> {
-    let Some(file_meta) = state.files_by_name.get(rel_path).cloned() else {
-        return text_response(StatusCode::NOT_FOUND, "File not found.");
-    };
-
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok());
@@ -812,20 +1332,14 @@ async fn handle_get_file(
             .unwrap();
     }
 
-    // Open fresh kernel FD via Android ContentResolver (or local fs in unit tests).
-    let opener = state.opener.clone();
-    let uri = file_meta.uri.clone();
-    let open_res = tokio::task::spawn_blocking(move || opener(&uri)).await;
-    let mut file = match open_res {
-        Ok(Ok(f)) => f,
-        Ok(Err(e)) => {
+    // Open fresh kernel FD via local filesystem or Android ContentResolver.
+    let mut file = match open_entry_file(state, &file_meta).await {
+        Ok(f) => f,
+        Err(e) => {
             if let Ok(mut m) = state.metrics.lock() {
                 m.last_error = Some(e.clone());
             }
             return text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not open file: {e}"));
-        }
-        Err(e) => {
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("Reader error: {e}"));
         }
     };
 
@@ -834,6 +1348,8 @@ async fn handle_get_file(
         if let Ok(mut m) = state.metrics.lock() {
             m.active_streams = m.active_streams.saturating_add(1);
             m.active_file = file_meta.name.clone();
+            m.current_file_bytes = start;
+            m.current_file_size = file_meta.size;
             if m.transfer_started_at.is_none() {
                 let now = Instant::now();
                 m.transfer_started_at = Some(now);
@@ -866,6 +1382,7 @@ async fn handle_get_file(
         }
 
         let mut remaining = len;
+        let mut streamed_this_req = 0u64;
         let mut completed_to_eof = false;
 
         while remaining > 0 {
@@ -907,6 +1424,7 @@ async fn handle_get_file(
             };
 
             remaining -= n as u64;
+            streamed_this_req = streamed_this_req.saturating_add(n as u64);
             if remaining == 0 {
                 completed_to_eof = true;
             }
@@ -914,6 +1432,7 @@ async fn handle_get_file(
             {
                 if let Ok(mut m) = metrics.lock() {
                     m.bytes_transferred = m.bytes_transferred.saturating_add(n as u64);
+                    m.current_file_bytes = start.saturating_add(streamed_this_req).min(file_total_size);
                     let now = Instant::now();
                     if let Some(last) = m.last_sample_at {
                         let dt = now.duration_since(last).as_secs_f64();
@@ -1147,17 +1666,21 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn normalize_dav_path(raw: &str) -> Option<String> {
     let decoded = percent_decode_str(raw).decode_utf8().ok()?;
+    if decoded.contains('\\') || decoded.contains('\0') || decoded.chars().any(|c| c.is_control()) {
+        return None;
+    }
     let trimmed = decoded.trim_matches('/');
     if trimmed.is_empty() {
         return Some(String::new());
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
-        return None;
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(seg);
     }
-    if trimmed == "." || trimmed == ".." {
-        return None;
-    }
-    Some(trimmed.to_string())
+    Some(parts.join("/"))
 }
 
 pub fn sanitize_virtual_name(raw: &str) -> String {
@@ -1225,6 +1748,15 @@ fn is_cgnat(v4: std::net::Ipv4Addr) -> bool {
 
 fn encode_path_segment(name: &str) -> String {
     utf8_percent_encode(name, PATH_SEG_ENCODE).to_string()
+}
+
+fn encode_rel_path(rel_path: &str) -> String {
+    rel_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn xml_escape(s: &str) -> String {

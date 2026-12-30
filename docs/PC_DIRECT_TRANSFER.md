@@ -6,15 +6,27 @@ It lives inside the **3-bar menu** of the X-Share Android app and reuses the exi
 
 ---
 
+## Sharing Sources
+
+PC Direct Transfer supports three strictly read-only sharing sources inside the **3-bar menu**:
+
+1. **Files** — Pick one or more specific files via Android Storage Access Framework (`OpenMultipleDocuments`). **No All Files Access required.**
+2. **Folder** — Pick any folder tree (`OpenDocumentTree`). Uses direct filesystem reading when a readable local path resolves, or falls back transparently to lazy SAF `DocumentsContract` directory listing (`PcDirectBridge.listTreeDirJson`) — **works even without All Files Access.**
+3. **Storage** — Share entire internal storage (`/storage/emulated/0`) lazily over WebDAV + browser breadcrumbs. Requires **All Files Access (`MANAGE_EXTERNAL_STORAGE`)** on Android 11+; protected by canonicalized path-traversal and symlink-escape blocking (`path_guard`).
+
+*(In **Folder** and **Storage** modes, the session stays mounted and browsable until you tap **Stop Sharing** or the 30-minute TTL expires. In **Files** mode, the UI moves to **Completed** once every selected file finishes downloading.)*
+
+---
+
 ## Architecture
 
 | Layer | File | Responsibility |
 | --- | --- | --- |
-| **UI (5 screens)** | [`PcDirectTransferScreen.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectTransferScreen.kt) | Send to PC (SAF picker + 1/2/4 MiB buffer selector), Connection Mode, Waiting for Windows (radar + credentials + Explorer instructions), Active Transfer, Completed |
+| **UI (5 screens)** | [`PcDirectTransferScreen.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectTransferScreen.kt) | Send to PC (**Files / Folder / Storage** selector + 1/2/4 MiB buffer chips), Connection Mode, Waiting for Windows (radar + credentials + Explorer instructions), Active Transfer, Completed |
 | **Service & lifecycle** | [`PcDirectService.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectService.kt) | `dataSync` foreground service, persistent notification with Stop action, `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY` lock, `ConnectivityManager.NetworkCallback`, 30-min TTL, credential wipe on stop/`onTaskRemoved`/`onDestroy` |
 | **Hotspot / IP discovery** | [`HotspotController.kt`](../android-app/app/src/main/java/app/beamshare/explorer/HotspotController.kt) | `WifiManager.startLocalOnlyHotspot` (API 26+), actual SSID/password extraction, dynamic IPv4 polling (never assumes `192.168.43.1`), clean teardown |
-| **JNI bridge** | [`PcDirectBridge.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectBridge.kt) | Calls Rust JNI functions and opens SAF `content://` URIs via `ContentResolver.openFileDescriptor(uri, "r")?.detachFd()` so Rust reads kernel FDs directly |
-| **Rust WebDAV engine** | [`crates/android_server/src/webdav.rs`](../crates/android_server/src/webdav.rs) | Tokio + Axum/Hyper read-only WebDAV (`OPTIONS`, `PROPFIND` Depth 0/1, `HEAD`, `GET`, byte-range `206`/`416`) + HTML browser fallback on `GET /`, reusable bounded 1–4 MiB buffer pool (`Bytes::from_owner`), Digest Auth (RFC 2617 MD5 `qop="auth"`) + Basic fallback |
+| **JNI bridge** | [`PcDirectBridge.kt`](../android-app/app/src/main/java/app/beamshare/explorer/PcDirectBridge.kt) | Calls Rust JNI functions, opens SAF `content://` URIs via `ContentResolver.openFileDescriptor(uri, "r")?.detachFd()`, and lists SAF `OpenDocumentTree` subfolders lazily via `listTreeDirJson` |
+| **Rust WebDAV engine** | [`crates/android_server/src/webdav.rs`](../crates/android_server/src/webdav.rs) | Tokio + Axum/Hyper read-only WebDAV (`OPTIONS`, `PROPFIND` Depth 0/1, `HEAD`, `GET`, byte-range `206`/`416`) + hierarchical HTML browser fallback with breadcrumbs, reusable bounded 1–4 MiB buffer pool (`Bytes::from_owner`), Digest Auth (RFC 2617 MD5 `qop="auth"`) + Basic fallback |
 
 ---
 
@@ -26,14 +38,13 @@ Declared in [`AndroidManifest.xml`](../android-app/app/src/main/AndroidManifest.
 - `NEARBY_WIFI_DEVICES` (`neverForLocation`, API 33+) — required for `LocalOnlyHotspot` on Android 13+
 - `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` (`maxSdkVersion="32"`) — required for `LocalOnlyHotspot` on Android 8–12
 - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS`, `WAKE_LOCK`
-
-PC Direct Transfer uses **Storage Access Framework (`OpenMultipleDocuments`)** and does **not** require `MANAGE_EXTERNAL_STORAGE`.
+- `MANAGE_EXTERNAL_STORAGE` — optional, only needed for **Storage** mode (`/storage/emulated/0`). **Files** and **Folder** modes work via Storage Access Framework without it.
 
 ---
 
 ## Security & Protocol Trade-offs
 
-- **Strictly scoped & read-only:** Only files explicitly chosen in the picker are exposed. Mutating WebDAV verbs (`PUT`, `POST`, `DELETE`, `MKCOL`, `MOVE`, `COPY`, `PROPPATCH`, `LOCK`, `UNLOCK`, `PATCH`) return `403 Forbidden`.
+- **Strictly scoped & read-only:** Only the chosen files, folder tree, or explicitly approved storage root are exposed. Mutating WebDAV verbs (`PUT`, `POST`, `DELETE`, `MKCOL`, `MOVE`, `COPY`, `PROPPATCH`, `LOCK`, `UNLOCK`, `PATCH`) return `403 Forbidden`. Path traversal (`..`, encoded `%2F..%2F`, backslashes, null bytes) and symlink escapes are strictly blocked.
 - **Unique session credentials:** Every session generates a random `share-xxxx` username and 12-character password, revoked immediately on stop, expiry (30 min), task removal, or service destroy.
 - **HTTP Digest Auth over LAN:** Default Windows 10/11 WebClient (`BasicAuthLevel = 1`) refuses Basic Auth over plain HTTP, so the server challenges with **RFC 2617 HTTP Digest Auth (`qop="auth"`)** first (with a constant-time Basic fallback for browsers/CLI tools).
 - **Why not self-signed HTTPS?** An unrooted Android app cannot install a trusted root CA on Windows, so Windows WebClient rejects self-signed HTTPS endpoints. To prevent public exposure, the server binds strictly to the detected private/link-local IPv4 interface and enforces an allow-list rejecting public client IPs (`is_allowed_local_ip`).

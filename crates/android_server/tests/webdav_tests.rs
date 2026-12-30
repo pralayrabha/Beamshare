@@ -91,6 +91,10 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
             password: "StrongPassword99".into(),
             buffer_size_bytes: 1024 * 1024, // 1 MiB reusable buffers
             session_ttl_secs: 600,
+            share_kind: "files".into(),
+            root_path: None,
+            tree_uri: None,
+            root_label: String::new(),
             files: vec![
                 SharedDirectFile {
                     id: "f1".into(),
@@ -276,11 +280,252 @@ async fn webdav_propfind_digest_basic_range_and_readonly_work() {
             password: "strongpassword".into(),
             buffer_size_bytes: 1024 * 1024,
             session_ttl_secs: 60,
+            share_kind: "files".into(),
+            root_path: None,
+            tree_uri: None,
+            root_label: String::new(),
             files: vec![],
         },
         make_local_opener(),
     );
     assert!(refused.is_err());
+
+    srv.stop();
+}
+
+#[tokio::test]
+async fn folder_and_storage_local_fs_browse_stream_and_block_escape() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_secret = outside_dir.path().join("secret.txt");
+    std::fs::write(&outside_secret, b"do not leak").unwrap();
+
+    let cam_dir = root_dir.path().join("DCIM").join("Camera");
+    std::fs::create_dir_all(&cam_dir).unwrap();
+    let photo_bytes = b"simulated jpeg payload bytes for range check";
+    let photo_path = cam_dir.join("photo & shot.jpg");
+    std::fs::write(&photo_path, photo_bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&outside_secret, root_dir.path().join("escape_link"));
+    }
+
+    let srv = start_direct_server(
+        DirectTransferConfig {
+            bind_ip: "127.0.0.1".into(),
+            port: 0,
+            username: "drive-user".into(),
+            password: "StrongDrivePassword1".into(),
+            buffer_size_bytes: 1024 * 1024,
+            session_ttl_secs: 600,
+            share_kind: "storage".into(),
+            root_path: Some(root_dir.path().display().to_string()),
+            tree_uri: None,
+            root_label: "Internal Storage".into(),
+            files: vec![],
+        },
+        make_local_opener(),
+    )
+    .expect("start storage server");
+
+    let base = format!("http://127.0.0.1:{}", srv.state.port);
+    let client = reqwest::Client::new();
+    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+    // 1. Root PROPFIND lists DCIM/ collection with trailing slash and excludes escaped symlink
+    let pf_root = client
+        .request(propfind.clone(), format!("{base}/"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pf_root.status(), 207);
+    let root_xml = pf_root.text().await.unwrap();
+    assert!(root_xml.contains("<D:href>/DCIM/</D:href>"));
+    assert!(root_xml.contains("<D:collection/>"));
+    assert!(!root_xml.contains("escape_link"));
+
+    // 2. Nested PROPFIND lists encoded filename
+    let pf_cam = client
+        .request(propfind, format!("{base}/DCIM/Camera/"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pf_cam.status(), 207);
+    let cam_xml = pf_cam.text().await.unwrap();
+    assert!(cam_xml.contains("/DCIM/Camera/photo%20%26%20shot.jpg"));
+
+    // 3. HTML browser fallback renders breadcrumbs & folder links
+    let html_resp = client
+        .get(format!("{base}/DCIM/Camera/"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), 200);
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("Internal Storage"));
+    assert!(html.contains("Parent Folder"));
+    assert!(html.contains("/DCIM/Camera/photo%20%26%20shot.jpg?dl=1"));
+
+    // 4. Range & full download stream exact bytes while keeping storage share open (completed == false)
+    let partial = client
+        .get(format!("{base}/DCIM/Camera/photo%20%26%20shot.jpg"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .header("Range", "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.bytes().await.unwrap().as_ref(), &photo_bytes[..10]);
+
+    let full = client
+        .get(format!("{base}/DCIM/Camera/photo%20%26%20shot.jpg"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), 200);
+    assert_eq!(full.bytes().await.unwrap().as_ref(), photo_bytes);
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let st = srv.state.snapshot(true);
+    assert!(!st.completed, "storage share must remain open/browsable until stopped");
+    assert_eq!(st.share_kind, "storage");
+    assert_eq!(st.current_file_size, photo_bytes.len() as u64);
+    assert_eq!(st.current_file_bytes, photo_bytes.len() as u64);
+
+    // 5. Path traversal, symlink escape, and mutating WebDAV verbs are rejected
+    let trav = client
+        .get(format!("{base}/DCIM%2F..%2F..%2Fetc%2Fpasswd"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), 403);
+
+    let sym = client
+        .get(format!("{base}/escape_link"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(sym.status().as_u16(), 403 | 404));
+
+    let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+    let denied = client
+        .request(mkcol, format!("{base}/NewDir"))
+        .basic_auth("drive-user", Some("StrongDrivePassword1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    srv.stop();
+}
+
+#[tokio::test]
+async fn saf_tree_lister_browses_nested_folder_lazily() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip_path = dir.path().join("clip.bin");
+    let clip_bytes = b"saf document tree zero-copy stream payload";
+    std::fs::write(&clip_path, clip_bytes).unwrap();
+    let clip_uri = clip_path.display().to_string();
+
+    let lister: android_server::webdav::TreeLister = Arc::new(move |_tree, rel| {
+        match rel {
+            "" => Ok(vec![android_server::webdav::DavEntry {
+                name: "Sub".into(),
+                rel_path: "Sub".into(),
+                is_dir: true,
+                size: 0,
+                mime_type: String::new(),
+                modified_unix: 1_700_000_000,
+                uri: "content://fake/tree/sub".into(),
+                id: "sub1".into(),
+            }]),
+            "Sub" => Ok(vec![android_server::webdav::DavEntry {
+                name: "clip.bin".into(),
+                rel_path: "Sub/clip.bin".into(),
+                is_dir: false,
+                size: clip_bytes.len() as u64,
+                mime_type: "application/octet-stream".into(),
+                modified_unix: 1_700_000_005,
+                uri: clip_uri.clone(),
+                id: "clip1".into(),
+            }]),
+            _ => Ok(Vec::new()),
+        }
+    });
+
+    let srv = android_server::webdav::start_direct_server_with_lister(
+        DirectTransferConfig {
+            bind_ip: "127.0.0.1".into(),
+            port: 0,
+            username: "saf-user".into(),
+            password: "StrongSafPassword9".into(),
+            buffer_size_bytes: 1024 * 1024,
+            session_ttl_secs: 600,
+            share_kind: "folder".into(),
+            root_path: None,
+            tree_uri: Some("content://fake/tree".into()),
+            root_label: "My Videos".into(),
+            files: vec![],
+        },
+        make_local_opener(),
+        Some(lister),
+    )
+    .expect("start saf tree server");
+
+    let base = format!("http://127.0.0.1:{}", srv.state.port);
+    let client = reqwest::Client::new();
+    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+    let pf = client
+        .request(propfind.clone(), format!("{base}/"))
+        .basic_auth("saf-user", Some("StrongSafPassword9"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pf.status(), 207);
+    assert!(pf.text().await.unwrap().contains("<D:href>/Sub/</D:href>"));
+
+    let pf_sub = client
+        .request(propfind, format!("{base}/Sub/"))
+        .basic_auth("saf-user", Some("StrongSafPassword9"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pf_sub.status(), 207);
+    assert!(pf_sub.text().await.unwrap().contains("<D:href>/Sub/clip.bin</D:href>"));
+
+    let head = client
+        .head(format!("{base}/Sub/clip.bin"))
+        .basic_auth("saf-user", Some("StrongSafPassword9"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(
+        head.headers().get("content-length").unwrap().to_str().unwrap(),
+        clip_bytes.len().to_string()
+    );
+
+    let dl = client
+        .get(format!("{base}/Sub/clip.bin"))
+        .basic_auth("saf-user", Some("StrongSafPassword9"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), 200);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), clip_bytes);
+    assert!(!srv.state.snapshot(true).completed);
 
     srv.stop();
 }

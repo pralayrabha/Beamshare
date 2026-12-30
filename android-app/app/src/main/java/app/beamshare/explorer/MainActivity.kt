@@ -610,7 +610,10 @@ private fun PhoneStreamRoot(
                         hasAllFilesAccess = hasAllFilesAccess,
                         onRecordHistory = recordHistory
                     )
-                    AppPage.PC_DIRECT -> PcDirectTransferScreen()
+                    AppPage.PC_DIRECT -> PcDirectTransferScreen(
+                        hasAllFilesAccess = hasAllFilesAccess,
+                        onRequestAllFilesAccess = onRequestAllFilesAccess
+                    )
                     AppPage.HISTORY -> HistoryScreen(
                         items = history,
                         onClear = {

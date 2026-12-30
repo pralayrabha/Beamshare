@@ -37,6 +37,8 @@ data class DirectSelectedFile(
 
 data class PcDirectState(
     val running: Boolean = false,
+    val shareKind: String = "files", // "files" | "folder" | "storage"
+    val rootLabel: String = "",
     val mode: String = "hotspot", // "hotspot" | "wifi"
     val hotspotSsid: String = "",
     val hotspotPassword: String = "",
@@ -48,6 +50,8 @@ data class PcDirectState(
     val activeClientIp: String = "",
     val activeFile: String = "",
     val activeStreams: Int = 0,
+    val currentFileBytes: Long = 0L,
+    val currentFileSize: Long = 0L,
     val bytesTransferred: Long = 0L,
     val totalBytes: Long = 0L,
     val speedBps: Double = 0.0,
@@ -68,7 +72,8 @@ data class PcDirectState(
  * - Holds WakeLock + low-latency WifiLock so screen-off transfers stay alive and fast.
  * - Starts/stops Android LocalOnlyHotspot (when Hotspot mode is chosen).
  * - Monitors network disconnection via ConnectivityManager.NetworkCallback.
- * - Runs the temporary Rust WebDAV + HTML fallback server with unique credentials & TTL.
+ * - Runs the temporary Rust WebDAV + HTML fallback server with unique credentials & TTL
+ *   for Selected Files, a Selected Folder (filesystem or SAF tree), or Entire Storage.
  * - Cleans up server, credentials, hotspot, and locks on Stop, destroy, or task removal.
  */
 class PcDirectService : Service() {
@@ -79,6 +84,10 @@ class PcDirectService : Service() {
         const val ACTION_STOP = "app.beamshare.explorer.PC_DIRECT_STOP"
 
         const val EXTRA_MODE = "mode"
+        const val EXTRA_SHARE_KIND = "share_kind"
+        const val EXTRA_ROOT_PATH = "root_path"
+        const val EXTRA_TREE_URI = "tree_uri"
+        const val EXTRA_ROOT_LABEL = "root_label"
         const val EXTRA_BUFFER_MB = "buffer_mb"
         const val EXTRA_FILES_JSON = "files_json"
         const val EXTRA_PORT = "port"
@@ -101,7 +110,7 @@ class PcDirectService : Service() {
         fun resetTerminalState() {
             val cur = _state.value
             if (!cur.running) {
-                _state.value = PcDirectState(bufferSizeMb = cur.bufferSizeMb)
+                _state.value = PcDirectState(bufferSizeMb = cur.bufferSizeMb, shareKind = cur.shareKind)
             }
         }
     }
@@ -131,18 +140,27 @@ class PcDirectService : Service() {
         }
 
         val mode = intent?.getStringExtra(EXTRA_MODE)?.ifBlank { "hotspot" } ?: "hotspot"
+        val shareKind = intent?.getStringExtra(EXTRA_SHARE_KIND)?.ifBlank { "files" } ?: "files"
+        val rootPath = intent?.getStringExtra(EXTRA_ROOT_PATH).orEmpty()
+        val treeUri = intent?.getStringExtra(EXTRA_TREE_URI).orEmpty()
+        val rootLabel = intent?.getStringExtra(EXTRA_ROOT_LABEL).orEmpty()
         val bufferMb = (intent?.getIntExtra(EXTRA_BUFFER_MB, 2) ?: 2).coerceIn(1, 4)
         val requestedPort = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
         val filesJson = intent?.getStringExtra(EXTRA_FILES_JSON).orEmpty()
         activeMode = mode
 
         val filesArr = try {
-            JSONArray(filesJson)
+            if (filesJson.isBlank()) JSONArray() else JSONArray(filesJson)
         } catch (_: Exception) {
             JSONArray()
         }
-        if (filesArr.length() == 0) {
-            _state.value = PcDirectState(error = "Select at least one file before starting PC Direct Transfer.")
+        val hasRoot = rootPath.isNotBlank()
+        val hasTree = treeUri.isNotBlank()
+        if (!hasRoot && !hasTree && filesArr.length() == 0) {
+            _state.value = PcDirectState(
+                shareKind = shareKind,
+                error = "Select files, a folder, or storage before starting PC Direct Transfer."
+            )
             stopSelf()
             return START_NOT_STICKY
         }
@@ -158,6 +176,8 @@ class PcDirectService : Service() {
 
         _state.value = PcDirectState(
             running = false,
+            shareKind = shareKind,
+            rootLabel = rootLabel,
             mode = mode,
             bufferSizeMb = bufferMb,
             username = username,
@@ -174,10 +194,13 @@ class PcDirectService : Service() {
                         hotspotPassword = pass,
                         bindIp = ip
                     )
-                    launchRustServer(ip, requestedPort, username, password, bufferMb, filesArr, totalBytes)
+                    launchRustServer(
+                        ip, requestedPort, username, password, bufferMb,
+                        shareKind, rootPath, treeUri, rootLabel, filesArr, totalBytes
+                    )
                 },
                 onError = { err ->
-                    _state.value = PcDirectState(mode = mode, bufferSizeMb = bufferMb, error = err)
+                    _state.value = PcDirectState(shareKind = shareKind, mode = mode, bufferSizeMb = bufferMb, error = err)
                     releaseLocks()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -187,6 +210,7 @@ class PcDirectService : Service() {
             val ip = HotspotController.detectWifiIpv4()
             if (ip.isNullOrBlank()) {
                 _state.value = PcDirectState(
+                    shareKind = shareKind,
                     mode = mode,
                     bufferSizeMb = bufferMb,
                     error = "Connect Android to a local Wi-Fi network first (or switch to Android Hotspot mode)."
@@ -197,7 +221,10 @@ class PcDirectService : Service() {
                 return START_NOT_STICKY
             }
             registerWifiMonitor()
-            launchRustServer(ip, requestedPort, username, password, bufferMb, filesArr, totalBytes)
+            launchRustServer(
+                ip, requestedPort, username, password, bufferMb,
+                shareKind, rootPath, treeUri, rootLabel, filesArr, totalBytes
+            )
         }
 
         return START_NOT_STICKY
@@ -209,19 +236,27 @@ class PcDirectService : Service() {
         username: String,
         password: String,
         bufferMb: Int,
+        shareKind: String,
+        rootPath: String,
+        treeUri: String,
+        rootLabel: String,
         filesArr: JSONArray,
         totalBytes: Long
     ) {
         executor.execute {
-            val cfg = JSONObject()
+            val cfgObj = JSONObject()
                 .put("bind_ip", bindIp)
                 .put("port", preferredPort)
                 .put("username", username)
                 .put("password", password)
                 .put("buffer_size_bytes", bufferMb * 1024 * 1024)
                 .put("session_ttl_secs", SESSION_TTL_SECS)
+                .put("share_kind", shareKind)
+                .put("root_label", rootLabel)
                 .put("files", filesArr)
-                .toString()
+            if (rootPath.isNotBlank()) cfgObj.put("root_path", rootPath)
+            if (treeUri.isNotBlank()) cfgObj.put("tree_uri", treeUri)
+            val cfg = cfgObj.toString()
 
             val boundPort = try {
                 val p = PcDirectBridge.startDirectServer(cfg)
@@ -255,12 +290,19 @@ class PcDirectService : Service() {
 
             _state.value = _state.value.copy(
                 running = true,
+                shareKind = shareKind,
+                rootLabel = rootLabel,
                 bindIp = bindIp,
                 port = boundPort,
                 totalBytes = totalBytes,
                 error = null
             )
-            updateNotification("Waiting for Windows PC", "http://$bindIp:$boundPort/")
+            val scopeTitle = when (shareKind) {
+                "storage" -> "Sharing Storage to Windows"
+                "folder" -> "Sharing Folder to Windows"
+                else -> "Waiting for Windows PC"
+            }
+            updateNotification(scopeTitle, "http://$bindIp:$boundPort/")
             startPolling()
         }
     }
@@ -277,10 +319,14 @@ class PcDirectService : Service() {
                 val o = JSONObject(raw)
                 val cur = _state.value
                 val running = o.optBoolean("running", false)
+                val shareKind = o.optString("share_kind", cur.shareKind)
+                val rootLabel = o.optString("root_label", cur.rootLabel)
                 val expired = o.optBoolean("expired", false)
                 val cancelled = o.optBoolean("cancelled", false)
                 val completed = o.optBoolean("completed", false)
                 val activeStreams = o.optInt("active_streams", 0)
+                val curFileBytes = o.optLong("current_file_bytes", 0L)
+                val curFileSize = o.optLong("current_file_size", 0L)
                 val bytesDone = o.optLong("bytes_transferred", 0L)
                 val totalBytes = o.optLong("total_bytes", cur.totalBytes)
                 val speed = o.optDouble("speed_bps", 0.0)
@@ -295,9 +341,13 @@ class PcDirectService : Service() {
 
                 val next = cur.copy(
                     running = running,
+                    shareKind = shareKind,
+                    rootLabel = rootLabel,
                     activeClientIp = clientIp,
                     activeFile = activeFile,
                     activeStreams = activeStreams,
+                    currentFileBytes = curFileBytes,
+                    currentFileSize = curFileSize,
                     bytesTransferred = bytesDone,
                     totalBytes = totalBytes,
                     speedBps = speed,
@@ -324,7 +374,9 @@ class PcDirectService : Service() {
                         String.format(Locale.US, "%d file(s) • Avg %.1f MB/s", doneFiles, avgMbps)
                     )
                 } else if (activeStreams > 0) {
-                    val pct = if (totalBytes > 0L) ((bytesDone * 100L) / totalBytes).coerceIn(0, 100) else 0
+                    val progNum = if (shareKind == "files") bytesDone else curFileBytes
+                    val progDen = if (shareKind == "files") totalBytes else curFileSize
+                    val pct = if (progDen > 0L) ((progNum * 100L) / progDen).coerceIn(0, 100) else 0
                     val mbps = speed / (1024.0 * 1024.0)
                     updateNotification(
                         "Sending to $clientIp ($pct%)",

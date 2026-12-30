@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.widget.Toast
@@ -49,12 +50,14 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Button
@@ -97,26 +100,40 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-private enum class PcDirectStep { SELECT_FILES, CHOOSE_MODE }
-private enum class PcDirectView { SELECT_FILES, CHOOSE_MODE, WAITING, ACTIVE_TRANSFER, COMPLETED }
+private enum class PcDirectStep { SELECT_SOURCE, CHOOSE_MODE }
+private enum class PcDirectView { SELECT_SOURCE, CHOOSE_MODE, WAITING, ACTIVE_TRANSFER, COMPLETED }
 
 @Composable
-internal fun PcDirectTransferScreen() {
+internal fun PcDirectTransferScreen(
+    hasAllFilesAccess: Boolean,
+    onRequestAllFilesAccess: () -> Unit
+) {
     val context = LocalContext.current
     val st by PcDirectService.state.collectAsState()
 
+    var shareKind by remember { mutableStateOf(st.shareKind.ifBlank { "files" }) } // "files" | "folder" | "storage"
     var selectedFiles by remember { mutableStateOf<List<DirectSelectedFile>>(emptyList()) }
+    var selectedFolderUri by remember { mutableStateOf("") }
+    var selectedFolderPath by remember { mutableStateOf("") }
+    var selectedFolderLabel by remember { mutableStateOf("") }
+
     var bufferMb by remember { mutableIntStateOf(st.bufferSizeMb.coerceIn(1, 4)) }
     var chosenMode by remember { mutableStateOf(st.mode.ifBlank { "hotspot" }) }
-    var step by remember { mutableStateOf(PcDirectStep.SELECT_FILES) }
+    var step by remember { mutableStateOf(PcDirectStep.SELECT_SOURCE) }
     var starting by remember { mutableStateOf(false) }
     var awaitingReset by remember { mutableStateOf(false) }
-    var clearFilesAfterReset by remember { mutableStateOf(false) }
+    var clearAfterReset by remember { mutableStateOf(false) }
+
+    val storageRootPath = remember {
+        Environment.getExternalStorageDirectory()?.absolutePath?.ifBlank { "/storage/emulated/0" }
+            ?: "/storage/emulated/0"
+    }
 
     LaunchedEffect(st.running, st.error, st.cancelled, st.completed) {
         if (st.running || st.error != null || st.cancelled || st.completed) {
@@ -124,23 +141,31 @@ internal fun PcDirectTransferScreen() {
         }
         if (awaitingReset && !st.running) {
             PcDirectService.resetTerminalState()
-            if (clearFilesAfterReset) {
+            if (clearAfterReset) {
                 selectedFiles = emptyList()
+                selectedFolderUri = ""
+                selectedFolderPath = ""
+                selectedFolderLabel = ""
             }
-            step = PcDirectStep.SELECT_FILES
+            step = PcDirectStep.SELECT_SOURCE
             awaitingReset = false
-            clearFilesAfterReset = false
+            clearAfterReset = false
         }
     }
 
-    val stopSharing: (resetAfter: Boolean, clearFiles: Boolean) -> Unit = { resetAfter, clearFiles ->
+    val stopSharing: (resetAfter: Boolean, clearSelection: Boolean) -> Unit = { resetAfter, clearSelection ->
         starting = false
         if (resetAfter) {
-            clearFilesAfterReset = clearFiles
+            clearAfterReset = clearSelection
             if (!st.running) {
                 PcDirectService.resetTerminalState()
-                if (clearFiles) selectedFiles = emptyList()
-                step = PcDirectStep.SELECT_FILES
+                if (clearSelection) {
+                    selectedFiles = emptyList()
+                    selectedFolderUri = ""
+                    selectedFolderPath = ""
+                    selectedFolderLabel = ""
+                }
+                step = PcDirectStep.SELECT_SOURCE
             } else {
                 awaitingReset = true
             }
@@ -153,42 +178,82 @@ internal fun PcDirectTransferScreen() {
         } catch (_: Throwable) {
             if (resetAfter) {
                 PcDirectService.resetTerminalState()
-                if (clearFiles) selectedFiles = emptyList()
-                step = PcDirectStep.SELECT_FILES
+                if (clearSelection) {
+                    selectedFiles = emptyList()
+                    selectedFolderUri = ""
+                    selectedFolderPath = ""
+                    selectedFolderLabel = ""
+                }
+                step = PcDirectStep.SELECT_SOURCE
                 awaitingReset = false
-                clearFilesAfterReset = false
+                clearAfterReset = false
             }
         }
     }
 
+    val canProceed = when (shareKind) {
+        "files" -> selectedFiles.isNotEmpty()
+        "folder" -> selectedFolderPath.isNotBlank() || selectedFolderUri.isNotBlank()
+        "storage" -> hasAllFilesAccess
+        else -> false
+    }
+
+    val sourceSummary = when (shareKind) {
+        "folder" -> "Folder: ${selectedFolderLabel.ifBlank { "Selected Folder" }}"
+        "storage" -> "Entire Internal Storage ($storageRootPath)"
+        else -> "${selectedFiles.size} file(s) • ${formatSize(selectedFiles.sumOf { it.size })}"
+    }
+
     val view = when {
-        st.completed -> PcDirectView.COMPLETED
-        st.running && (st.activeStreams > 0 || st.bytesTransferred > 0L) -> PcDirectView.ACTIVE_TRANSFER
+        st.completed && st.shareKind == "files" -> PcDirectView.COMPLETED
+        st.running && (st.activeStreams > 0 || (st.shareKind == "files" && st.bytesTransferred > 0L)) ->
+            PcDirectView.ACTIVE_TRANSFER
         st.running -> PcDirectView.WAITING
         step == PcDirectStep.CHOOSE_MODE -> PcDirectView.CHOOSE_MODE
-        else -> PcDirectView.SELECT_FILES
+        else -> PcDirectView.SELECT_SOURCE
     }
 
     val startServiceWithCurrentConfig: () -> Unit = {
-        val arr = JSONArray()
-        selectedFiles.forEach { f ->
-            arr.put(
-                JSONObject()
-                    .put("id", f.id)
-                    .put("name", f.name)
-                    .put("uri", f.uri)
-                    .put("size", f.size)
-                    .put("mime_type", f.mimeType)
-                    .put("modified_unix", f.modifiedUnix)
-            )
-        }
-        starting = true
         val intent = Intent(context, PcDirectService::class.java).apply {
             action = PcDirectService.ACTION_START
             putExtra(PcDirectService.EXTRA_MODE, chosenMode)
+            putExtra(PcDirectService.EXTRA_SHARE_KIND, shareKind)
             putExtra(PcDirectService.EXTRA_BUFFER_MB, bufferMb.coerceIn(1, 4))
-            putExtra(PcDirectService.EXTRA_FILES_JSON, arr.toString())
+            when (shareKind) {
+                "storage" -> {
+                    putExtra(PcDirectService.EXTRA_ROOT_PATH, storageRootPath)
+                    putExtra(PcDirectService.EXTRA_ROOT_LABEL, "Internal Storage")
+                }
+                "folder" -> {
+                    if (selectedFolderPath.isNotBlank()) {
+                        putExtra(PcDirectService.EXTRA_ROOT_PATH, selectedFolderPath)
+                    } else {
+                        putExtra(PcDirectService.EXTRA_TREE_URI, selectedFolderUri)
+                    }
+                    putExtra(
+                        PcDirectService.EXTRA_ROOT_LABEL,
+                        selectedFolderLabel.ifBlank { "Shared Folder" }
+                    )
+                }
+                else -> {
+                    val arr = JSONArray()
+                    selectedFiles.forEach { f ->
+                        arr.put(
+                            JSONObject()
+                                .put("id", f.id)
+                                .put("name", f.name)
+                                .put("uri", f.uri)
+                                .put("size", f.size)
+                                .put("mime_type", f.mimeType)
+                                .put("modified_unix", f.modifiedUnix)
+                        )
+                    }
+                    putExtra(PcDirectService.EXTRA_FILES_JSON, arr.toString())
+                    putExtra(PcDirectService.EXTRA_ROOT_LABEL, "Selected Files")
+                }
+            }
         }
+        starting = true
         try {
             ContextCompat.startForegroundService(context, intent)
         } catch (e: Throwable) {
@@ -217,6 +282,31 @@ internal fun PcDirectTransferScreen() {
         }
     }
 
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Throwable) {
+            }
+            val direct = PhoneStreamClient.resolveTreeUriToPath(uri)
+            val usablePath = direct?.takeIf { path ->
+                val f = File(path)
+                f.isDirectory && f.canRead()
+            }.orEmpty()
+            selectedFolderUri = uri.toString()
+            selectedFolderPath = usablePath
+            selectedFolderLabel = if (usablePath.isNotBlank()) {
+                File(usablePath).name.ifBlank { PhoneStreamClient.folderDisplayLabel(usablePath) }
+            } else {
+                extractTreeDisplayName(uri)
+            }
+            shareKind = "folder"
+        }
+    }
+
     AnimatedContent(
         targetState = view,
         transitionSpec = {
@@ -226,17 +316,37 @@ internal fun PcDirectTransferScreen() {
         label = "pc_direct_view"
     ) { activeView ->
         when (activeView) {
-            PcDirectView.SELECT_FILES -> SendToPcScreen(
+            PcDirectView.SELECT_SOURCE -> SendToPcScreen(
+                shareKind = shareKind,
+                onSelectShareKind = { shareKind = it },
                 selectedFiles = selectedFiles,
+                selectedFolderLabel = selectedFolderLabel,
+                selectedFolderPath = selectedFolderPath,
+                selectedFolderUri = selectedFolderUri,
+                storageRootPath = storageRootPath,
+                hasAllFilesAccess = hasAllFilesAccess,
+                onRequestAllFilesAccess = onRequestAllFilesAccess,
                 bufferMb = bufferMb,
                 errorBanner = st.error,
+                canProceed = canProceed,
                 onPickFiles = { filePicker.launch(arrayOf("*/*")) },
+                onPickFolder = { folderPicker.launch(null) },
+                onClearFolder = {
+                    selectedFolderUri = ""
+                    selectedFolderPath = ""
+                    selectedFolderLabel = ""
+                },
                 onRemoveFile = { id -> selectedFiles = selectedFiles.filterNot { it.id == id } },
                 onClearFiles = { selectedFiles = emptyList() },
                 onChangeBufferMb = { bufferMb = it.coerceIn(1, 4) },
                 onContinue = {
-                    if (selectedFiles.isEmpty()) {
-                        Toast.makeText(context, "Select at least one file first", Toast.LENGTH_SHORT).show()
+                    if (!canProceed) {
+                        val msg = when (shareKind) {
+                            "folder" -> "Choose a folder first"
+                            "storage" -> "Grant All Files Access first"
+                            else -> "Select at least one file first"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     } else {
                         PcDirectService.resetTerminalState()
                         step = PcDirectStep.CHOOSE_MODE
@@ -245,15 +355,15 @@ internal fun PcDirectTransferScreen() {
             )
 
             PcDirectView.CHOOSE_MODE -> ConnectionModeScreen(
-                fileCount = selectedFiles.size,
-                totalBytes = selectedFiles.sumOf { it.size },
+                sourceSummary = sourceSummary,
+                shareKind = shareKind,
                 chosenMode = chosenMode,
                 bufferMb = bufferMb,
                 starting = starting,
                 errorBanner = st.error,
                 onBack = {
                     if (starting) stopSharing(false, false)
-                    step = PcDirectStep.SELECT_FILES
+                    step = PcDirectStep.SELECT_SOURCE
                 },
                 onSelectMode = { chosenMode = it },
                 onStartApproved = startServiceWithCurrentConfig,
@@ -263,7 +373,7 @@ internal fun PcDirectTransferScreen() {
             PcDirectView.WAITING -> WaitingForWindowsScreen(
                 state = st,
                 onStop = { stopSharing(false, false) },
-                onEditFiles = { stopSharing(true, false) }
+                onChangeSource = { stopSharing(true, false) }
             )
 
             PcDirectView.ACTIVE_TRANSFER -> ActiveTransferScreen(
@@ -282,10 +392,21 @@ internal fun PcDirectTransferScreen() {
 
 @Composable
 private fun SendToPcScreen(
+    shareKind: String,
+    onSelectShareKind: (String) -> Unit,
     selectedFiles: List<DirectSelectedFile>,
+    selectedFolderLabel: String,
+    selectedFolderPath: String,
+    selectedFolderUri: String,
+    storageRootPath: String,
+    hasAllFilesAccess: Boolean,
+    onRequestAllFilesAccess: () -> Unit,
     bufferMb: Int,
     errorBanner: String?,
+    canProceed: Boolean,
     onPickFiles: () -> Unit,
+    onPickFolder: () -> Unit,
+    onClearFolder: () -> Unit,
     onRemoveFile: (String) -> Unit,
     onClearFiles: () -> Unit,
     onChangeBufferMb: (Int) -> Unit,
@@ -322,16 +443,34 @@ private fun SendToPcScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Send to Windows PC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            "Zero-install transfer via Windows File Explorer or browser",
+                            "Zero-install read-only drive via Windows File Explorer or browser",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
                 Text(
-                    "Uses Android Storage Access Framework — no All Files Access needed. Only the files you pick below are shared, read-only, with unique session credentials.",
+                    "Share specific files, a folder tree, or your entire internal storage over local Wi-Fi or hotspot with unique session credentials.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // 3-way scope selector: Files | Folder | Storage
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(
+                Triple("files", "Files", Icons.Rounded.InsertDriveFile),
+                Triple("folder", "Folder", Icons.Rounded.Folder),
+                Triple("storage", "Storage", Icons.Rounded.Storage)
+            ).forEach { (id, label, icon) ->
+                val selected = shareKind == id
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectShareKind(id) },
+                    leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(label, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1) },
+                    modifier = Modifier.weight(1f)
                 )
             }
         }
@@ -346,90 +485,221 @@ private fun SendToPcScreen(
             }
         }
 
-        OutlinedButton(
-            onClick = onPickFiles,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(999.dp)
-        ) {
-            Icon(Icons.Rounded.FolderOpen, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                if (selectedFiles.isEmpty()) "Select Files to Share" else "Add More Files",
-                fontWeight = FontWeight.Bold
-            )
-        }
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+        when (shareKind) {
+            "files" -> {
+                OutlinedButton(
+                    onClick = onPickFiles,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = RoundedCornerShape(999.dp)
                 ) {
-                    Column {
-                        Text(
-                            "Selected Files (${selectedFiles.size})",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
-                        )
-                        Text(
-                            "Total size: ${formatSize(totalSize)}",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (selectedFiles.isNotEmpty()) {
-                        TextButton(onClick = onClearFiles) {
-                            Text("Clear", color = Color(0xFFE11D48), fontSize = 12.sp)
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (selectedFiles.isEmpty()) "Select Files to Share" else "Add More Files",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("Selected Files (${selectedFiles.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text(
+                                    "Total size: ${formatSize(totalSize)}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (selectedFiles.isNotEmpty()) {
+                                TextButton(onClick = onClearFiles) {
+                                    Text("Clear", color = Color(0xFFE11D48), fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        if (selectedFiles.isEmpty()) {
+                            Text(
+                                "Uses Android Storage Access Framework — no All Files Access needed. Only selected files are shared.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            selectedFiles.forEach { file ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            file.name,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${formatSize(file.size)} • ${file.mimeType.ifBlank { "file" }}",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(onClick = { onRemoveFile(file.id) }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Remove", tint = Color(0xFFE11D48), modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
 
-                if (selectedFiles.isEmpty()) {
+            "folder" -> {
+                OutlinedButton(
+                    onClick = onPickFolder,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        "Pick videos, photos, archives, documents, or large files. Nothing is copied or buffered in RAM.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        if (selectedFolderUri.isBlank() && selectedFolderPath.isBlank()) "Choose Folder to Share" else "Change Folder",
+                        fontWeight = FontWeight.Bold
                     )
-                } else {
-                    selectedFiles.forEach { file ->
+                }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                Icons.Rounded.InsertDriveFile,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp)
+                            Text("Shared Folder", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            if (selectedFolderUri.isNotBlank() || selectedFolderPath.isNotBlank()) {
+                                TextButton(onClick = onClearFolder) {
+                                    Text("Clear", color = Color(0xFFE11D48), fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        if (selectedFolderUri.isBlank() && selectedFolderPath.isBlank()) {
+                            Text(
+                                "Pick any folder (e.g. DCIM, Movies, Documents, or SD card). Windows Explorer and browsers can browse subfolders lazily — no All Files Access needed.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    file.name,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    "${formatSize(file.size)} • ${file.mimeType.ifBlank { "file" }}",
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = Color(0xFFD97706), modifier = Modifier.size(28.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(selectedFolderLabel.ifBlank { "Selected Folder" }, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text(
+                                        if (selectedFolderPath.isNotBlank()) "Direct fast path: $selectedFolderPath"
+                                        else "SAF DocumentTree mode (read-only)",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
-                            IconButton(onClick = { onRemoveFile(file.id) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "Remove", tint = Color(0xFFE11D48), modifier = Modifier.size(18.dp))
+                            Text(
+                                "The folder stays mounted and browsable until you tap Stop Sharing or the 30-minute session expires.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                if (!hasAllFilesAccess) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7)),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Rounded.Storage, contentDescription = null, tint = Color(0xFF92400E))
+                                Text("All Files Access Required", fontWeight = FontWeight.Bold, color = Color(0xFF92400E))
                             }
+                            Text(
+                                "To browse your entire internal storage ($storageRootPath) from Windows File Explorer, grant All Files Access. Or switch to Files/Folder mode above without this permission.",
+                                fontSize = 12.sp,
+                                color = Color(0xFF78350F)
+                            )
+                            Button(onClick = onRequestAllFilesAccess, shape = RoundedCornerShape(999.dp)) {
+                                Text("Open Settings", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                } else {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .background(Color(0xFF059669).copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.Storage, contentDescription = null, tint = Color(0xFF059669))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Entire Internal Storage", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                    Text(
+                                        storageRootPath,
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = Color(0xFF059669)
+                                    )
+                                }
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = "Ready", tint = Color(0xFF059669))
+                            }
+                            Text(
+                                "Strictly read-only with symlink-escape & path-traversal protection, private LAN IP filtering, Digest Auth, and automatic credential revocation when stopped.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -484,7 +754,7 @@ private fun SendToPcScreen(
                 }
                 AnimatedVisibility(visible = showSmbNote) {
                     Text(
-                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3 Explorer browsing. PC Direct Transfer serves authenticated read-only WebDAV (works in File Explorer via Add a Network Location) plus a built-in HTTP browser download page with no file-size limit.",
+                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3 Explorer browsing. PC Direct Transfer serves authenticated read-only WebDAV (works in File Explorer via Add a Network Location) plus a built-in HTTP browser explorer with no file-size limit.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -492,28 +762,29 @@ private fun SendToPcScreen(
             }
         }
 
+        val buttonLabel = when (shareKind) {
+            "folder" -> "Share Folder to Windows"
+            "storage" -> "Share Storage to Windows"
+            else -> if (selectedFiles.isEmpty()) "Send to Windows" else "Send to Windows (${selectedFiles.size})"
+        }
         Button(
             onClick = onContinue,
-            enabled = selectedFiles.isNotEmpty(),
+            enabled = canProceed,
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
             modifier = Modifier.fillMaxWidth().height(54.dp),
             shape = RoundedCornerShape(999.dp)
         ) {
             Icon(Icons.Rounded.Computer, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text(
-                if (selectedFiles.isEmpty()) "Send to Windows" else "Send to Windows (${selectedFiles.size})",
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp
-            )
+            Text(buttonLabel, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         }
     }
 }
 
 @Composable
 private fun ConnectionModeScreen(
-    fileCount: Int,
-    totalBytes: Long,
+    sourceSummary: String,
+    shareKind: String,
     chosenMode: String,
     bufferMb: Int,
     starting: Boolean,
@@ -593,9 +864,11 @@ private fun ConnectionModeScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Choose Connection Mode", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                 Text(
-                    "$fileCount file(s) • ${formatSize(totalBytes)} • $bufferMb MiB buffer",
+                    "$sourceSummary • $bufferMb MiB buffer",
                     fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             IconButton(onClick = {
@@ -649,7 +922,11 @@ private fun ConnectionModeScreen(
             ) {
                 Icon(Icons.Rounded.Shield, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(20.dp))
                 Text(
-                    "Sharing starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing.",
+                    when (shareKind) {
+                        "storage" -> "Sharing your full internal storage (read-only) starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing."
+                        "folder" -> "Sharing your selected folder (read-only) starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing."
+                        else -> "Sharing starts only after you approve below. Credentials auto-expire after 30 minutes and are revoked immediately when you tap Stop Sharing."
+                    },
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -746,7 +1023,7 @@ private fun ModeOptionCard(
 private fun WaitingForWindowsScreen(
     state: PcDirectState,
     onStop: () -> Unit,
-    onEditFiles: () -> Unit
+    onChangeSource: () -> Unit
 ) {
     val context = LocalContext.current
     var showGuide by remember { mutableStateOf(true) }
@@ -754,6 +1031,24 @@ private fun WaitingForWindowsScreen(
     val uncPath = "\\\\${state.bindIp}@${state.port}\\DavWWWRoot\\"
     val ttlMin = (state.remainingTtlSecs / 60L).coerceAtLeast(0L)
     val ttlSec = (state.remainingTtlSecs % 60L).coerceAtLeast(0L)
+
+    val headline = when (state.shareKind) {
+        "storage" -> if (state.activeClientIp.isNotBlank()) "Storage Connected" else "Storage Ready for Windows…"
+        "folder" -> if (state.activeClientIp.isNotBlank()) "Folder Connected" else "Folder Ready for Windows…"
+        else -> "Waiting for Windows PC…"
+    }
+    val subline = when (state.shareKind) {
+        "storage", "folder" -> {
+            val lbl = state.rootLabel.ifBlank { if (state.shareKind == "storage") "Internal Storage" else "Shared Folder" }
+            val served = if (state.bytesTransferred > 0L) " • ${formatSize(state.bytesTransferred)} sent" else ""
+            String.format(Locale.US, "%s%s • Expires in %02d:%02d", lbl, served, ttlMin, ttlSec)
+        }
+        else -> String.format(
+            Locale.US,
+            "%d file(s) • %s • Session expires in %02d:%02d",
+            state.totalFiles, formatSize(state.totalBytes), ttlMin, ttlSec
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -777,18 +1072,32 @@ private fun WaitingForWindowsScreen(
                         modifier = Modifier.size(62.dp).background(Color(0xFF10B981), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Rounded.Computer, contentDescription = null, tint = Color.White, modifier = Modifier.size(32.dp))
+                        val icon = when (state.shareKind) {
+                            "storage" -> Icons.Rounded.Storage
+                            "folder" -> Icons.Rounded.Folder
+                            else -> Icons.Rounded.Computer
+                        }
+                        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(32.dp))
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 11.dp)
-                    Text("Waiting for Windows PC…", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(headline, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 }
                 Text(
-                    String.format(Locale.US, "%d file(s) • %s • Session expires in %02d:%02d", state.totalFiles, formatSize(state.totalBytes), ttlMin, ttlSec),
+                    subline,
                     fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
                 )
+                if (state.activeClientIp.isNotBlank() && state.shareKind != "files") {
+                    Text(
+                        "Connected PC: ${state.activeClientIp}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF059669)
+                    )
+                }
             }
         }
 
@@ -892,7 +1201,7 @@ private fun WaitingForWindowsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            "• Large files (50 MB – 100 GB): Windows File Explorer's built-in WebClient enforces a 50 MB default limit unless FileSizeLimitInBytes is raised in the Windows registry. For huge files with zero registry changes, open the URL above in Edge or Chrome.",
+                            "• Large files (50 MB – 100 GB): Windows File Explorer's built-in WebClient enforces a 50 MB default limit unless FileSizeLimitInBytes is raised in the Windows registry. For huge files with zero registry changes, open the URL above in Edge or Chrome (folder browsing & breadcrumbs included).",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -908,11 +1217,11 @@ private fun WaitingForWindowsScreen(
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
-                onClick = onEditFiles,
+                onClick = onChangeSource,
                 modifier = Modifier.weight(1f).height(50.dp),
                 shape = RoundedCornerShape(999.dp)
             ) {
-                Text("Change Files")
+                Text(if (state.shareKind == "files") "Change Files" else "Change Source")
             }
             Button(
                 onClick = onStop,
@@ -957,8 +1266,11 @@ private fun ActiveTransferScreen(
     state: PcDirectState,
     onCancel: () -> Unit
 ) {
-    val progress = if (state.totalBytes > 0L) {
-        (state.bytesTransferred.toDouble() / state.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+    val isBatch = state.shareKind == "files" && state.totalBytes > 0L
+    val progDone = if (isBatch) state.bytesTransferred else state.currentFileBytes
+    val progTotal = if (isBatch) state.totalBytes else state.currentFileSize
+    val progress = if (progTotal > 0L) {
+        (progDone.toDouble() / progTotal.toDouble()).toFloat().coerceIn(0f, 1f)
     } else {
         0f
     }
@@ -1047,12 +1359,14 @@ private fun ActiveTransferScreen(
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        "${formatSize(state.bytesTransferred)} / ${formatSize(state.totalBytes)}",
+                        if (isBatch) "${formatSize(state.bytesTransferred)} / ${formatSize(state.totalBytes)}"
+                        else "${formatSize(progDone)} / ${formatSize(progTotal)}",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "${state.completedFiles}/${state.totalFiles} files • ${state.bufferSizeMb} MiB pool",
+                        if (isBatch) "${state.completedFiles}/${state.totalFiles} files • ${state.bufferSizeMb} MiB pool"
+                        else "Total served: ${formatSize(state.bytesTransferred)} • ${state.bufferSizeMb} MiB",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1078,7 +1392,7 @@ private fun ActiveTransferScreen(
         ) {
             Icon(Icons.Rounded.Close, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("Cancel Transfer", fontWeight = FontWeight.Bold)
+            Text(if (state.shareKind == "files") "Cancel Transfer" else "Stop Sharing", fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -1219,6 +1533,16 @@ private fun StatBlock(label: String, value: String) {
         Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(2.dp))
         Text(value, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+private fun extractTreeDisplayName(uri: Uri): String {
+    return try {
+        val docId = DocumentsContract.getTreeDocumentId(uri)
+        val raw = docId.substringAfter(':', docId).trim('/')
+        raw.substringAfterLast('/', raw).ifBlank { "Shared Folder" }
+    } catch (_: Throwable) {
+        "Shared Folder"
     }
 }
 
