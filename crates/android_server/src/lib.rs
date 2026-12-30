@@ -1,6 +1,7 @@
 pub mod mdns;
 pub mod path_guard;
 pub mod server;
+pub mod webdav;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -332,4 +333,184 @@ fn detect_android_model() -> Option<String> {
         return Some(model);
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// PC Direct Transfer (Read-Only WebDAV + HTTP Browser Fallback) JNI Bridge
+// ---------------------------------------------------------------------------
+
+struct DirectJniBridge {
+    vm: jni::JavaVM,
+    bridge_class: jni::objects::GlobalRef,
+}
+
+static DIRECT_SLOT: OnceLock<Mutex<Option<crate::webdav::RunningDirectServer>>> = OnceLock::new();
+static DIRECT_LAST_ERR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn direct_slot() -> &'static Mutex<Option<crate::webdav::RunningDirectServer>> {
+    DIRECT_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn set_direct_error(msg: impl Into<String>) {
+    let slot = DIRECT_LAST_ERR.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = slot.lock() {
+        *g = msg.into();
+    }
+}
+
+pub fn stop_direct_server_internal() {
+    let taken = direct_slot().lock().ok().and_then(|mut g| g.take());
+    if let Some(srv) = taken {
+        srv.stop();
+    }
+}
+
+pub fn direct_status_json_internal() -> String {
+    let status = direct_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.snapshot(true)));
+    match status {
+        Some(st) => serde_json::to_string(&st).unwrap_or_else(|_| r#"{"running":false}"#.into()),
+        None => r#"{"running":false,"expired":false,"cancelled":false,"completed":false,"active_streams":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":2}"#.into(),
+    }
+}
+
+/// JNI export: `PcDirectBridge.startDirectServer(configJson: String): Int` (returns bound port or -1 on error)
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_startDirectServer<'local>(
+    mut env: JNIEnv<'local>,
+    thiz: jni::objects::JObject<'local>,
+    config_json: JString<'local>,
+) -> jint {
+    set_direct_error("");
+    let raw: String = match env.get_string(&config_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            set_direct_error(format!("Invalid config JSON string: {e}"));
+            return -1;
+        }
+    };
+    let config: crate::webdav::DirectTransferConfig = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            set_direct_error(format!("Failed to parse PC Direct Transfer config: {e}"));
+            return -1;
+        }
+    };
+
+    let vm = match env.get_java_vm() {
+        Ok(v) => v,
+        Err(e) => {
+            set_direct_error(format!("JavaVM unavailable: {e}"));
+            return -1;
+        }
+    };
+    // Kotlin `object` non-@JvmStatic external methods receive the singleton instance (`jobject`),
+    // so resolve its `jclass` explicitly before invoking static method `openContentUriFd`.
+    let bridge_cls = match env.get_object_class(&thiz) {
+        Ok(c) => c,
+        Err(e) => {
+            set_direct_error(format!("Failed to resolve PcDirectBridge class: {e}"));
+            return -1;
+        }
+    };
+    let global_ref = match env.new_global_ref(&bridge_cls) {
+        Ok(r) => r,
+        Err(e) => {
+            set_direct_error(format!("GlobalRef failed: {e}"));
+            return -1;
+        }
+    };
+    let bridge = std::sync::Arc::new(DirectJniBridge {
+        vm,
+        bridge_class: global_ref,
+    });
+
+    let opener: crate::webdav::FdOpener = std::sync::Arc::new(move |uri: &str| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let mut env = bridge
+                .vm
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let juri = env
+                .new_string(uri)
+                .map_err(|e| format!("JNI string failed: {e}"))?;
+            let fd_val = env
+                .call_static_method(
+                    &bridge.bridge_class,
+                    "openContentUriFd",
+                    "(Ljava/lang/String;)I",
+                    &[(&juri).into()],
+                )
+                .map_err(|e| format!("openContentUriFd call failed: {e}"))?
+                .i()
+                .map_err(|e| format!("openContentUriFd return error: {e}"))?;
+            if fd_val < 0 {
+                return Err("Android ContentResolver could not open selected file.".into());
+            }
+            // SAFETY: Kotlin called ParcelFileDescriptor.detachFd(), transferring sole ownership of fd to Rust.
+            let file = unsafe { std::fs::File::from_raw_fd(fd_val) };
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = uri;
+            Err("Android ContentResolver FD opening is only available on Android.".into())
+        }
+    });
+
+    stop_direct_server_internal();
+    match crate::webdav::start_direct_server(config, opener) {
+        Ok(srv) => {
+            let port = srv.state.port as jint;
+            if let Ok(mut g) = direct_slot().lock() {
+                *g = Some(srv);
+            }
+            port
+        }
+        Err(e) => {
+            error!("PC Direct Transfer failed to start: {e}");
+            set_direct_error(e);
+            -1
+        }
+    }
+}
+
+/// JNI export: `PcDirectBridge.getDirectStatusJson(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_getDirectStatusJson<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    env.new_string(direct_status_json_internal())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `PcDirectBridge.getDirectLastError(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_getDirectLastError<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    let msg = DIRECT_LAST_ERR
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    env.new_string(msg)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `PcDirectBridge.stopDirectServer()`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_PcDirectBridge_stopDirectServer<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    stop_direct_server_internal();
 }

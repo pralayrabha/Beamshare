@@ -110,7 +110,7 @@ private const val KEY_SHARE_ROOT = "share_root_path"
 private const val KEY_THEME_MODE = "theme_mode"
 private const val MAX_HISTORY = 300
 
-private enum class AppPage { HOME, SHARE, BROWSE, HISTORY, SETTINGS, PRIVACY }
+private enum class AppPage { HOME, SHARE, BROWSE, PC_DIRECT, HISTORY, SETTINGS, PRIVACY }
 
 private fun loadDownloadDirSetting(ctx: Context): String =
     ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).getString(KEY_DOWNLOAD_DIR, "").orEmpty()
@@ -366,6 +366,7 @@ private fun PhoneStreamRoot(
     var downloadDirOrUri by remember { mutableStateOf(loadDownloadDirSetting(context)) }
     var shareRootPath by remember { mutableStateOf(loadShareRootSetting(context)) }
     val historyTick by FileServerService.historyTick.collectAsState()
+    val pcDirectState by PcDirectService.state.collectAsState()
 
     val recordHistory: (String, String, String, Long, String) -> Unit = { action, fileName, peerName, size, detail ->
         val updated = (listOf(HistoryEntry(action, fileName, peerName, size, detail, System.currentTimeMillis())) + history)
@@ -463,6 +464,26 @@ private fun PhoneStreamRoot(
                     modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
                 )
                 NavigationDrawerItem(
+                    icon = { Icon(Icons.Rounded.Computer, contentDescription = null) },
+                    label = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("PC Direct Transfer")
+                            if (pcDirectState.running) {
+                                PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                            }
+                        }
+                    },
+                    selected = currentPage == AppPage.PC_DIRECT,
+                    onClick = {
+                        currentPage = AppPage.PC_DIRECT
+                        scope.launch { drawerState.close() }
+                    },
+                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                )
+                NavigationDrawerItem(
                     icon = { Icon(Icons.Rounded.History, contentDescription = null) },
                     label = { Text("History (${history.size})") },
                     selected = currentPage == AppPage.HISTORY,
@@ -544,6 +565,7 @@ private fun PhoneStreamRoot(
                                 AppPage.HOME -> "PhoneStream"
                                 AppPage.SHARE -> "Share Device"
                                 AppPage.BROWSE -> "Stream Device"
+                                AppPage.PC_DIRECT -> "PC Direct Transfer"
                                 AppPage.HISTORY -> "History"
                                 AppPage.SETTINGS -> "Settings"
                                 AppPage.PRIVACY -> "Privacy & Policy"
@@ -586,6 +608,7 @@ private fun PhoneStreamRoot(
                         hasAllFilesAccess = hasAllFilesAccess,
                         onRecordHistory = recordHistory
                     )
+                    AppPage.PC_DIRECT -> PcDirectTransferScreen()
                     AppPage.HISTORY -> HistoryScreen(
                         items = history,
                         onClear = {
@@ -614,7 +637,7 @@ private fun PhoneStreamRoot(
 }
 
 @Composable
-private fun rememberReduceMotion(): Boolean {
+internal fun rememberReduceMotion(): Boolean {
     val context = LocalContext.current
     return remember(context) {
         try {
@@ -630,7 +653,7 @@ private fun rememberReduceMotion(): Boolean {
 }
 
 @Composable
-private fun PulsingStatusDot(color: Color, active: Boolean = true, size: Dp = 12.dp) {
+internal fun PulsingStatusDot(color: Color, active: Boolean = true, size: Dp = 12.dp) {
     val reduce = rememberReduceMotion()
     val phase = if (active && !reduce) {
         val transition = rememberInfiniteTransition(label = "status_dot")
@@ -663,7 +686,7 @@ private fun PulsingStatusDot(color: Color, active: Boolean = true, size: Dp = 12
 }
 
 @Composable
-private fun RadarField(
+internal fun RadarField(
     accent: Color,
     size: Dp = 156.dp,
     active: Boolean = true,
@@ -3168,7 +3191,7 @@ private fun InfoRow(label: String, value: String, large: Boolean = false, onCopy
     }
 }
 
-private fun formatSize(bytes: Long): String {
+internal fun formatSize(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
     var v = bytes.toDouble()
@@ -3180,7 +3203,7 @@ private fun formatSize(bytes: Long): String {
     return if (i == 0) "$bytes B" else String.format("%.1f %s", v, units[i])
 }
 
-private fun copyText(context: Context, label: String, text: String) {
+internal fun copyText(context: Context, label: String, text: String) {
     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cb.setPrimaryClip(ClipData.newPlainText(label, text))
     Toast.makeText(context, "$label copied", Toast.LENGTH_SHORT).show()

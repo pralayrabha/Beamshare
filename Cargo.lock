@@ -169,9 +169,13 @@ name = "android_server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bytes",
+ "futures-core",
+ "httpdate",
  "if-addrs",
  "jni 0.21.1",
  "mdns-sd",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
