@@ -42,19 +42,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.InsertDriveFile
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Storage
@@ -75,12 +71,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,6 +96,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -112,7 +111,9 @@ private enum class PcDirectView { SELECT_SOURCE, CHOOSE_MODE, WAITING, ACTIVE_TR
 @Composable
 internal fun PcDirectTransferScreen(
     hasAllFilesAccess: Boolean,
-    onRequestAllFilesAccess: () -> Unit
+    onRequestAllFilesAccess: () -> Unit,
+    showTips: Boolean = false,
+    onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val st by PcDirectService.state.collectAsState()
@@ -307,85 +308,162 @@ internal fun PcDirectTransferScreen(
         }
     }
 
-    AnimatedContent(
-        targetState = view,
-        transitionSpec = {
-            (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f)) togetherWith
-                (fadeOut(tween(170)) + scaleOut(targetScale = 0.96f))
-        },
-        label = "pc_direct_view"
-    ) { activeView ->
-        when (activeView) {
-            PcDirectView.SELECT_SOURCE -> SendToPcScreen(
-                shareKind = shareKind,
-                onSelectShareKind = { shareKind = it },
-                selectedFiles = selectedFiles,
-                selectedFolderLabel = selectedFolderLabel,
-                selectedFolderPath = selectedFolderPath,
-                selectedFolderUri = selectedFolderUri,
-                storageRootPath = storageRootPath,
-                hasAllFilesAccess = hasAllFilesAccess,
-                onRequestAllFilesAccess = onRequestAllFilesAccess,
-                bufferMb = bufferMb,
-                errorBanner = st.error,
-                canProceed = canProceed,
-                onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                onPickFolder = { folderPicker.launch(null) },
-                onClearFolder = {
-                    selectedFolderUri = ""
-                    selectedFolderPath = ""
-                    selectedFolderLabel = ""
-                },
-                onRemoveFile = { id -> selectedFiles = selectedFiles.filterNot { it.id == id } },
-                onClearFiles = { selectedFiles = emptyList() },
-                onChangeBufferMb = { bufferMb = it.coerceIn(1, 4) },
-                onContinue = {
-                    if (!canProceed) {
-                        val msg = when (shareKind) {
-                            "folder" -> "Choose a folder first"
-                            "storage" -> "Grant All Files Access first"
-                            else -> "Select at least one file first"
-                        }
-                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                    } else {
-                        PcDirectService.resetTerminalState()
-                        step = PcDirectStep.CHOOSE_MODE
-                    }
+    val latestView by rememberUpdatedState(view)
+    val latestStarting by rememberUpdatedState(starting)
+    val latestStopSharing by rememberUpdatedState(stopSharing)
+    DisposableEffect(Unit) {
+        onRegisterBackHandler {
+            if (latestView == PcDirectView.CHOOSE_MODE) {
+                if (latestStarting) {
+                    latestStopSharing(false, false)
                 }
-            )
+                step = PcDirectStep.SELECT_SOURCE
+                true
+            } else {
+                false
+            }
+        }
+        onDispose {
+            onRegisterBackHandler(null)
+        }
+    }
 
-            PcDirectView.CHOOSE_MODE -> ConnectionModeScreen(
-                sourceSummary = sourceSummary,
-                shareKind = shareKind,
-                chosenMode = chosenMode,
-                bufferMb = bufferMb,
-                starting = starting,
-                errorBanner = st.error,
-                onBack = {
-                    if (starting) stopSharing(false, false)
-                    step = PcDirectStep.SELECT_SOURCE
-                },
-                onSelectMode = { chosenMode = it },
-                onStartApproved = startServiceWithCurrentConfig,
-                onCancelStarting = { stopSharing(false, false) }
-            )
+    val tipsFtpUrl = if (st.running && st.bindIp.isNotBlank()) {
+        if (st.ftpPort > 0) "ftp://${st.bindIp}:${st.ftpPort}/" else "http://${st.bindIp}:${st.port}/"
+    } else {
+        "ftp://<phone-ip>:2121/"
+    }
+    val tipsHttpUrl = if (st.running && st.bindIp.isNotBlank()) {
+        "http://${st.bindIp}:${st.port}/"
+    } else {
+        "http://<phone-ip>:8088/"
+    }
 
-            PcDirectView.WAITING -> WaitingForWindowsScreen(
-                state = st,
-                onStop = { stopSharing(false, false) },
-                onChangeSource = { stopSharing(true, false) }
-            )
+    Column(modifier = Modifier.fillMaxSize()) {
+        AnimatedVisibility(visible = showTips) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .border(1.dp, Color(0xFF0284C7).copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Info, contentDescription = null, tint = Color(0xFF0284C7), modifier = Modifier.size(18.dp))
+                        Text("Windows 10 / 11 Tips & Browser Fallback", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                    Text(
+                        "• File Explorer (recommended): Click the File Explorer address bar, paste $tipsFtpUrl, and press Enter. Opens natively with no username, password, or file-size limit.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "• Browser fallback (Edge / Chrome): Open $tipsHttpUrl if you prefer downloading from a web browser.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "• If Windows cannot connect on shared Wi-Fi, the router may isolate devices — switch to Android Hotspot mode.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                    Text(
+                        "Why FTP / HTTP instead of SMB (port 445)?",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3. PC Direct Transfer serves anonymous read-only FTP for native File Explorer folders plus an HTTP browser fallback.",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
 
-            PcDirectView.ACTIVE_TRANSFER -> ActiveTransferScreen(
-                state = st,
-                onCancel = { stopSharing(false, false) }
-            )
+        AnimatedContent(
+            targetState = view,
+            transitionSpec = {
+                (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f)) togetherWith
+                    (fadeOut(tween(170)) + scaleOut(targetScale = 0.96f))
+            },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            label = "pc_direct_view"
+        ) { activeView ->
+            when (activeView) {
+                PcDirectView.SELECT_SOURCE -> SendToPcScreen(
+                    shareKind = shareKind,
+                    onSelectShareKind = { shareKind = it },
+                    selectedFiles = selectedFiles,
+                    selectedFolderLabel = selectedFolderLabel,
+                    selectedFolderPath = selectedFolderPath,
+                    selectedFolderUri = selectedFolderUri,
+                    storageRootPath = storageRootPath,
+                    hasAllFilesAccess = hasAllFilesAccess,
+                    onRequestAllFilesAccess = onRequestAllFilesAccess,
+                    bufferMb = bufferMb,
+                    errorBanner = st.error,
+                    canProceed = canProceed,
+                    onPickFiles = { filePicker.launch(arrayOf("*/*")) },
+                    onPickFolder = { folderPicker.launch(null) },
+                    onClearFolder = {
+                        selectedFolderUri = ""
+                        selectedFolderPath = ""
+                        selectedFolderLabel = ""
+                    },
+                    onRemoveFile = { id -> selectedFiles = selectedFiles.filterNot { it.id == id } },
+                    onClearFiles = { selectedFiles = emptyList() },
+                    onChangeBufferMb = { bufferMb = it.coerceIn(1, 4) },
+                    onContinue = {
+                        if (!canProceed) {
+                            val msg = when (shareKind) {
+                                "folder" -> "Choose a folder first"
+                                "storage" -> "Grant All Files Access first"
+                                else -> "Select at least one file first"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        } else {
+                            PcDirectService.resetTerminalState()
+                            step = PcDirectStep.CHOOSE_MODE
+                        }
+                    }
+                )
 
-            PcDirectView.COMPLETED -> CompletedTransferScreen(
-                state = st,
-                onSendMore = { stopSharing(true, true) },
-                onDone = { stopSharing(true, false) }
-            )
+                PcDirectView.CHOOSE_MODE -> ConnectionModeScreen(
+                    sourceSummary = sourceSummary,
+                    shareKind = shareKind,
+                    chosenMode = chosenMode,
+                    bufferMb = bufferMb,
+                    starting = starting,
+                    errorBanner = st.error,
+                    onSelectMode = { chosenMode = it },
+                    onStartApproved = startServiceWithCurrentConfig,
+                    onCancelStarting = { stopSharing(false, false) }
+                )
+
+                PcDirectView.WAITING -> WaitingForWindowsScreen(
+                    state = st,
+                    onStop = { stopSharing(false, false) },
+                    onChangeSource = { stopSharing(true, false) }
+                )
+
+                PcDirectView.ACTIVE_TRANSFER -> ActiveTransferScreen(
+                    state = st,
+                    onCancel = { stopSharing(false, false) }
+                )
+
+                PcDirectView.COMPLETED -> CompletedTransferScreen(
+                    state = st,
+                    onSendMore = { stopSharing(true, true) },
+                    onDone = { stopSharing(true, false) }
+                )
+            }
         }
     }
 }
@@ -412,7 +490,6 @@ private fun SendToPcScreen(
     onChangeBufferMb: (Int) -> Unit,
     onContinue: () -> Unit
 ) {
-    var showSmbNote by remember { mutableStateOf(false) }
     val totalSize = remember(selectedFiles) { selectedFiles.sumOf { it.size } }
 
     Column(
@@ -475,7 +552,7 @@ private fun SendToPcScreen(
             }
         }
 
-        errorBanner?.takeIf { it.isNotBlank() }?.let { err ->
+        errorBanner?.takeIf { it.isNotBlank() && it != "null" }?.let { err ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2)),
                 shape = RoundedCornerShape(16.dp),
@@ -731,37 +808,6 @@ private fun SendToPcScreen(
             }
         }
 
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth().clickable { showSmbNote = !showSmbNote }
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Info, contentDescription = null, tint = Color(0xFF0284C7), modifier = Modifier.size(18.dp))
-                        Text("Why WebDAV instead of SMB (port 445)?", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    Icon(
-                        if (showSmbNote) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                AnimatedVisibility(visible = showSmbNote) {
-                    Text(
-                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3 Explorer browsing. PC Direct Transfer serves read-only WebDAV (works in File Explorer via Add a Network Location) plus a built-in HTTP browser explorer with no file-size limit.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
         val buttonLabel = when (shareKind) {
             "folder" -> "Share Folder to Windows"
             "storage" -> "Share Storage to Windows"
@@ -789,7 +835,6 @@ private fun ConnectionModeScreen(
     bufferMb: Int,
     starting: Boolean,
     errorBanner: String?,
-    onBack: () -> Unit,
     onSelectMode: (String) -> Unit,
     onStartApproved: () -> Unit,
     onCancelStarting: () -> Unit
@@ -799,6 +844,15 @@ private fun ConnectionModeScreen(
     var wifiConnected by remember { mutableStateOf(HotspotController.isWifiConnected(context)) }
     var hotspotOn by remember { mutableStateOf(HotspotController.isHotspotEnabled(context)) }
     var showHotspotReminder by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2000L)
+            wifiIp = HotspotController.detectWifiIpv4()
+            wifiConnected = HotspotController.isWifiConnected(context)
+            hotspotOn = HotspotController.isHotspotEnabled(context)
+        }
+    }
 
     val fallbackPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -875,34 +929,18 @@ private fun ConnectionModeScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Choose Connection Mode", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Text(
-                    "$sourceSummary • $bufferMb MiB buffer",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            IconButton(onClick = {
-                wifiIp = HotspotController.detectWifiIpv4()
-                wifiConnected = HotspotController.isWifiConnected(context)
-                hotspotOn = HotspotController.isHotspotEnabled(context)
-            }) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh network status")
-            }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text("Choose Connection Mode", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text(
+                "$sourceSummary • $bufferMb MiB buffer",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
-        errorBanner?.takeIf { it.isNotBlank() }?.let { err ->
+        errorBanner?.takeIf { it.isNotBlank() && it != "null" }?.let { err ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2)),
                 shape = RoundedCornerShape(16.dp),
@@ -1056,13 +1094,11 @@ private fun WaitingForWindowsScreen(
     onChangeSource: () -> Unit
 ) {
     val context = LocalContext.current
-    var showGuide by remember { mutableStateOf(true) }
     val ftpUrl = if (state.ftpPort > 0) {
         "ftp://${state.bindIp}:${state.ftpPort}/"
     } else {
         "http://${state.bindIp}:${state.port}/"
     }
-    val httpFallback = "http://${state.bindIp}:${state.port}/"
     val clientConnected = state.activeClientIp.isNotBlank()
     val ttlMin = (state.remainingTtlSecs / 60L).coerceAtLeast(0L)
     val ttlSec = (state.remainingTtlSecs % 60L).coerceAtLeast(0L)
@@ -1210,42 +1246,6 @@ private fun WaitingForWindowsScreen(
                         Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Copy Address", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().clickable { showGuide = !showGuide }
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Windows 10 / 11 Tips & Browser Fallback", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        Icon(if (showGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null)
-                    }
-                    AnimatedVisibility(visible = showGuide) {
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text(
-                                "• File Explorer (recommended): Click the File Explorer address bar, paste $ftpUrl, and press Enter. No size limit!",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                "• Browser fallback (Edge/Chrome): Open $httpFallback if you prefer downloading from a web browser.",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                "• If Windows cannot connect on shared Wi-Fi, the router may isolate devices — switch to Mobile Hotspot mode.",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                     }
                 }
             }

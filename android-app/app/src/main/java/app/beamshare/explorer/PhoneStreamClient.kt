@@ -684,52 +684,274 @@ object PhoneStreamClient {
         context.startActivity(chooser)
     }
 
+    private const val DISCOVERY_UDP_PORT = 47899
+    private const val UDP_ENTRY_TTL_MS = 12_000L
+
+    private data class DiscoveredEntry(
+        val host: DiscoveredHost,
+        val lastSeenMs: Long,
+        val fromUdp: Boolean
+    )
+
+    private fun localIpv4Set(): Set<String> {
+        val out = HashSet<String>()
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses.toList()) {
+                    if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                        addr.hostAddress?.let { out.add(it) }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun broadcastAddresses(): List<java.net.InetAddress> {
+        val out = LinkedHashSet<java.net.InetAddress>()
+        try {
+            out.add(java.net.InetAddress.getByName("255.255.255.255"))
+        } catch (_: Exception) {
+        }
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.lowercase()
+                if (listOf("rmnet", "ccmni", "pdp", "ppp", "tun", "tap", "dummy", "veth", "docker", "br-").any { name.contains(it) }) {
+                    continue
+                }
+                for (ia in iface.interfaceAddresses) {
+                    val bcast = ia.broadcast
+                    if (bcast is java.net.Inet4Address) {
+                        out.add(bcast)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out.toList()
+    }
+
     fun startDiscovery(
         context: Context,
         onUpdated: (List<DiscoveredHost>) -> Unit
     ): () -> Unit {
-        val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return {}
-        val found = LinkedHashMap<String, DiscoveredHost>()
+        val appCtx = context.applicationContext
+        val stopped = AtomicBoolean(false)
+        val nsd = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        val found = LinkedHashMap<String, DiscoveredEntry>()
+
+        // Hold MulticastLock while scanning so Android Wi-Fi chips do not drop mDNS packets.
+        val multicastLock = try {
+            val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+            wm?.createMulticastLock("xshare-discover")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        val publish: () -> Unit = {
+            val now = System.currentTimeMillis()
+            val ownIps = localIpv4Set()
+            val snapshot = synchronized(found) {
+                val it = found.entries.iterator()
+                while (it.hasNext()) {
+                    val e = it.next().value
+                    if (e.fromUdp && now - e.lastSeenMs > UDP_ENTRY_TTL_MS) {
+                        it.remove()
+                    }
+                }
+                found.values
+                    .filter { !ownIps.contains(it.host.host) }
+                    .map { it.host }
+                    .sortedBy { it.name.lowercase() }
+            }
+            onUpdated(snapshot)
+        }
+
+        // Serialize NsdManager.resolveService() calls so multiple hosts never hit FAILURE_ALREADY_ACTIVE.
+        val resolveQueue = ArrayDeque<NsdServiceInfo>()
+        var resolving = false
+        val queueLock = Any()
+
+        fun pumpResolve() {
+            if (stopped.get() || nsd == null) return
+            val next: NsdServiceInfo = synchronized(queueLock) {
+                if (resolving || resolveQueue.isEmpty()) return
+                resolving = true
+                resolveQueue.removeFirst()
+            }
+            try {
+                nsd.resolveService(next, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                        synchronized(queueLock) {
+                            resolving = false
+                            if (!stopped.get() && errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && resolveQueue.size < 16) {
+                                resolveQueue.addLast(serviceInfo)
+                            }
+                        }
+                        pumpResolve()
+                    }
+
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        val hostAddr = info.host?.hostAddress?.takeIf {
+                            it.isNotBlank() && !it.startsWith("fe80:", ignoreCase = true)
+                        }
+                        if (hostAddr != null && info.port > 0) {
+                            val plat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                try {
+                                    info.attributes?.get("platform")?.decodeToString()?.lowercase().orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            } else {
+                                ""
+                            }
+                            val key = "$hostAddr:${info.port}"
+                            synchronized(found) {
+                                found[key] = DiscoveredEntry(
+                                    host = DiscoveredHost(info.serviceName, hostAddr, info.port, plat),
+                                    lastSeenMs = System.currentTimeMillis(),
+                                    fromUdp = false
+                                )
+                            }
+                            publish()
+                        }
+                        synchronized(queueLock) {
+                            resolving = false
+                        }
+                        pumpResolve()
+                    }
+                })
+            } catch (_: Exception) {
+                synchronized(queueLock) {
+                    resolving = false
+                }
+            }
+        }
+
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(service: NsdServiceInfo) {
-                nsd.resolveService(service, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                    override fun onServiceResolved(info: NsdServiceInfo) {
-                        val hostAddr = info.host?.hostAddress ?: return
-                        val plat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                            try {
-                                info.attributes?.get("platform")?.decodeToString()?.lowercase().orEmpty()
-                            } catch (_: Exception) {
-                                ""
-                            }
-                        } else {
-                            ""
-                        }
-                        synchronized(found) {
-                            found[info.serviceName] = DiscoveredHost(info.serviceName, hostAddr, info.port, plat)
-                            onUpdated(found.values.toList().sortedBy { it.name.lowercase() })
-                        }
+                if (stopped.get()) return
+                synchronized(queueLock) {
+                    if (resolveQueue.size < 24) {
+                        resolveQueue.addLast(service)
                     }
-                })
+                }
+                pumpResolve()
             }
             override fun onServiceLost(service: NsdServiceInfo) {
                 synchronized(found) {
-                    found.remove(service.serviceName)
-                    onUpdated(found.values.toList())
+                    val it = found.entries.iterator()
+                    while (it.hasNext()) {
+                        val e = it.next().value
+                        if (!e.fromUdp && e.host.name == service.serviceName) {
+                            it.remove()
+                        }
+                    }
                 }
+                publish()
             }
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
         }
+
         try {
-            nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            nsd?.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (_: Exception) {
         }
-        return {
+
+        // Parallel UDP broadcast probe/beacon listener works even when mDNS is dropped on hotspots/firewalls.
+        val udpThread = Thread({
+            var sock: java.net.DatagramSocket? = null
             try {
-                nsd.stopServiceDiscovery(listener)
+                sock = java.net.DatagramSocket().apply {
+                    broadcast = true
+                    soTimeout = 400
+                }
+                val probePayload = """{"app":"xshare","type":"probe"}""".toByteArray(Charsets.UTF_8)
+                val buf = ByteArray(1024)
+                var lastProbeMs = 0L
+
+                while (!stopped.get()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastProbeMs >= 1500L) {
+                        for (bcast in broadcastAddresses()) {
+                            try {
+                                val dp = java.net.DatagramPacket(
+                                    probePayload,
+                                    probePayload.size,
+                                    bcast,
+                                    DISCOVERY_UDP_PORT
+                                )
+                                sock.send(dp)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        publish()
+                        lastProbeMs = now
+                    }
+                    try {
+                        val pkt = java.net.DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        if (pkt.length <= 0) continue
+                        val raw = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
+                        val obj = JSONObject(raw)
+                        if (obj.optString("app") != "xshare" || obj.optString("type") != "beacon") continue
+                        val port = obj.optInt("port", 0)
+                        if (port <= 0) continue
+                        val srcIp = pkt.address?.hostAddress?.takeIf {
+                            it.isNotBlank() && it != "0.0.0.0" && !it.startsWith("127.")
+                        } ?: obj.optString("ip", "").takeIf { it.isNotBlank() } ?: continue
+                        val name = obj.optString("name", "").ifBlank { "Remote Device" }
+                        val plat = obj.optString("platform", "").lowercase()
+                        val key = "$srcIp:$port"
+                        synchronized(found) {
+                            found[key] = DiscoveredEntry(
+                                host = DiscoveredHost(name, srcIp, port, plat),
+                                lastSeenMs = System.currentTimeMillis(),
+                                fromUdp = true
+                            )
+                        }
+                        publish()
+                    } catch (_: java.net.SocketTimeoutException) {
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }, "xshare-udp-discover").apply {
+            isDaemon = true
+            start()
+        }
+
+        return {
+            stopped.set(true)
+            try {
+                nsd?.stopServiceDiscovery(listener)
+            } catch (_: Exception) {
+            }
+            try {
+                udpThread.interrupt()
+            } catch (_: Exception) {
+            }
+            try {
+                if (multicastLock?.isHeld == true) {
+                    multicastLock.release()
+                }
             } catch (_: Exception) {
             }
         }

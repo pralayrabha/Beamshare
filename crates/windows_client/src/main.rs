@@ -2250,20 +2250,7 @@ impl XShareApp {
         let emerald = Color32::from_rgb(16, 185, 129);
         let blue = Color32::from_rgb(37, 99, 235);
 
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            render_brand_logo(ui, self.logo_tex.as_ref(), 52.0);
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Welcome to X-Share").size(26.0).strong());
-                ui.label(
-                    RichText::new("Offline wireless file explorer & live media streaming over Wi-Fi or hotspot.")
-                        .size(13.5)
-                        .color(muted),
-                );
-            });
-        });
-        ui.add_space(16.0);
+        ui.add_space(6.0);
 
         ui.columns(2, |cols| {
             // Stream Device Card
@@ -3304,9 +3291,15 @@ impl XShareApp {
         if client_connected {
             modern_card(dark, Some(emerald)).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(8.0);
-                    paint_radar_badge(ui, 92.0, emerald);
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
+                    let (check_rect, _) = ui.allocate_exact_size(Vec2::new(72.0, 72.0), egui::Sense::hover());
+                    let c = check_rect.center();
+                    let p = ui.painter();
+                    p.circle_filled(c, 34.0, emerald);
+                    let stroke = Stroke::new(4.8_f32, Color32::WHITE);
+                    p.line_segment([egui::pos2(c.x - 14.0, c.y + 1.0), egui::pos2(c.x - 4.0, c.y + 11.0)], stroke);
+                    p.line_segment([egui::pos2(c.x - 4.0, c.y + 11.0), egui::pos2(c.x + 15.0, c.y - 10.0)], stroke);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let spacer = ((ui.available_width() - 290.0) * 0.5).max(0.0);
                         ui.add_space(spacer);

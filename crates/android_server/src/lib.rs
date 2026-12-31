@@ -18,13 +18,14 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use crate::mdns::register_mdns;
+use crate::mdns::{register_mdns, DiscoveryBeacon};
 use crate::server::{build_router, ServerState};
 
 struct RunningServer {
     shutdown: CancellationToken,
     state: ServerState,
     mdns: Option<ServiceDaemon>,
+    udp_beacon: Option<DiscoveryBeacon>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -139,12 +140,14 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
 
     let device_name = detect_device_name();
     let mdns = register_mdns(&device_name, bound_port);
+    let udp_beacon = DiscoveryBeacon::start(&device_name, bound_port);
 
     if let Ok(mut guard) = server_slot().lock() {
         *guard = Some(RunningServer {
             shutdown,
             state: state_handle,
             mdns,
+            udp_beacon,
             thread: Some(thread),
         });
     }
@@ -189,6 +192,9 @@ pub fn stop_server() {
     let taken = server_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(mut srv) = taken {
         srv.shutdown.cancel();
+        if let Some(beacon) = srv.udp_beacon.take() {
+            beacon.stop();
+        }
         if let Some(daemon) = srv.mdns.take() {
             let _ = daemon.shutdown();
         }

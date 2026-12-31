@@ -190,6 +190,7 @@ pub struct DirectTransferStatus {
     pub completed: bool,
     pub remaining_ttl_secs: u64,
     pub buffer_size_mb: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 

@@ -340,8 +340,8 @@ class PcDirectService : Service() {
                 val o = JSONObject(raw)
                 val cur = _state.value
                 val running = o.optBoolean("running", false)
-                val shareKind = o.optString("share_kind", cur.shareKind)
-                val rootLabel = o.optString("root_label", cur.rootLabel)
+                val shareKind = o.optNonNullString("share_kind", cur.shareKind)
+                val rootLabel = o.optNonNullString("root_label", cur.rootLabel)
                 val ftpPort = o.optInt("ftp_port", cur.ftpPort)
                 val expired = o.optBoolean("expired", false)
                 val cancelled = o.optBoolean("cancelled", false)
@@ -356,10 +356,16 @@ class PcDirectService : Service() {
                 val elapsed = o.optLong("elapsed_secs", 0L)
                 val doneFiles = o.optInt("completed_files", 0)
                 val totalFiles = o.optInt("total_files", cur.totalFiles)
-                val clientIp = o.optString("active_client_ip", cur.activeClientIp)
-                val activeFile = o.optString("active_file", cur.activeFile)
+                val clientIp = o.optNonNullString("active_client_ip", cur.activeClientIp)
+                val activeFile = o.optNonNullString("active_file", cur.activeFile)
                 val ttl = o.optLong("remaining_ttl_secs", 0L)
-                val err = o.optString("last_error", "").ifBlank { cur.error }
+                val err = if (o.isNull("last_error")) {
+                    cur.error?.takeIf { it.isNotBlank() && it != "null" }
+                } else {
+                    o.optString("last_error", "")
+                        .takeIf { it.isNotBlank() && it != "null" }
+                        ?: cur.error?.takeIf { it.isNotBlank() && it != "null" }
+                }
 
                 val next = cur.copy(
                     running = running,
@@ -514,8 +520,15 @@ class PcDirectService : Service() {
             activeClientIp = "",
             activeStreams = 0,
             speedBps = 0.0,
-            cancelled = cur.cancelled || userCancelled
+            cancelled = cur.cancelled || userCancelled,
+            error = if (userCancelled) null else cur.error?.takeIf { it.isNotBlank() && it != "null" }
         )
+    }
+
+    private fun JSONObject.optNonNullString(key: String, fallback: String): String {
+        if (isNull(key)) return fallback
+        val v = optString(key, fallback)
+        return if (v == "null") fallback else v
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

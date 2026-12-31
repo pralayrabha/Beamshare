@@ -7,6 +7,9 @@ pub const SERVICE_TYPE: &str = "_xshare._tcp.local.";
 /// Default HTTP port for the local-network file explorer server.
 pub const DEFAULT_PORT: u16 = 8080;
 
+/// UDP port used for LAN / mobile-hotspot broadcast beacons and discovery probes alongside mDNS.
+pub const DISCOVERY_UDP_PORT: u16 = 47899;
+
 /// HTTP header carrying the 6-digit pairing PIN on every `/api/*` request.
 pub const AUTH_PIN_HEADER: &str = "X-Auth-Pin";
 

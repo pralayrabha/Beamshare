@@ -365,6 +365,13 @@ private fun PhoneStreamRoot(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var currentPage by remember { mutableStateOf(AppPage.HOME) }
     val pageHistory = remember { mutableStateListOf<AppPage>() }
+    var pcDirectBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
+    var pcDirectShowTips by remember { mutableStateOf(false) }
+    LaunchedEffect(currentPage) {
+        if (currentPage != AppPage.PC_DIRECT) {
+            pcDirectShowTips = false
+        }
+    }
     val navigateTo: (AppPage) -> Unit = { target ->
         if (target != currentPage) {
             pageHistory.add(currentPage)
@@ -372,7 +379,9 @@ private fun PhoneStreamRoot(
         }
     }
     val navigateBack: () -> Unit = {
-        if (pageHistory.isNotEmpty()) {
+        if (currentPage == AppPage.PC_DIRECT && pcDirectBackAction?.invoke() == true) {
+            // Handled internally by PC Direct Transfer (step back instead of jumping to Home).
+        } else if (pageHistory.isNotEmpty()) {
             currentPage = pageHistory.removeAt(pageHistory.lastIndex)
         } else if (currentPage != AppPage.HOME) {
             currentPage = AppPage.HOME
@@ -613,6 +622,7 @@ private fun PhoneStreamRoot(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         TextButton(
@@ -622,6 +632,25 @@ private fun PhoneStreamRoot(
                             Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Back", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        }
+                        if (currentPage == AppPage.PC_DIRECT) {
+                            TextButton(
+                                onClick = { pcDirectShowTips = !pcDirectShowTips },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.textButtonColors(
+                                    containerColor = if (pcDirectShowTips) {
+                                        Color(0xFF0284C7).copy(alpha = 0.16f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                    contentColor = if (pcDirectShowTips) Color(0xFF0284C7) else MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Icon(Icons.Rounded.Info, contentDescription = "Tips", modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Tips", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
@@ -654,7 +683,9 @@ private fun PhoneStreamRoot(
                     )
                     AppPage.PC_DIRECT -> PcDirectTransferScreen(
                         hasAllFilesAccess = hasAllFilesAccess,
-                        onRequestAllFilesAccess = onRequestAllFilesAccess
+                        onRequestAllFilesAccess = onRequestAllFilesAccess,
+                        showTips = pcDirectShowTips,
+                        onRegisterBackHandler = { pcDirectBackAction = it }
                     )
                     AppPage.HISTORY -> HistoryScreen(
                         items = history,
@@ -971,29 +1002,6 @@ private fun HomeScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Image(
-                painter = painterResource(id = R.drawable.xshare_logo),
-                contentDescription = "X-Share logo",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
-            )
-            Column {
-                Text("X-Share", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "Offline wireless file explorer & streaming over local Wi-Fi or hotspot.",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
         Card(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF2563EB)),
             shape = RoundedCornerShape(24.dp),
@@ -1317,6 +1325,16 @@ private fun SharePhoneScreen(
     val running = serviceStatus.running
     val clientConnected = running && serviceStatus.clientConnected
 
+    LaunchedEffect(running, clientConnected) {
+        if (!clientConnected) {
+            while (true) {
+                delay(2000L)
+                localIp = NetworkUtils.getLocalIpv4()
+                hotspotOn = HotspotController.isHotspotEnabled(context)
+            }
+        }
+    }
+
     val shareFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             val resolved = PhoneStreamClient.resolveTreeUriToPath(uri)
@@ -1396,7 +1414,7 @@ private fun SharePhoneScreen(
             label = "share_state"
         ) { isConnected ->
             if (isConnected) {
-                // HIDE connection address completely once a device connects!
+                // HIDE radar and connection address completely once a device connects — keep only connected checkmark!
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0xFFECFDF5)),
                     shape = RoundedCornerShape(24.dp),
@@ -1407,13 +1425,11 @@ private fun SharePhoneScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        RadarField(accent = Color(0xFF10B981), size = 136.dp, active = true) {
-                            Box(
-                                modifier = Modifier.size(60.dp).background(Color(0xFF10B981), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(34.dp))
-                            }
+                        Box(
+                            modifier = Modifier.size(72.dp).background(Color(0xFF10B981), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = "Connected", tint = Color.White, modifier = Modifier.size(42.dp))
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PulsingStatusDot(color = Color(0xFF059669), active = true, size = 12.dp)
