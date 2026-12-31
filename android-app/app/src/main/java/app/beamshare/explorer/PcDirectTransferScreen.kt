@@ -128,7 +128,7 @@ internal fun PcDirectTransferScreen(
     var chosenMode by remember { mutableStateOf(st.mode.ifBlank { "hotspot" }) }
     var step by remember { mutableStateOf(PcDirectStep.SELECT_SOURCE) }
     var starting by remember { mutableStateOf(false) }
-    var awaitingReset by remember { mutableStateOf(false) }
+    var awaitingResetStep by remember { mutableStateOf<PcDirectStep?>(null) }
     var clearAfterReset by remember { mutableStateOf(false) }
 
     val storageRootPath = remember {
@@ -140,7 +140,8 @@ internal fun PcDirectTransferScreen(
         if (st.running || st.error != null || st.cancelled || st.completed) {
             starting = false
         }
-        if (awaitingReset && !st.running) {
+        val targetStep = awaitingResetStep
+        if (targetStep != null && !st.running) {
             PcDirectService.resetTerminalState()
             if (clearAfterReset) {
                 selectedFiles = emptyList()
@@ -148,48 +149,54 @@ internal fun PcDirectTransferScreen(
                 selectedFolderPath = ""
                 selectedFolderLabel = ""
             }
-            step = PcDirectStep.SELECT_SOURCE
-            awaitingReset = false
+            step = targetStep
+            awaitingResetStep = null
             clearAfterReset = false
         }
     }
 
-    val stopSharing: (resetAfter: Boolean, clearSelection: Boolean) -> Unit = { resetAfter, clearSelection ->
-        starting = false
-        if (resetAfter) {
-            clearAfterReset = clearSelection
-            if (!st.running) {
-                PcDirectService.resetTerminalState()
-                if (clearSelection) {
-                    selectedFiles = emptyList()
-                    selectedFolderUri = ""
-                    selectedFolderPath = ""
-                    selectedFolderLabel = ""
-                }
-                step = PcDirectStep.SELECT_SOURCE
-            } else {
-                awaitingReset = true
-            }
-        }
-        try {
-            val intent = Intent(context, PcDirectService::class.java).apply {
-                action = PcDirectService.ACTION_STOP
-            }
-            context.startService(intent)
-        } catch (_: Throwable) {
+    val stopSharingToStep: (resetAfter: Boolean, clearSelection: Boolean, targetStep: PcDirectStep) -> Unit =
+        { resetAfter, clearSelection, targetStep ->
+            starting = false
             if (resetAfter) {
-                PcDirectService.resetTerminalState()
-                if (clearSelection) {
-                    selectedFiles = emptyList()
-                    selectedFolderUri = ""
-                    selectedFolderPath = ""
-                    selectedFolderLabel = ""
+                clearAfterReset = clearSelection
+                if (!st.running) {
+                    PcDirectService.resetTerminalState()
+                    if (clearSelection) {
+                        selectedFiles = emptyList()
+                        selectedFolderUri = ""
+                        selectedFolderPath = ""
+                        selectedFolderLabel = ""
+                    }
+                    step = targetStep
+                } else {
+                    step = targetStep
+                    awaitingResetStep = targetStep
                 }
-                step = PcDirectStep.SELECT_SOURCE
-                awaitingReset = false
-                clearAfterReset = false
+            }
+            try {
+                val intent = Intent(context, PcDirectService::class.java).apply {
+                    action = PcDirectService.ACTION_STOP
+                }
+                context.startService(intent)
+            } catch (_: Throwable) {
+                if (resetAfter) {
+                    PcDirectService.resetTerminalState()
+                    if (clearSelection) {
+                        selectedFiles = emptyList()
+                        selectedFolderUri = ""
+                        selectedFolderPath = ""
+                        selectedFolderLabel = ""
+                    }
+                    step = targetStep
+                    awaitingResetStep = null
+                    clearAfterReset = false
+                }
             }
         }
+
+    val stopSharing: (resetAfter: Boolean, clearSelection: Boolean) -> Unit = { resetAfter, clearSelection ->
+        stopSharingToStep(resetAfter, clearSelection, PcDirectStep.SELECT_SOURCE)
     }
 
     val canProceed = when (shareKind) {
@@ -206,6 +213,8 @@ internal fun PcDirectTransferScreen(
     }
 
     val view = when {
+        awaitingResetStep == PcDirectStep.CHOOSE_MODE -> PcDirectView.CHOOSE_MODE
+        awaitingResetStep == PcDirectStep.SELECT_SOURCE -> PcDirectView.SELECT_SOURCE
         st.completed && st.shareKind == "files" -> PcDirectView.COMPLETED
         st.running && (st.activeStreams > 0 || (st.shareKind == "files" && st.bytesTransferred > 0L)) ->
             PcDirectView.ACTIVE_TRANSFER
@@ -310,17 +319,26 @@ internal fun PcDirectTransferScreen(
 
     val latestView by rememberUpdatedState(view)
     val latestStarting by rememberUpdatedState(starting)
-    val latestStopSharing by rememberUpdatedState(stopSharing)
+    val latestStopSharingToStep by rememberUpdatedState(stopSharingToStep)
     DisposableEffect(Unit) {
         onRegisterBackHandler {
-            if (latestView == PcDirectView.CHOOSE_MODE) {
-                if (latestStarting) {
-                    latestStopSharing(false, false)
+            when (latestView) {
+                PcDirectView.CHOOSE_MODE -> {
+                    if (latestStarting) {
+                        latestStopSharingToStep(false, false, PcDirectStep.SELECT_SOURCE)
+                    }
+                    step = PcDirectStep.SELECT_SOURCE
+                    true
                 }
-                step = PcDirectStep.SELECT_SOURCE
-                true
-            } else {
-                false
+                PcDirectView.WAITING, PcDirectView.ACTIVE_TRANSFER -> {
+                    latestStopSharingToStep(true, false, PcDirectStep.CHOOSE_MODE)
+                    true
+                }
+                PcDirectView.COMPLETED -> {
+                    latestStopSharingToStep(true, false, PcDirectStep.SELECT_SOURCE)
+                    true
+                }
+                PcDirectView.SELECT_SOURCE -> false
             }
         }
         onDispose {

@@ -366,6 +366,7 @@ private fun PhoneStreamRoot(
     var currentPage by remember { mutableStateOf(AppPage.HOME) }
     val pageHistory = remember { mutableStateListOf<AppPage>() }
     var pcDirectBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
+    var browseBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
     var pcDirectShowTips by remember { mutableStateOf(false) }
     LaunchedEffect(currentPage) {
         if (currentPage != AppPage.PC_DIRECT) {
@@ -379,8 +380,12 @@ private fun PhoneStreamRoot(
         }
     }
     val navigateBack: () -> Unit = {
-        if (currentPage == AppPage.PC_DIRECT && pcDirectBackAction?.invoke() == true) {
+        if (currentPage == AppPage.PC_DIRECT && pcDirectShowTips) {
+            pcDirectShowTips = false
+        } else if (currentPage == AppPage.PC_DIRECT && pcDirectBackAction?.invoke() == true) {
             // Handled internally by PC Direct Transfer (step back instead of jumping to Home).
+        } else if (currentPage == AppPage.BROWSE && browseBackAction?.invoke() == true) {
+            // Handled internally by Stream Device (dismiss overlay, folder up, disconnect, or exit manual mode).
         } else if (pageHistory.isNotEmpty()) {
             currentPage = pageHistory.removeAt(pageHistory.lastIndex)
         } else if (currentPage != AppPage.HOME) {
@@ -679,7 +684,8 @@ private fun PhoneStreamRoot(
                     AppPage.BROWSE -> BrowseAndStreamScreen(
                         downloadDirOrUri = downloadDirOrUri,
                         hasAllFilesAccess = hasAllFilesAccess,
-                        onRecordHistory = recordHistory
+                        onRecordHistory = recordHistory,
+                        onRegisterBackHandler = { browseBackAction = it }
                     )
                     AppPage.PC_DIRECT -> PcDirectTransferScreen(
                         hasAllFilesAccess = hasAllFilesAccess,
@@ -1715,7 +1721,8 @@ private fun createSafFileInDir(
 private fun BrowseAndStreamScreen(
     downloadDirOrUri: String,
     hasAllFilesAccess: Boolean,
-    onRecordHistory: (String, String, String, Long, String) -> Unit
+    onRecordHistory: (String, String, String, Long, String) -> Unit,
+    onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1735,6 +1742,7 @@ private fun BrowseAndStreamScreen(
     var currentPath by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
+    var connectGen by remember { mutableStateOf(0L) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     var actionEntry by remember { mutableStateOf<RemoteEntry?>(null) }
@@ -1761,8 +1769,10 @@ private fun BrowseAndStreamScreen(
     }
 
     fun forceDisconnected(message: String?) {
+        connectGen += 1L
         dismissActiveTransfer()
         connected = false
+        busy = false
         sessionId = ""
         streamToken = ""
         streamPreview = null
@@ -1886,6 +1896,7 @@ private fun BrowseAndStreamScreen(
     }
 
     fun loadDir(targetHost: String, targetPort: Int, targetPin: String, relPath: String, onOk: (() -> Unit)? = null) {
+        val myGen = ++connectGen
         busy = true
         errorMsg = null
         scope.launch {
@@ -1893,16 +1904,78 @@ private fun BrowseAndStreamScreen(
                 val list = withContext(Dispatchers.IO) {
                     PhoneStreamClient.listFiles(targetHost, targetPort, targetPin, relPath)
                 }
+                if (myGen != connectGen) return@launch
                 entries = list
                 currentPath = relPath
                 onOk?.invoke()
             } catch (e: Exception) {
+                if (myGen != connectGen) return@launch
                 errorMsg = e.message ?: "Failed loading folder"
                 if (!connected) connected = false
             } finally {
-                busy = false
+                if (myGen == connectGen) {
+                    busy = false
+                }
             }
         }
+    }
+
+    val handleBrowseBack by rememberUpdatedState<() -> Boolean>({
+        when {
+            streamPreview != null -> {
+                streamPreview = null
+                true
+            }
+            confirmDelete != null -> {
+                confirmDelete = null
+                true
+            }
+            localMoveState != null -> {
+                localMoveState = null
+                true
+            }
+            moveHostState != null -> {
+                moveHostState = null
+                true
+            }
+            moveSystemChoice != null -> {
+                moveSystemChoice = null
+                true
+            }
+            actionEntry != null -> {
+                actionEntry = null
+                true
+            }
+            connected && currentPath.isNotEmpty() -> {
+                val parent = currentPath.substringBeforeLast('/', "")
+                loadDir(host, portNum, pin, parent)
+                true
+            }
+            connected -> {
+                val h = host
+                val p = portNum
+                val k = pin
+                scope.launch(Dispatchers.IO) { PhoneStreamClient.disconnect(h, p, k) }
+                forceDisconnected(null)
+                true
+            }
+            busy -> {
+                connectGen += 1L
+                busy = false
+                errorMsg = null
+                true
+            }
+            manualMode -> {
+                errorMsg = null
+                manualMode = false
+                true
+            }
+            else -> false
+        }
+    })
+    DisposableEffect(Unit) {
+        onRegisterBackHandler { handleBrowseBack() }
+        onDispose { onRegisterBackHandler(null) }
     }
 
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->

@@ -1283,6 +1283,48 @@ impl XShareApp {
             self.menu_open = false;
             return;
         }
+        if self.view == ActiveView::Browse {
+            if self.pending_delete.is_some() {
+                self.pending_delete = None;
+                return;
+            }
+            if self.local_picker.is_some() {
+                self.local_picker = None;
+                return;
+            }
+            if self.folder_picker.is_some() {
+                self.folder_picker = None;
+                return;
+            }
+            if self.move_system_choice.is_some() {
+                self.move_system_choice = None;
+                return;
+            }
+            if self.action_entry.is_some() {
+                self.action_entry = None;
+                return;
+            }
+            if self.client.is_some() && !self.busy {
+                if !self.current_path.is_empty() {
+                    let parent = parent_posix(&self.current_path);
+                    self.refresh_dir(parent);
+                } else {
+                    self.disconnect();
+                }
+                return;
+            }
+            if self.client.is_some() && self.busy {
+                self.client = None;
+                self.busy = false;
+                self.error_banner = None;
+                return;
+            }
+            if self.manual_mode {
+                self.error_banner = None;
+                self.manual_mode = false;
+                return;
+            }
+        }
         if let Some(prev) = self.view_history.pop() {
             self.view = prev;
         } else if self.view != ActiveView::Home {
@@ -1360,13 +1402,17 @@ impl XShareApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 AppMsg::DirectoryLoaded { path, entries } => {
-                    self.busy = false;
-                    self.error_banner = None;
-                    self.current_path = path;
-                    self.entries = entries;
+                    if self.client.is_some() {
+                        self.busy = false;
+                        self.error_banner = None;
+                        self.current_path = path;
+                        self.entries = entries;
+                    }
                 }
                 AppMsg::StreamTokenReady(tok) => {
-                    self.stream_token = tok;
+                    if self.client.is_some() {
+                        self.stream_token = tok;
+                    }
                 }
                 AppMsg::StreamUrlReady { name, size, rel_path, url } => {
                     self.record_history("live", name.clone(), size, rel_path);
@@ -1376,14 +1422,16 @@ impl XShareApp {
                     });
                 }
                 AppMsg::PingOk(sid) => {
-                    self.ping_inflight = false;
-                    self.ping_fail_count = 0;
-                    if let Some(ref expected) = self.session_id {
-                        if !sid.is_empty() && sid != *expected {
-                            self.force_disconnected("Disconnected — host restarted the server.");
+                    if self.client.is_some() {
+                        self.ping_inflight = false;
+                        self.ping_fail_count = 0;
+                        if let Some(ref expected) = self.session_id {
+                            if !sid.is_empty() && sid != *expected {
+                                self.force_disconnected("Disconnected — host restarted the server.");
+                            }
+                        } else if !sid.is_empty() {
+                            self.session_id = Some(sid);
                         }
-                    } else if !sid.is_empty() {
-                        self.session_id = Some(sid);
                     }
                 }
                 AppMsg::PingFailed(unauthorized) => {
