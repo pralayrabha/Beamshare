@@ -2075,8 +2075,6 @@ impl XShareApp {
                 self.menu_open = !self.menu_open;
             }
             ui.add_space(6.0);
-            render_brand_logo(ui, self.logo_tex.as_ref(), 30.0);
-            ui.add_space(4.0);
             if ui
                 .add(
                     egui::Label::new(RichText::new("X-Share").size(19.0).strong())
