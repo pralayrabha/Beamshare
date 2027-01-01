@@ -275,12 +275,13 @@ object BleTransport {
             scanCallback = cb
             scanner = leScanner
             leScanner.startScan(filters, settings, cb)
-            {
+            val stopFn: () -> Unit = {
                 try {
                     leScanner.stopScan(cb)
                 } catch (_: Throwable) {
                 }
             }
+            stopFn
         } catch (_: Throwable) {
             {}
         }
