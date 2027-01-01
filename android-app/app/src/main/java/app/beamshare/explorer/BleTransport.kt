@@ -98,6 +98,12 @@ object BleTransport {
         }
     }
 
+    fun isAdvertising(): Boolean = gattServer != null && advertiser != null
+
+    fun updateCredentialProvider(provider: () -> CredentialProvider?) {
+        credentialProvider = provider
+    }
+
     @SuppressLint("MissingPermission")
     fun startHostAdvertising(
         context: Context,
@@ -110,6 +116,10 @@ object BleTransport {
         val adapter: BluetoothAdapter = mgr.adapter ?: return false
         if (!adapter.isEnabled) return false
 
+        if (isAdvertising()) {
+            credentialProvider = provider
+            return true
+        }
         stopHostAdvertising()
         credentialProvider = provider
 

@@ -65,6 +65,8 @@ data class PcDirectState(
     val expired: Boolean = false,
     val cancelled: Boolean = false,
     val isLocalOnlyHotspot: Boolean = false,
+    val isWifiDirect: Boolean = false,
+    val wifiDirectBand: String = "",
     val wifiClientConnected: Boolean = false,
     val ftpConnected: Boolean = false,
     val ftpRemainingSecs: Long = 0L,
@@ -125,6 +127,8 @@ class PcDirectService : Service() {
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private var pollTask: ScheduledFuture<*>? = null
     private var hotspotController: HotspotController? = null
+    private var wifiDirectController: WifiDirectController? = null
+    @Volatile private var p2pClientCount: Int = 0
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -134,6 +138,7 @@ class PcDirectService : Service() {
         super.onCreate()
         PcDirectBridge.initContext(applicationContext)
         hotspotController = HotspotController(applicationContext)
+        wifiDirectController = WifiDirectController(applicationContext)
         createNotificationChannel()
     }
 
@@ -193,26 +198,70 @@ class PcDirectService : Service() {
         )
 
         if (mode == "hotspot") {
-            hotspotController?.startLocalOnlyHotspotFirst(
-                onStarted = { ssid, pass, ip, isSystemHotspot ->
-                    _state.value = _state.value.copy(
-                        hotspotSsid = if (isSystemHotspot) "" else ssid,
-                        hotspotPassword = if (isSystemHotspot) "" else pass,
-                        isLocalOnlyHotspot = !isSystemHotspot,
-                        bindIp = ip
-                    )
-                    launchRustServer(
-                        ip, requestedPort, username, password, bufferMb,
-                        shareKind, rootPath, treeUri, rootLabel, filesArr, totalBytes
-                    )
-                },
-                onError = { err ->
-                    _state.value = PcDirectState(shareKind = shareKind, mode = mode, bufferSizeMb = bufferMb, error = err)
-                    releaseLocks()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            )
+            val activeSysIp = HotspotController.detectStrictHotspotIpv4()
+                ?: if (HotspotController.isHotspotEnabled(applicationContext)) HotspotController.detectHotspotIpv4() else null
+            if (!activeSysIp.isNullOrBlank()) {
+                _state.value = _state.value.copy(
+                    hotspotSsid = "",
+                    hotspotPassword = "",
+                    isLocalOnlyHotspot = false,
+                    isWifiDirect = false,
+                    wifiDirectBand = "",
+                    bindIp = activeSysIp
+                )
+                launchRustServer(
+                    activeSysIp, requestedPort, username, password, bufferMb,
+                    shareKind, rootPath, treeUri, rootLabel, filesArr, totalBytes
+                )
+            } else {
+                // Primary: 5 GHz Wi-Fi Direct Group Owner with shortest legal 8-digit WPA2 passphrase.
+                // Fallback: LocalOnlyHotspot (or active Mobile Hotspot).
+                wifiDirectController?.startGroup(
+                    onStarted = { ssid, pass, ip, band ->
+                        _state.value = _state.value.copy(
+                            hotspotSsid = ssid,
+                            hotspotPassword = pass,
+                            isLocalOnlyHotspot = false,
+                            isWifiDirect = true,
+                            wifiDirectBand = band,
+                            bindIp = ip
+                        )
+                        launchRustServer(
+                            ip, requestedPort, username, password, bufferMb,
+                            shareKind, rootPath, treeUri, rootLabel, filesArr, totalBytes
+                        )
+                    },
+                    onError = { p2pErr ->
+                        hotspotController?.startLocalOnlyHotspotFirst(
+                            onStarted = { ssid, pass, ip, isSystemHotspot ->
+                                _state.value = _state.value.copy(
+                                    hotspotSsid = if (isSystemHotspot) "" else ssid,
+                                    hotspotPassword = if (isSystemHotspot) "" else pass,
+                                    isLocalOnlyHotspot = !isSystemHotspot,
+                                    isWifiDirect = false,
+                                    wifiDirectBand = "",
+                                    bindIp = ip
+                                )
+                                launchRustServer(
+                                    ip, requestedPort, username, password, bufferMb,
+                                    shareKind, rootPath, treeUri, rootLabel, filesArr, totalBytes
+                                )
+                            },
+                            onError = { lohsErr ->
+                                _state.value = PcDirectState(
+                                    shareKind = shareKind,
+                                    mode = mode,
+                                    bufferSizeMb = bufferMb,
+                                    error = "$p2pErr  Fallback: $lohsErr"
+                                )
+                                releaseLocks()
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                stopSelf()
+                            }
+                        )
+                    }
+                )
+            }
         } else {
             val ip = HotspotController.detectWifiIpv4()
             if (ip.isNullOrBlank()) {
@@ -366,10 +415,14 @@ class PcDirectService : Service() {
                 val ttl = o.optLong("remaining_ttl_secs", 0L)
                 val ftpConnected = o.optBoolean("ftp_connected", cur.ftpConnected)
                 val ftpRemainingSecs = o.optLong("ftp_remaining_secs", cur.ftpRemainingSecs)
+                if (activeMode == "hotspot" && cur.isWifiDirect) {
+                    wifiDirectController?.checkConnectedClients { cnt -> p2pClientCount = cnt }
+                }
                 val wifiClient = if (activeMode == "hotspot") {
                     cur.wifiClientConnected ||
                         clientIp.isNotBlank() ||
                         ftpConnected ||
+                        p2pClientCount > 0 ||
                         HotspotController.detectConnectedHotspotClients().isNotEmpty()
                 } else {
                     true
@@ -536,6 +589,8 @@ class PcDirectService : Service() {
             PcDirectBridge.stopDirectServer()
         } catch (_: Throwable) {
         }
+        wifiDirectController?.stopGroup()
+        p2pClientCount = 0
         hotspotController?.stopHotspot()
         releaseLocks()
         val cur = _state.value
@@ -551,6 +606,8 @@ class PcDirectService : Service() {
             ftpConnected = false,
             ftpRemainingSecs = 0L,
             isLocalOnlyHotspot = false,
+            isWifiDirect = false,
+            wifiDirectBand = "",
             cancelled = cur.cancelled || userCancelled,
             error = if (userCancelled) null else cur.error?.takeIf { it.isNotBlank() && it != "null" }
         )

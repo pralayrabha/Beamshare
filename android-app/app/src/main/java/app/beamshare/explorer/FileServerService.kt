@@ -29,6 +29,8 @@ data class ServerStatus(
     val hotspotSsid: String = "",
     val hotspotPassword: String = "",
     val isLocalOnlyHotspot: Boolean = false,
+    val isWifiDirect: Boolean = false,
+    val wifiDirectBand: String = "",
     val clientConnected: Boolean = false,
     val error: String? = null
 )
@@ -76,13 +78,17 @@ class FileServerService : Service() {
     private var pollTask: ScheduledFuture<*>? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var hotspotController: HotspotController? = null
+    private var wifiDirectController: WifiDirectController? = null
     @Volatile private var hotspotSsid: String = ""
     @Volatile private var hotspotPass: String = ""
     @Volatile private var hotspotIp: String = ""
+    @Volatile private var isWifiDirectFlag: Boolean = false
+    @Volatile private var wifiDirectBandStr: String = ""
 
     override fun onCreate() {
         super.onCreate()
         hotspotController = HotspotController(applicationContext)
+        wifiDirectController = WifiDirectController(applicationContext)
         createNotificationChannel()
     }
 
@@ -115,7 +121,7 @@ class FileServerService : Service() {
 
         acquireMulticastLock()
 
-        val launchServer: (String, Boolean) -> Unit = { bindIp, isLohs ->
+        val launchServer: (String, Boolean, Boolean, String) -> Unit = { bindIp, isLohs, isP2p, band ->
             executor.execute {
                 val (ok, err) = try {
                     val started = RustServerBridge.startServer(rootPath, pin, port)
@@ -131,9 +137,11 @@ class FileServerService : Service() {
                     port = port,
                     rootPath = rootPath,
                     bindIp = bindIp,
-                    hotspotSsid = if (ok && isLohs) hotspotSsid else "",
-                    hotspotPassword = if (ok && isLohs) hotspotPass else "",
+                    hotspotSsid = if (ok && (isLohs || isP2p)) hotspotSsid else "",
+                    hotspotPassword = if (ok && (isLohs || isP2p)) hotspotPass else "",
                     isLocalOnlyHotspot = ok && isLohs,
+                    isWifiDirect = ok && isP2p,
+                    wifiDirectBand = if (ok && isP2p) band else "",
                     clientConnected = false,
                     error = err
                 )
@@ -151,11 +159,16 @@ class FileServerService : Service() {
                             password = hotspotPass,
                             hostIp = liveIp,
                             port = port,
-                            networkChoice = if (hotspotSsid.isNotBlank()) "android_local_only_hotspot" else "existing_wifi"
+                            networkChoice = when {
+                                isWifiDirectFlag -> "wifi_direct"
+                                hotspotSsid.isNotBlank() -> "android_local_only_hotspot"
+                                else -> "existing_wifi"
+                            }
                         )
                     }
                     startConnectionPolling(bindIp, port)
                 } else {
+                    wifiDirectController?.stopGroup()
                     hotspotController?.stopHotspot()
                     releaseMulticastLock()
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -165,41 +178,71 @@ class FileServerService : Service() {
         }
 
         if (startHotspot) {
-            hotspotController?.startLocalOnlyHotspotFirst(
-                onStarted = { ssid, pass, hsIp, isSystemHotspot ->
-                    hotspotSsid = if (isSystemHotspot) "" else ssid
-                    hotspotPass = if (isSystemHotspot) "" else pass
-                    hotspotIp = hsIp
-                    launchServer(hsIp, !isSystemHotspot)
-                },
-                onError = { err ->
-                    hotspotSsid = ""
-                    hotspotPass = ""
-                    hotspotIp = ""
-                    if (HotspotController.isWifiConnected(applicationContext) ||
-                        HotspotController.isHotspotEnabled(applicationContext)
-                    ) {
-                        launchServer(ip, false)
-                    } else {
-                        _status.value = ServerStatus(
-                            running = false,
-                            pin = pin,
-                            port = port,
-                            rootPath = rootPath,
-                            clientConnected = false,
-                            error = err
+            val activeSysIp = HotspotController.detectStrictHotspotIpv4()
+                ?: if (HotspotController.isHotspotEnabled(applicationContext)) HotspotController.detectHotspotIpv4() else null
+            if (!activeSysIp.isNullOrBlank()) {
+                hotspotSsid = ""
+                hotspotPass = ""
+                hotspotIp = activeSysIp
+                isWifiDirectFlag = false
+                wifiDirectBandStr = ""
+                launchServer(activeSysIp, false, false, "")
+            } else {
+                // Try 5 GHz Wi-Fi Direct first (short 8-digit key), then fall back to LocalOnlyHotspot.
+                wifiDirectController?.startGroup(
+                    onStarted = { ssid, pass, p2pIp, band ->
+                        hotspotSsid = ssid
+                        hotspotPass = pass
+                        hotspotIp = p2pIp
+                        isWifiDirectFlag = true
+                        wifiDirectBandStr = band
+                        launchServer(p2pIp, false, true, band)
+                    },
+                    onError = { p2pErr ->
+                        hotspotController?.startLocalOnlyHotspotFirst(
+                            onStarted = { ssid, pass, hsIp, isSystemHotspot ->
+                                hotspotSsid = if (isSystemHotspot) "" else ssid
+                                hotspotPass = if (isSystemHotspot) "" else pass
+                                hotspotIp = hsIp
+                                isWifiDirectFlag = false
+                                wifiDirectBandStr = ""
+                                launchServer(hsIp, !isSystemHotspot, false, "")
+                            },
+                            onError = { lohsErr ->
+                                hotspotSsid = ""
+                                hotspotPass = ""
+                                hotspotIp = ""
+                                isWifiDirectFlag = false
+                                wifiDirectBandStr = ""
+                                if (HotspotController.isWifiConnected(applicationContext) ||
+                                    HotspotController.isHotspotEnabled(applicationContext)
+                                ) {
+                                    launchServer(ip, false, false, "")
+                                } else {
+                                    _status.value = ServerStatus(
+                                        running = false,
+                                        pin = pin,
+                                        port = port,
+                                        rootPath = rootPath,
+                                        clientConnected = false,
+                                        error = "$p2pErr  Fallback: $lohsErr"
+                                    )
+                                    releaseMulticastLock()
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                    stopSelf()
+                                }
+                            }
                         )
-                        releaseMulticastLock()
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
                     }
-                }
-            )
+                )
+            }
         } else {
             hotspotSsid = ""
             hotspotPass = ""
             hotspotIp = ""
-            launchServer(ip, false)
+            isWifiDirectFlag = false
+            wifiDirectBandStr = ""
+            launchServer(ip, false, false, "")
         }
 
         return START_STICKY
@@ -258,17 +301,22 @@ class FileServerService : Service() {
         } catch (_: Throwable) {
             // Library may not have loaded yet.
         }
+        wifiDirectController?.stopGroup()
         hotspotController?.stopHotspot()
         hotspotSsid = ""
         hotspotPass = ""
         hotspotIp = ""
+        isWifiDirectFlag = false
+        wifiDirectBandStr = ""
         _status.value = current.copy(
             running = false,
             clientConnected = false,
             pin = "",
             hotspotSsid = "",
             hotspotPassword = "",
-            isLocalOnlyHotspot = false
+            isLocalOnlyHotspot = false,
+            isWifiDirect = false,
+            wifiDirectBand = ""
         )
         releaseMulticastLock()
     }

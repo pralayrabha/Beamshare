@@ -117,6 +117,45 @@ pub fn scan_ble_peers(timeout_secs: u64) -> Vec<BleDiscoveredPeer> {
     }
 }
 
+/// Executes X-Share's encrypted X25519 + ChaCha20-Poly1305 handshake over BLE GATT on Windows
+/// (returns the peer's raw `HandshakeAck` JSON containing sealed Wi-Fi Direct / hotspot credentials).
+pub fn ble_exchange_encrypted_credentials(ble_address: &str, init_json: &str) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::ble_exchange_credentials(ble_address, init_json)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (ble_address, init_json);
+        Err("BLE GATT auto-join is available on Windows 10/11.".into())
+    }
+}
+
+/// Minimal standard Base64 encoder used to safely pass JSON payloads to WinRT without shell escaping issues.
+pub fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Builds a WPA2-PSK (or open) Windows WLAN XML profile for `WlanSetProfile`.
 #[allow(dead_code)]
 pub fn build_wlan_profile_xml(ssid: &str, password: &str) -> String {
@@ -421,11 +460,117 @@ $found.Values | ForEach-Object {{ Write-Output $_ }}
             })
             .collect()
     }
+
+    pub fn ble_exchange_credentials(ble_address: &str, init_json: &str) -> Result<String, String> {
+        let addr_clean: String = ble_address.trim().chars().filter(|c| c.is_ascii_digit()).collect();
+        if addr_clean.is_empty() {
+            return Err("Invalid BLE device address.".into());
+        }
+        let init_b64 = b64_encode(init_json.as_bytes());
+        let script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+try {{
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+  }})[0]
+  function Await-Op($op, $resultType) {{
+    $t = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+    if (-not $t.Wait(20000)) {{ throw 'BLE operation timed out' }}
+    return $t.Result
+  }}
+
+  [Windows.Devices.Bluetooth.BluetoothLEDevice,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattReadResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteOption,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Devices.Bluetooth.BluetoothCacheMode,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
+  [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime] > $null
+  [Windows.Storage.Streams.DataReader,Windows.Storage.Streams,ContentType=WindowsRuntime] > $null
+
+  $dev = Await-Op ([Windows.Devices.Bluetooth.BluetoothLEDevice]::FromBluetoothAddressAsync([uint64]{addr_clean})) ([Windows.Devices.Bluetooth.BluetoothLEDevice])
+  if (-not $dev) {{ throw 'Could not connect to BLE device' }}
+  try {{
+    $svcUuid = [guid]'7f8b0001-5832-4a9c-b2e4-9d1a00000001'
+    $hsUuid = [guid]'7f8b0002-5832-4a9c-b2e4-9d1a00000001'
+    $credUuid = [guid]'7f8b0003-5832-4a9c-b2e4-9d1a00000001'
+
+    $svcsRes = Await-Op ($dev.GetGattServicesForUuidAsync($svcUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])
+    if ($svcsRes.Services.Count -lt 1) {{ throw 'X-Share BLE GATT service not found on peer' }}
+    $svc = $svcsRes.Services[0]
+
+    $hsRes = Await-Op ($svc.GetCharacteristicsForUuidAsync($hsUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
+    if ($hsRes.Characteristics.Count -lt 1) {{ throw 'BLE handshake characteristic missing' }}
+    $hsChar = $hsRes.Characteristics[0]
+
+    $bytes = [Convert]::FromBase64String('{init_b64}')
+    $writer = [Windows.Storage.Streams.DataWriter]::new()
+    $writer.WriteBytes($bytes)
+    $buf = $writer.DetachBuffer()
+    $wRes = Await-Op ($hsChar.WriteValueWithResultAsync($buf, [Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteOption]::WriteWithResponse)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteResult])
+    if ($wRes.Status -ne [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus]::Success) {{
+      throw "BLE handshake write failed ($($wRes.Status))"
+    }}
+
+    $credRes = Await-Op ($svc.GetCharacteristicsForUuidAsync($credUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
+    if ($credRes.Characteristics.Count -lt 1) {{ throw 'BLE credential characteristic missing' }}
+    $credChar = $credRes.Characteristics[0]
+
+    $rRes = Await-Op ($credChar.ReadValueAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattReadResult])
+    if ($rRes.Status -ne [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus]::Success) {{
+      throw "BLE credential read failed ($($rRes.Status))"
+    }}
+    $reader = [Windows.Storage.Streams.DataReader]::FromBuffer($rRes.Value)
+    $outBytes = New-Object byte[] $reader.UnconsumedBufferLength
+    $reader.ReadBytes($outBytes)
+    $ack = [System.Text.Encoding]::UTF8.GetString($outBytes)
+    Write-Output $ack
+  }} finally {{
+    $dev.Dispose()
+  }}
+}} catch {{
+  Write-Output ("ERROR:" + $_.Exception.Message)
+  exit 1
+}}
+"#
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed launching Windows BLE helper: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || text.starts_with("ERROR:") || text.is_empty() {
+            let err_msg = text
+                .strip_prefix("ERROR:")
+                .unwrap_or(&text)
+                .trim()
+                .to_string();
+            return Err(if err_msg.is_empty() {
+                "BLE GATT handshake failed (ensure Bluetooth is ON and peer is nearby).".into()
+            } else {
+                err_msg
+            });
+        }
+        Ok(text)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b64_encode_matches_rfc_vectors() {
+        assert_eq!(b64_encode(b""), "");
+        assert_eq!(b64_encode(b"f"), "Zg==");
+        assert_eq!(b64_encode(b"fo"), "Zm8=");
+        assert_eq!(b64_encode(b"foo"), "Zm9v");
+        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
+    }
 
     #[test]
     fn wlan_profile_xml_escapes_and_handles_open_vs_wpa2() {

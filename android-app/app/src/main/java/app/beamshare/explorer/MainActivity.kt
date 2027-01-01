@@ -1337,6 +1337,62 @@ private fun SharePhoneScreen(
     val running = serviceStatus.running
     val clientConnected = running && serviceStatus.clientConnected
     val displayIp = if (running && serviceStatus.bindIp.isNotBlank()) serviceStatus.bindIp else localIp
+    var bleGranted by remember { mutableStateOf(BleTransport.hasPermissions(context)) }
+    val blePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        bleGranted = BleTransport.hasPermissions(context)
+    }
+
+    // Pre-connection BLE advertising: nearby Windows / Android X-Share apps see this phone
+    // before joining any Wi-Fi. When a peer taps it, X-Share spins up 5 GHz Wi-Fi Direct
+    // on demand and returns the encrypted credentials over BLE GATT (zero passwords broadcast!).
+    DisposableEffect(bleGranted, running, shareRootPath) {
+        if (bleGranted) {
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+            BleTransport.startHostAdvertising(
+                context = context,
+                hosting = true,
+                hotspotCapable = HotspotController.hasHotspotPermission(context)
+            ) {
+                val cur = FileServerService.status.value
+                if (!cur.running) {
+                    mainHandler.post {
+                        if (!FileServerService.status.value.running) {
+                            onStartServer("", port, shareRootPath, true)
+                        }
+                    }
+                    val deadline = System.currentTimeMillis() + 12_000L
+                    while (System.currentTimeMillis() < deadline && !FileServerService.status.value.running) {
+                        if (FileServerService.status.value.error != null) break
+                        try {
+                            Thread.sleep(200L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+                val live = FileServerService.status.value
+                if (!live.running) return@startHostAdvertising null
+                BleTransport.CredentialProvider(
+                    ssid = live.hotspotSsid,
+                    password = live.hotspotPassword,
+                    hostIp = live.bindIp.ifBlank { NetworkUtils.getLocalIpv4() },
+                    port = live.port,
+                    networkChoice = when {
+                        live.isWifiDirect -> "wifi_direct"
+                        live.hotspotSsid.isNotBlank() -> "android_local_only_hotspot"
+                        else -> "existing_wifi"
+                    }
+                )
+            }
+        }
+        onDispose {
+            if (!FileServerService.status.value.running) {
+                BleTransport.stopHostAdvertising()
+            }
+        }
+    }
 
     LaunchedEffect(running, clientConnected) {
         if (!clientConnected) {
@@ -1584,16 +1640,39 @@ private fun SharePhoneScreen(
                                 }
                             }
 
-                    if (running && serviceStatus.isLocalOnlyHotspot && serviceStatus.hotspotSsid.isNotBlank()) {
-                        InfoRow("AUTO HOTSPOT WI-FI", serviceStatus.hotspotSsid) {
+                    if (running && (serviceStatus.isWifiDirect || serviceStatus.isLocalOnlyHotspot) && serviceStatus.hotspotSsid.isNotBlank()) {
+                        val netLabel = if (serviceStatus.isWifiDirect) {
+                            "AUTO WI-FI DIRECT (${serviceStatus.wifiDirectBand.ifBlank { "5 GHz" }})"
+                        } else {
+                            "AUTO HOTSPOT WI-FI"
+                        }
+                        InfoRow(netLabel, serviceStatus.hotspotSsid) {
                             copyText(context, "Wi-Fi Name", serviceStatus.hotspotSsid)
                         }
                         if (serviceStatus.hotspotPassword.isNotBlank()) {
-                            InfoRow("ANDROID-REQUIRED KEY", serviceStatus.hotspotPassword) {
+                            val keyLabel = if (serviceStatus.isWifiDirect) "8-DIGIT WI-FI PASSWORD" else "ANDROID-REQUIRED KEY"
+                            InfoRow(keyLabel, serviceStatus.hotspotPassword) {
                                 copyText(context, "Wi-Fi Key", serviceStatus.hotspotPassword)
+                            }
+                            if (serviceStatus.isWifiDirect) {
+                                Text(
+                                    "WPA2 requires at least 8 characters (Android blocks 4-character passwords). X-Share Windows/Android peers auto-join via BLE without typing it.",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF64748B)
+                                )
                             }
                         }
                         HorizontalDivider(color = Color(0xFFE2E8F0))
+                    }
+                    if (!bleGranted) {
+                        OutlinedButton(
+                            onClick = { blePermLauncher.launch(BleTransport.requiredPermissions()) },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Enable Bluetooth Discovery", fontSize = 12.sp)
+                        }
                     }
                     InfoRow("LOCAL ADDRESS", "http://$displayIp:$port/") { copyText(context, "Address", "http://$displayIp:$port/") }
                     HorizontalDivider(color = Color(0xFFE2E8F0))
@@ -1806,6 +1885,12 @@ private fun BrowseAndStreamScreen(
 
     var discovered by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
     var blePeers by remember { mutableStateOf<List<BleTransport.BlePeer>>(emptyList()) }
+    var browseBleGranted by remember { mutableStateOf(BleTransport.hasPermissions(context)) }
+    val browseBlePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        browseBleGranted = BleTransport.hasPermissions(context)
+    }
     val wifiConnector = remember { WifiConnector(context) }
     var securityBadge by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
@@ -1972,13 +2057,17 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    DisposableEffect(connected, manualMode) {
+    DisposableEffect(connected, manualMode, browseBleGranted) {
         if (!connected && !manualMode) {
             val stopLan = PhoneStreamClient.startDiscovery(context) { list ->
                 discovered = list
             }
-            val stopBle = BleTransport.startScanning(context) { peers ->
-                blePeers = peers
+            val stopBle = if (browseBleGranted) {
+                BleTransport.startScanning(context) { peers ->
+                    blePeers = peers
+                }
+            } else {
+                {}
             }
             onDispose {
                 stopLan()
@@ -2661,6 +2750,17 @@ private fun BrowseAndStreamScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        if (!browseBleGranted) {
+                            OutlinedButton(
+                                onClick = { browseBlePermLauncher.launch(BleTransport.requiredPermissions()) },
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Enable Bluetooth Discovery", fontSize = 12.sp)
                             }
                         }
 

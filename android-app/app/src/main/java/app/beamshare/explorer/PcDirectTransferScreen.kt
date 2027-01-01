@@ -1003,9 +1003,9 @@ private fun ConnectionModeScreen(
             selected = chosenMode == "hotspot",
             icon = Icons.Rounded.WifiTethering,
             accent = Color(0xFF059669),
-            title = "Android Hotspot (Offline)",
-            subtitle = "Creates an Android Local-Only Hotspot automatically when you tap Start Sharing below (falls back to your Mobile Hotspot only if blocked).",
-            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Ready to create temporary Wi-Fi automatically",
+            title = "Wi-Fi Direct / Hotspot (Offline)",
+            subtitle = "Creates a 5 GHz Wi-Fi Direct group with a short 8-digit password (falls back to Local-Only / Mobile Hotspot if blocked).",
+            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Ready to create 5 GHz Wi-Fi Direct automatically",
             onClick = {
                 if (!starting) {
                     onSelectMode("hotspot")
@@ -1301,7 +1301,11 @@ private fun WaitingForWindowsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "1. Connect Windows to Wi-Fi",
+                                if (state.isWifiDirect) {
+                                    "1. Connect Windows to Wi-Fi Direct (${state.wifiDirectBand.ifBlank { "5 GHz" }})"
+                                } else {
+                                    "1. Connect Windows to Wi-Fi"
+                                },
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp,
                                 color = Color(0xFF059669)
@@ -1320,11 +1324,18 @@ private fun WaitingForWindowsScreen(
                         }
                         if (state.hotspotPassword.isNotBlank()) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                            DirectCopyRow("ANDROID-REQUIRED WI-FI KEY", state.hotspotPassword) {
-                                copyText(context, "Wi-Fi key", state.hotspotPassword)
+                            DirectCopyRow(
+                                if (state.isWifiDirect) "8-DIGIT WI-FI PASSWORD" else "ANDROID-REQUIRED WI-FI KEY",
+                                state.hotspotPassword
+                            ) {
+                                copyText(context, "Wi-Fi password", state.hotspotPassword)
                             }
                             Text(
-                                "Note: unrooted Android Local-Only Hotspot enforces a temporary OS-generated Wi-Fi key; apps cannot disable it.",
+                                if (state.isWifiDirect) {
+                                    "Note: Wi-Fi Direct / WPA2 requires at least 8 characters — Android blocks 4-character passwords."
+                                } else {
+                                    "Note: unrooted Android Local-Only Hotspot enforces a temporary OS-generated Wi-Fi key; apps cannot disable it."
+                                },
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

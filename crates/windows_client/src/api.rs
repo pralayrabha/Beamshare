@@ -291,6 +291,34 @@ impl ApiClient {
         Ok((legacy, peer_device, peer_platform))
     }
 
+    /// Waits for a newly-joined Wi-Fi Direct / hotspot host to respond on `/health`,
+    /// then completes the pinned TLS 1.3 handshake.
+    pub async fn wait_for_host_and_connect_secure(
+        host: &str,
+        port: u16,
+        client_name: &str,
+        expected_tls_fp: &str,
+        timeout_secs: u64,
+    ) -> Result<(Self, Option<String>, Option<String>), String> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(4));
+        let health_url = format!("http://{}:{port}/health", host.trim());
+        let probe = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|e| format!("Failed to initialize probe client: {e}"))?;
+
+        while Instant::now() < deadline {
+            if let Ok(resp) = probe.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    return Self::connect_secure(host, port, client_name, expected_tls_fp).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Self::connect_secure(host, port, client_name, expected_tls_fp).await
+    }
+
     pub fn is_tls(&self) -> bool {
         self.tls_enabled
     }

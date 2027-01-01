@@ -17,12 +17,15 @@ mod api;
 mod discovery;
 mod platform_adapters;
 
+use android_server::security::{generate_session_id, open_credentials, EphemeralKeyExchange};
 use api::{ApiClient, TransferProgress};
 use discovery::{DiscoveredPhone, DiscoveryHandle};
 use platform_adapters::{
-    choose_windows_to_windows_network, probe_capabilities, remove_temp_hotspot_profile,
-    scan_ble_peers, BleDiscoveredPeer, PlatformWirelessCaps,
+    ble_exchange_encrypted_credentials, choose_windows_to_windows_network,
+    connect_to_hotspot_wifi, probe_capabilities, remove_temp_hotspot_profile, scan_ble_peers,
+    BleDiscoveredPeer, PlatformWirelessCaps,
 };
+use shared::{HandshakeAck, HandshakeInit, PROTOCOL_VERSION};
 
 const GITHUB_REPO_URL: &str = "https://github.com/pralayrabha/Beamshare";
 const MAX_HISTORY_ITEMS: usize = 500;
@@ -1102,6 +1105,7 @@ enum AppMsg {
     },
     CapabilitiesReady(PlatformWirelessCaps),
     BlePeersReady(Vec<BleDiscoveredPeer>),
+    TempHotspotSsid(String),
     DirectoryLoaded { path: String, entries: Vec<FileEntry> },
     StreamTokenReady(String),
     StreamUrlReady { name: String, size: u64, rel_path: String, url: String },
@@ -1468,7 +1472,11 @@ impl XShareApp {
                     }
                 }
                 AppMsg::CapabilitiesReady(caps) => {
+                    let should_scan = caps.ble_available && !self.ble_scanning;
                     self.platform_caps = caps;
+                    if should_scan {
+                        self.start_ble_scan();
+                    }
                 }
                 AppMsg::BlePeersReady(peers) => {
                     self.ble_scanning = false;
@@ -1478,6 +1486,11 @@ impl XShareApp {
                         self.status_note = Some(format!("Found {} nearby BLE device(s).", peers.len()));
                     }
                     self.ble_peers = peers;
+                }
+                AppMsg::TempHotspotSsid(ssid) => {
+                    if !ssid.is_empty() {
+                        self.temp_hotspot_ssid = Some(ssid);
+                    }
                 }
                 AppMsg::DirectoryLoaded { path, entries } => {
                     if self.client.is_some() {
@@ -1701,6 +1714,125 @@ impl XShareApp {
             .spawn(move || {
                 let peers = scan_ble_peers(4);
                 let _ = tx.send(AppMsg::BlePeersReady(peers));
+            })
+            .ok();
+    }
+
+    fn connect_via_ble(&mut self, peer: BleDiscoveredPeer) {
+        self.error_banner = None;
+        self.status_note = Some(format!(
+            "Negotiating encrypted BLE handshake with '{}'…",
+            peer.name
+        ));
+        self.busy = true;
+        self.client = None;
+        self.session_id = None;
+        self.stream_token.clear();
+        self.connected_name = peer.name.clone();
+        self.connected_platform = "android".to_string();
+
+        let tx = self.tx.clone();
+        let own_name = self.own_name.clone();
+        let rt_handle = self.rt.handle().clone();
+        std::thread::Builder::new()
+            .name("xshare-ble-connect".into())
+            .spawn(move || {
+                let session_id = generate_session_id();
+                let kx = match EphemeralKeyExchange::generate() {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        return;
+                    }
+                };
+                let init = HandshakeInit {
+                    session_id: session_id.clone(),
+                    client_name: own_name.clone(),
+                    platform: std::env::consts::OS.to_string(),
+                    client_pub_x25519_hex: kx.public_hex.clone(),
+                    protocol: PROTOCOL_VERSION,
+                };
+                let init_json = match serde_json::to_string(&init) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(format!("Handshake encode failed: {e}")));
+                        return;
+                    }
+                };
+                let ack_json = match ble_exchange_encrypted_credentials(&peer.address, &init_json) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        return;
+                    }
+                };
+                let ack: HandshakeAck = match serde_json::from_str(&ack_json) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(format!("Invalid BLE handshake reply: {e}")));
+                        return;
+                    }
+                };
+                let (aead_key, _) = match kx.derive_keys(&ack.server_pub_x25519_hex, &session_id) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        return;
+                    }
+                };
+                let creds = match open_credentials(&aead_key, &session_id, &ack.encrypted_session) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        return;
+                    }
+                };
+                if !creds.ssid.trim().is_empty() {
+                    if let Err(e) = connect_to_hotspot_wifi(&creds.ssid, &creds.password) {
+                        let _ = tx.send(AppMsg::ConnectFailed(format!(
+                            "Received Wi-Fi Direct credentials, but Windows Wi-Fi join failed: {e}"
+                        )));
+                        return;
+                    }
+                    let _ = tx.send(AppMsg::TempHotspotSsid(creds.ssid.clone()));
+                }
+                if creds.host_ip.trim().is_empty() {
+                    let _ = tx.send(AppMsg::ConnectFailed(
+                        "Peer did not provide a reachable Wi-Fi Direct IP.".into(),
+                    ));
+                    return;
+                }
+                let host_ip = creds.host_ip;
+                let port = if creds.port == 0 { DEFAULT_PORT } else { creds.port };
+                let tls_fp = creds.tls_fp;
+                rt_handle.spawn(async move {
+                    match ApiClient::wait_for_host_and_connect_secure(
+                        &host_ip, port, &own_name, &tls_fp, 24,
+                    )
+                    .await
+                    {
+                        Ok((client, peer_name, peer_platform)) => match client.list_files("").await {
+                            Ok(entries) => {
+                                let sid = client.ping().await.unwrap_or_default();
+                                let tok = client.get_stream_token().await.unwrap_or_default();
+                                let _ = tx.send(AppMsg::ConnectedSecure {
+                                    client,
+                                    entries,
+                                    session_id: sid,
+                                    stream_token: tok,
+                                    peer_name,
+                                    peer_platform,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppMsg::ConnectFailed(e));
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx.send(AppMsg::ConnectFailed(e));
+                        }
+                    }
+                });
             })
             .ok();
     }
@@ -2837,13 +2969,39 @@ impl XShareApp {
                         );
                     });
                     if !self.ble_peers.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("NEARBY BLE DEVICES (CLICK TO AUTO-CONNECT — NO PASSWORD)")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(2, 132, 199)),
+                        );
                         ui.add_space(4.0);
+                        let mut ble_target: Option<BleDiscoveredPeer> = None;
                         for bp in &self.ble_peers {
-                            ui.label(
-                                RichText::new(format!("• BLE: {} ({} dBm)", bp.name, bp.rssi))
-                                    .small()
-                                    .color(muted),
-                            );
+                            let btn = egui::Button::new(
+                                RichText::new(format!(
+                                    "📱  {}  ·  BLE ({} dBm)  •  Click to auto-connect Wi-Fi Direct",
+                                    bp.name, bp.rssi
+                                ))
+                                .strong()
+                                .color(ui.visuals().text_color()),
+                            )
+                            .fill(if dark {
+                                Color32::from_rgb(23, 37, 84)
+                            } else {
+                                Color32::from_rgb(239, 246, 255)
+                            })
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(2, 132, 199)))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .min_size(Vec2::new(ui.available_width(), 38.0));
+                            if ui.add(btn).clicked() {
+                                ble_target = Some(bp.clone());
+                            }
+                            ui.add_space(4.0);
+                        }
+                        if let Some(peer) = ble_target {
+                            self.connect_via_ble(peer);
                         }
                     }
                 }
