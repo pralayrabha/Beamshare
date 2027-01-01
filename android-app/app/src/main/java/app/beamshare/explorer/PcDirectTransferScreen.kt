@@ -973,13 +973,13 @@ private fun ConnectionModeScreen(
             icon = Icons.Rounded.WifiTethering,
             accent = Color(0xFF059669),
             title = "Android Hotspot (Offline)",
-            subtitle = "Uses your phone's Mobile Hotspot directly with zero Location permission required. Works anywhere without a router.",
-            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Mobile Hotspot is OFF — tap to turn on or continue",
+            subtitle = "Starts an Android Local-Only Hotspot automatically (or uses your active Mobile Hotspot). Shows Wi-Fi name first, then FTP address after PC joins.",
+            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Will start Local-Only Hotspot (or prompt to enable Mobile Hotspot)",
             onClick = {
                 if (!starting) {
                     onSelectMode("hotspot")
                     hotspotOn = HotspotController.isHotspotEnabled(context)
-                    if (!hotspotOn) {
+                    if (!hotspotOn && !HotspotController.hasHotspotPermission(context)) {
                         showHotspotReminder = true
                     }
                 }
@@ -1112,17 +1112,28 @@ private fun WaitingForWindowsScreen(
     onChangeSource: () -> Unit
 ) {
     val context = LocalContext.current
+    var forceShowFtp by remember(state.hotspotSsid, state.bindIp) { mutableStateOf(false) }
     val ftpUrl = if (state.ftpPort > 0) {
         "ftp://${state.bindIp}:${state.ftpPort}/"
     } else {
         "http://${state.bindIp}:${state.port}/"
     }
-    val clientConnected = state.activeClientIp.isNotBlank()
-    val ttlMin = (state.remainingTtlSecs / 60L).coerceAtLeast(0L)
-    val ttlSec = (state.remainingTtlSecs % 60L).coerceAtLeast(0L)
+    val clientConnected = state.activeClientIp.isNotBlank() || state.ftpConnected
+    val showFtpCard = state.mode != "hotspot" || state.hotspotSsid.isBlank() || state.wifiClientConnected || forceShowFtp
+
+    val countdownSecs = if (state.ftpConnected && state.ftpRemainingSecs > 0L) {
+        state.ftpRemainingSecs
+    } else {
+        state.remainingTtlSecs
+    }
+    val ttlMin = (countdownSecs / 60L).coerceAtLeast(0L)
+    val ttlSec = (countdownSecs % 60L).coerceAtLeast(0L)
+    val countdownText = String.format(Locale.US, "%02d:%02d", ttlMin, ttlSec)
 
     val headline = when {
+        state.ftpConnected -> "FTP Connected — Auto-Stops in $countdownText"
         clientConnected -> "Connected — File Sharing Active"
+        state.mode == "hotspot" && state.hotspotSsid.isNotBlank() && !showFtpCard -> "1. Connect Windows to Hotspot Wi-Fi"
         state.shareKind == "storage" -> "Storage Ready for Windows"
         state.shareKind == "folder" -> "Folder Ready for Windows"
         else -> "Ready for Windows PC"
@@ -1131,13 +1142,17 @@ private fun WaitingForWindowsScreen(
         "storage", "folder" -> {
             val lbl = state.rootLabel.ifBlank { if (state.shareKind == "storage") "Internal Storage" else "Shared Folder" }
             val served = if (state.bytesTransferred > 0L) " • ${formatSize(state.bytesTransferred)} sent" else ""
-            String.format(Locale.US, "%s%s • Expires in %02d:%02d", lbl, served, ttlMin, ttlSec)
+            if (state.ftpConnected) {
+                "$lbl$served • 30-min FTP timer active"
+            } else {
+                "$lbl$served • Session expires in $countdownText"
+            }
         }
-        else -> String.format(
-            Locale.US,
-            "%d file(s) • %s • Expires in %02d:%02d",
-            state.totalFiles, formatSize(state.totalBytes), ttlMin, ttlSec
-        )
+        else -> if (state.ftpConnected) {
+            "${state.totalFiles} file(s) • ${formatSize(state.totalBytes)} • 30-min FTP timer active"
+        } else {
+            "${state.totalFiles} file(s) • ${formatSize(state.totalBytes)} • Expires in $countdownText"
+        }
     }
 
     Column(
@@ -1147,7 +1162,7 @@ private fun WaitingForWindowsScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Simple clean status card (no radar animation)
+        // Clean status card (no radar animation)
         Card(
             colors = CardDefaults.cardColors(
                 containerColor = if (clientConnected) Color(0xFFECFDF5) else MaterialTheme.colorScheme.surface
@@ -1201,6 +1216,39 @@ private fun WaitingForWindowsScreen(
             }
         }
 
+        // Dedicated 30-minute FTP countdown badge once File Explorer connects
+        if (state.ftpConnected && state.ftpRemainingSecs > 0L) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0xFF10B981).copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("FTP Auto-Stop Countdown", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text(
+                            "FTP server and hotspot stop automatically at 00:00.",
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        countdownText,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (state.ftpRemainingSecs <= 180L) Color(0xFFE11D48) else Color(0xFF059669)
+                    )
+                }
+            }
+        }
+
         state.networkWarning?.takeIf { it.isNotBlank() }?.let { warn ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF3C7)),
@@ -1212,6 +1260,7 @@ private fun WaitingForWindowsScreen(
         }
 
         if (!clientConnected) {
+            // STEP 1: Wi-Fi Name (SSID) shown FIRST for Local-Only Hotspot
             if (state.mode == "hotspot" && state.hotspotSsid.isNotBlank()) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1219,51 +1268,97 @@ private fun WaitingForWindowsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("1. Connect Windows to Temporary Hotspot", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF059669))
-                        DirectCopyRow("HOTSPOT SSID", state.hotspotSsid) {
-                            copyText(context, "Hotspot SSID", state.hotspotSsid)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "1. Connect Windows to Wi-Fi",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = Color(0xFF059669)
+                            )
+                            if (state.wifiClientConnected) {
+                                Text(
+                                    "Wi-Fi Joined",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF059669)
+                                )
+                            }
                         }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                        DirectCopyRow("HOTSPOT PASSWORD", state.hotspotPassword.ifBlank { "(open)" }) {
-                            copyText(context, "Hotspot password", state.hotspotPassword)
+                        DirectCopyRow("WI-FI NAME (SSID)", state.hotspotSsid) {
+                            copyText(context, "Wi-Fi Name", state.hotspotSsid)
+                        }
+                        if (state.hotspotPassword.isNotBlank()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                            DirectCopyRow("ANDROID-REQUIRED WI-FI KEY", state.hotspotPassword) {
+                                copyText(context, "Wi-Fi key", state.hotspotPassword)
+                            }
+                            Text(
+                                "Note: unrooted Android Local-Only Hotspot enforces a temporary OS-generated Wi-Fi key; apps cannot disable it.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!showFtpCard) {
+                            Text(
+                                "Waiting for your PC to join this Wi-Fi — the FTP server address will appear here automatically.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { forceShowFtp = true },
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("I've connected to Wi-Fi — Show FTP Address", fontSize = 12.5.sp)
+                            }
                         }
                     }
                 }
             }
 
-            // Primary FTP address opens natively inside Windows File Explorer (does NOT launch browser!)
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Paste in Windows File Explorer Address Bar",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    DirectCopyRow("FILE EXPLORER ADDRESS (FTP)", ftpUrl) {
-                        copyText(context, "FTP Address", ftpUrl)
-                    }
-                    Text(
-                        if (state.ftpPort > 0) {
-                            "Paste this ftp:// address straight into the File Explorer address bar — opens as a folder inside Explorer with no username, password, or browser redirect."
-                        } else {
-                            "No username or password required. Paste this address in Edge/Chrome or File Explorer → Add a network location."
-                        },
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Button(
-                        onClick = { copyText(context, "Address", ftpUrl) },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Copy Address", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            // STEP 2: FTP address revealed AFTER PC joins Wi-Fi (or immediately in Existing Wi-Fi / System Hotspot mode)
+            if (showFtpCard) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            if (state.mode == "hotspot" && state.hotspotSsid.isNotBlank()) {
+                                "2. Paste FTP Address in File Explorer"
+                            } else {
+                                "Paste in Windows File Explorer Address Bar"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        DirectCopyRow("FILE EXPLORER ADDRESS (FTP)", ftpUrl) {
+                            copyText(context, "FTP Address", ftpUrl)
+                        }
+                        Text(
+                            if (state.ftpPort > 0) {
+                                "No app username or password needed. Once File Explorer connects, a 30-minute auto-stop countdown starts."
+                            } else {
+                                "No username or password required. Paste this address in Edge/Chrome or File Explorer → Add a network location."
+                            },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = { copyText(context, "Address", ftpUrl) },
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Copy Address", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

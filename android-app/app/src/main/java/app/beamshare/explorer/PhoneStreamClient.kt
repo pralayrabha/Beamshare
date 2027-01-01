@@ -26,8 +26,17 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 data class RemoteEntry(
     val name: String,
@@ -41,7 +50,22 @@ data class DiscoveredHost(
     val name: String,
     val host: String,
     val port: Int,
-    val platform: String = ""
+    val platform: String = "",
+    val tls: Boolean = false,
+    val tlsFp: String = ""
+)
+
+data class SecureSession(
+    val host: String,
+    val port: Int,
+    val sessionId: String = "",
+    val sessionToken: String = "",
+    val streamToken: String = "",
+    val tlsFp: String = "",
+    val tlsEnabled: Boolean = false,
+    val serverName: String = "",
+    val platform: String = "",
+    val sslSocketFactory: SSLSocketFactory? = null
 )
 
 data class UploadedMeta(
@@ -78,13 +102,211 @@ data class DownloadTarget(
 object PhoneStreamClient {
     private const val SERVICE_TYPE = "_xshare._tcp."
     private const val PIN_HEADER = "X-Auth-Pin"
+    private const val SESSION_TOKEN_HEADER = "X-Session-Token"
+    private const val SESSION_ID_HEADER = "X-Session-Id"
+    private const val FILE_SHA256_HEADER = "X-File-Sha256"
 
-    private fun baseUrl(host: String, port: Int): String {
+    private val sessions = ConcurrentHashMap<String, SecureSession>()
+
+    private fun sessionKey(host: String, port: Int): String = "${host.trim()}:$port"
+
+    private fun baseUrl(host: String, port: Int, useTls: Boolean = false): String {
         val clean = host.trim().trimEnd('/')
-        return if (clean.startsWith("http://") || clean.startsWith("https://")) clean else "http://$clean:$port"
+        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        val scheme = if (useTls) "https" else "http"
+        return "$scheme://$clean:$port"
     }
 
     private fun encode(v: String): String = URLEncoder.encode(v, "UTF-8")
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val chars = "0123456789abcdef"
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = chars[v ushr 4]
+            out[i * 2 + 1] = chars[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    private fun ctEqHex(a: String, b: String): Boolean {
+        val aa = a.trim().lowercase().toByteArray(Charsets.UTF_8)
+        val bb = b.trim().lowercase().toByteArray(Charsets.UTF_8)
+        return aa.size == bb.size && MessageDigest.isEqual(aa, bb)
+    }
+
+    private fun buildPinnedSslSocketFactory(expectedFpHex: String): SSLSocketFactory {
+        val expected = expectedFpHex.trim().lowercase()
+        val tm = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull()
+                    ?: throw java.security.cert.CertificateException("Empty server certificate chain")
+                val actual = bytesToHex(MessageDigest.getInstance("SHA-256").digest(leaf.encoded))
+                val len = minOf(expected.length, actual.length)
+                if (len < 16 || !ctEqHex(expected.substring(0, len), actual.substring(0, len))) {
+                    throw java.security.cert.CertificateException("TLS certificate fingerprint mismatch")
+                }
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, tm, SecureRandom())
+        return ctx.socketFactory
+    }
+
+    private fun openApiConnection(
+        host: String,
+        port: Int,
+        pathAndQuery: String,
+        method: String,
+        pin: String,
+        connectMs: Int = 6000,
+        readMs: Int = 15000
+    ): HttpURLConnection {
+        val sess = sessions[sessionKey(host, port)]
+        val useTls = sess?.tlsEnabled == true && sess.sslSocketFactory != null
+        val url = URL("${baseUrl(host, port, useTls)}$pathAndQuery")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = connectMs
+            readTimeout = readMs
+            requestMethod = method
+            setRequestProperty(PIN_HEADER, pin.trim())
+            if (sess != null && sess.sessionToken.isNotBlank()) {
+                setRequestProperty(SESSION_TOKEN_HEADER, sess.sessionToken)
+                setRequestProperty(SESSION_ID_HEADER, sess.sessionId)
+            }
+        }
+        if (useTls && conn is HttpsURLConnection && sess?.sslSocketFactory != null) {
+            conn.sslSocketFactory = sess.sslSocketFactory
+            // Leaf cert is strictly pinned via SHA-256 fingerprint in X509TrustManager.
+            conn.setHostnameVerifier { _, _ -> true }
+        }
+        return conn
+    }
+
+    fun isTlsActive(host: String, port: Int): Boolean {
+        return sessions[sessionKey(host, port)]?.tlsEnabled == true
+    }
+
+    fun securityLabel(host: String, port: Int): String {
+        val sess = sessions[sessionKey(host, port)]
+        return if (sess?.tlsEnabled == true) {
+            "TLS 1.3 · SHA-256 (${sess.tlsFp.take(8)})"
+        } else {
+            "Legacy LAN"
+        }
+    }
+
+    /**
+     * Negotiates an X-Share v2 session (ephemeral X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305
+     * + certificate-pinned TLS 1.3) via the Rust JNI engine, falling back cleanly for legacy v1 peers.
+     */
+    fun connectSecure(
+        host: String,
+        port: Int,
+        clientName: String,
+        expectedTlsFp: String = ""
+    ): SecureSession {
+        val key = sessionKey(host, port)
+        val plainBase = baseUrl(host, port, false)
+        var serverHasTls = false
+        var serverTlsFp = ""
+        var serverName = ""
+        var serverPlat = ""
+
+        try {
+            val healthConn = (URL("$plainBase/health").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                requestMethod = "GET"
+            }
+            try {
+                if (healthConn.responseCode in 200..299) {
+                    val obj = JSONObject(healthConn.inputStream.bufferedReader().readText())
+                    serverHasTls = obj.optBoolean("tls", false)
+                    serverTlsFp = obj.optString("tls_fp", "").trim().lowercase()
+                    serverName = obj.optString("device", "")
+                    serverPlat = obj.optString("platform", "").lowercase()
+                }
+            } finally {
+                healthConn.disconnect()
+            }
+        } catch (_: Exception) {
+        }
+
+        val exp = expectedTlsFp.trim().lowercase()
+        if (exp.isNotEmpty() && serverTlsFp.isNotEmpty()) {
+            val len = minOf(exp.length, serverTlsFp.length)
+            if (len < 16 || !ctEqHex(exp.substring(0, len), serverTlsFp.substring(0, len))) {
+                throw RuntimeException("TLS fingerprint mismatch between discovery beacon and host.")
+            }
+        }
+
+        if (serverHasTls && serverTlsFp.isNotEmpty()) {
+            val initJson = try {
+                RustServerBridge.createHandshakeInitJson(clientName, "android")
+            } catch (_: Throwable) {
+                ""
+            }
+            if (initJson.isNotBlank() && !initJson.contains("\"error\"")) {
+                val hsConn = (URL("$plainBase/api/handshake").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val ackJson = try {
+                    hsConn.outputStream.use { it.write(initJson.toByteArray(Charsets.UTF_8)) }
+                    if (hsConn.responseCode !in 200..299) {
+                        throw RuntimeException(readError(hsConn))
+                    }
+                    hsConn.inputStream.bufferedReader().readText()
+                } finally {
+                    hsConn.disconnect()
+                }
+                val credsRaw = RustServerBridge.openHandshakeAckAndCredentialsJson(ackJson)
+                if (credsRaw.isBlank()) {
+                    throw RuntimeException("Security handshake verification failed.")
+                }
+                val creds = JSONObject(credsRaw)
+                if (creds.has("error")) {
+                    throw RuntimeException(creds.optString("error", "Security handshake failed"))
+                }
+                val ackFp = creds.optString("tls_fp", "").trim().lowercase()
+                if (!ctEqHex(serverTlsFp, ackFp)) {
+                    throw RuntimeException("Host TLS fingerprint changed during handshake.")
+                }
+                val factory = buildPinnedSslSocketFactory(ackFp)
+                val sess = SecureSession(
+                    host = host.trim(),
+                    port = port,
+                    sessionId = creds.optString("session_id", ""),
+                    sessionToken = creds.optString("pairing_token", ""),
+                    streamToken = creds.optString("stream_token", ""),
+                    tlsFp = ackFp,
+                    tlsEnabled = true,
+                    serverName = serverName,
+                    platform = serverPlat,
+                    sslSocketFactory = factory
+                )
+                sessions[key] = sess
+                return sess
+            }
+        }
+
+        val fallback = SecureSession(
+            host = host.trim(),
+            port = port,
+            tlsEnabled = false,
+            serverName = serverName,
+            platform = serverPlat
+        )
+        sessions[key] = fallback
+        return fallback
+    }
 
     private fun readError(conn: HttpURLConnection): String {
         return try {
@@ -92,18 +314,27 @@ object PhoneStreamClient {
             val raw = stream.bufferedReader().readText()
             JSONObject(raw).optString("message").ifEmpty { "HTTP ${conn.responseCode}" }
         } catch (_: Exception) {
-            if (conn.responseCode == 401) "Invalid PIN." else "HTTP ${conn.responseCode}"
+            if (conn.responseCode == 401) "Session expired or rejected." else "HTTP ${conn.responseCode}"
+        }
+    }
+
+    fun getFileSha256(host: String, port: Int, pin: String, relPath: String): String {
+        val conn = openApiConnection(host, port, "/api/file-hash?path=${encode(relPath)}", "GET", pin, 6000, 120000)
+        return try {
+            if (conn.responseCode !in 200..299) "" else {
+                JSONObject(conn.inputStream.bufferedReader().readText()).optString("sha256", "").lowercase()
+            }
+        } catch (_: Exception) {
+            ""
+        } finally {
+            conn.disconnect()
         }
     }
 
     fun getStreamToken(host: String, port: Int, pin: String): String {
-        val url = URL("${baseUrl(host, port)}/api/stream-token")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5000
-            readTimeout = 8000
-            requestMethod = "GET"
-            setRequestProperty(PIN_HEADER, pin.trim())
-        }
+        val cached = sessions[sessionKey(host, port)]?.streamToken.orEmpty()
+        if (cached.isNotBlank()) return cached
+        val conn = openApiConnection(host, port, "/api/stream-token", "GET", pin, 5000, 8000)
         return try {
             if (conn.responseCode !in 200..299) "" else {
                 JSONObject(conn.inputStream.bufferedReader().readText()).optString("token", "")
@@ -116,7 +347,9 @@ object PhoneStreamClient {
     }
 
     fun buildStreamUrl(host: String, port: Int, remotePath: String, token: String): String {
-        return "${baseUrl(host, port)}/api/download?path=${encode(remotePath)}&token=${encode(token)}"
+        // Keep zero-copy Range playback URL on HTTP so external Android video players accept it immediately;
+        // protected by the random short-lived stream token.
+        return "${baseUrl(host, port, false)}/api/download?path=${encode(remotePath)}&token=${encode(token)}"
     }
 
     fun loadImageThumbnail(urlStr: String, maxDimPx: Int = 280): Bitmap? {
@@ -148,13 +381,7 @@ object PhoneStreamClient {
     }
 
     fun listFiles(host: String, port: Int, pin: String, relPath: String): List<RemoteEntry> {
-        val url = URL("${baseUrl(host, port)}/api/files?path=${encode(relPath)}")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 15000
-            requestMethod = "GET"
-            setRequestProperty(PIN_HEADER, pin.trim())
-        }
+        val conn = openApiConnection(host, port, "/api/files?path=${encode(relPath)}", "GET", pin, 6000, 15000)
         try {
             if (conn.responseCode !in 200..299) {
                 throw RuntimeException(readError(conn))
@@ -181,13 +408,7 @@ object PhoneStreamClient {
     }
 
     fun ping(host: String, port: Int, pin: String): PingResult {
-        val url = URL("${baseUrl(host, port)}/api/ping")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 2000
-            readTimeout = 2500
-            requestMethod = "GET"
-            setRequestProperty(PIN_HEADER, pin.trim())
-        }
+        val conn = openApiConnection(host, port, "/api/ping", "GET", pin, 2000, 2500)
         return try {
             val code = conn.responseCode
             if (code == 401) {
@@ -217,13 +438,8 @@ object PhoneStreamClient {
         detail: String
     ) {
         try {
-            val url = URL("${baseUrl(host, port)}/api/activity")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2500
-                readTimeout = 3000
-                requestMethod = "POST"
+            val conn = openApiConnection(host, port, "/api/activity", "POST", pin, 2500, 3000).apply {
                 doOutput = true
-                setRequestProperty(PIN_HEADER, pin.trim())
                 setRequestProperty("Content-Type", "application/json")
             }
             try {
@@ -402,31 +618,22 @@ object PhoneStreamClient {
 
     fun disconnect(host: String, port: Int, pin: String) {
         try {
-            val url = URL("${baseUrl(host, port)}/api/disconnect")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2000
-                readTimeout = 2000
-                requestMethod = "POST"
-                setRequestProperty(PIN_HEADER, pin.trim())
-            }
+            val conn = openApiConnection(host, port, "/api/disconnect", "POST", pin, 2000, 2000)
             try {
                 conn.responseCode
             } finally {
                 conn.disconnect()
             }
         } catch (_: Exception) {
+        } finally {
+            sessions.remove(sessionKey(host, port))
         }
     }
 
     fun moveOrCopy(host: String, port: Int, pin: String, src: String, destDir: String, isMove: Boolean) {
         val endpoint = if (isMove) "/api/move" else "/api/copy"
-        val url = URL("${baseUrl(host, port)}$endpoint")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 60000
-            requestMethod = "POST"
+        val conn = openApiConnection(host, port, endpoint, "POST", pin, 6000, 60000).apply {
             doOutput = true
-            setRequestProperty(PIN_HEADER, pin.trim())
             setRequestProperty("Content-Type", "application/json")
         }
         try {
@@ -441,13 +648,7 @@ object PhoneStreamClient {
     }
 
     fun deleteEntry(host: String, port: Int, pin: String, relPath: String) {
-        val url = URL("${baseUrl(host, port)}/api/delete?path=${encode(relPath)}")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 15000
-            requestMethod = "DELETE"
-            setRequestProperty(PIN_HEADER, pin.trim())
-        }
+        val conn = openApiConnection(host, port, "/api/delete?path=${encode(relPath)}", "DELETE", pin, 6000, 15000)
         try {
             if (conn.responseCode !in 200..299) {
                 throw RuntimeException(readError(conn))
@@ -474,13 +675,9 @@ object PhoneStreamClient {
         cancel: AtomicBoolean,
         onProgress: (TransferProgressState) -> Unit
     ): String {
-        val url = URL("${baseUrl(host, port)}/api/download?path=${encode(entry.path)}")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 30000
-            requestMethod = "GET"
-            setRequestProperty(PIN_HEADER, pin.trim())
-        }
+        val conn = openApiConnection(host, port, "/api/download?path=${encode(entry.path)}", "GET", pin, 6000, 30000)
+        val md = MessageDigest.getInstance("SHA-256")
+        val checkHash = isTlsActive(host, port)
         try {
             if (conn.responseCode !in 200..299) {
                 throw RuntimeException(readError(conn))
@@ -514,6 +711,7 @@ object PhoneStreamClient {
                         }
                         val n = input.read(buf)
                         if (n <= 0) break
+                        md.update(buf, 0, n)
                         out.write(buf, 0, n)
                         received += n
                         val now = System.nanoTime()
@@ -539,6 +737,13 @@ object PhoneStreamClient {
                         }
                     }
                     out.flush()
+                }
+            }
+            if (checkHash && !cancel.get()) {
+                val localSha = bytesToHex(md.digest())
+                val remoteSha = getFileSha256(host, port, pin, entry.path)
+                if (remoteSha.isNotBlank() && !ctEqHex(localSha, remoteSha)) {
+                    throw RuntimeException("SHA-256 integrity mismatch for '${entry.name}' — file removed.")
                 }
             }
             target.onFinalize()
@@ -581,16 +786,12 @@ object PhoneStreamClient {
             if (cancel.get()) throw InterruptedException("Cancelled")
             val (fileName, totalBytes) = queryDisplayNameAndSize(context, uri)
             val boundary = "----X-Share${UUID.randomUUID().toString().replace("-", "")}"
-            val url = URL("${baseUrl(host, port)}/api/upload?path=${encode(remoteDir)}")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 6000
-                readTimeout = 60000
-                requestMethod = "POST"
+            val conn = openApiConnection(host, port, "/api/upload?path=${encode(remoteDir)}", "POST", pin, 6000, 60000).apply {
                 doOutput = true
                 setChunkedStreamingMode(1024 * 1024)
-                setRequestProperty(PIN_HEADER, pin.trim())
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
+            val md = MessageDigest.getInstance("SHA-256")
             try {
                 val started = System.nanoTime()
                 var lastEmit = 0L
@@ -607,6 +808,7 @@ object PhoneStreamClient {
                             if (cancel.get()) throw InterruptedException("Cancelled")
                             val n = input.read(buf)
                             if (n <= 0) break
+                            md.update(buf, 0, n)
                             out.write(buf, 0, n)
                             sent += n
                             val now = System.nanoTime()
@@ -624,6 +826,13 @@ object PhoneStreamClient {
                 }
                 if (conn.responseCode !in 200..299) {
                     throw RuntimeException(readError(conn))
+                }
+                val remoteSha = conn.getHeaderField(FILE_SHA256_HEADER)?.trim()?.lowercase().orEmpty()
+                if (remoteSha.isNotBlank()) {
+                    val localSha = bytesToHex(md.digest())
+                    if (!ctEqHex(localSha, remoteSha)) {
+                        throw RuntimeException("SHA-256 verification failed after uploading '$fileName'.")
+                    }
                 }
                 uploaded.add(UploadedMeta(fileName, if (totalBytes > 0) totalBytes else sent))
             } finally {
@@ -813,10 +1022,36 @@ object PhoneStreamClient {
                             } else {
                                 ""
                             }
+                            val tlsFpAttr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                try {
+                                    info.attributes?.get("tls_fp")?.decodeToString()?.trim()?.lowercase().orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            } else {
+                                ""
+                            }
+                            val tlsFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                try {
+                                    val t = info.attributes?.get("tls")?.decodeToString().orEmpty()
+                                    t == "1" || t.equals("true", ignoreCase = true)
+                                } catch (_: Exception) {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
                             val key = "$hostAddr:${info.port}"
                             synchronized(found) {
                                 found[key] = DiscoveredEntry(
-                                    host = DiscoveredHost(info.serviceName, hostAddr, info.port, plat),
+                                    host = DiscoveredHost(
+                                        name = info.serviceName,
+                                        host = hostAddr,
+                                        port = info.port,
+                                        platform = plat,
+                                        tls = tlsFlag || tlsFpAttr.isNotEmpty(),
+                                        tlsFp = tlsFpAttr
+                                    ),
                                     lastSeenMs = System.currentTimeMillis(),
                                     fromUdp = false
                                 )
@@ -913,10 +1148,12 @@ object PhoneStreamClient {
                         } ?: obj.optString("ip", "").takeIf { it.isNotBlank() } ?: continue
                         val name = obj.optString("name", "").ifBlank { "Remote Device" }
                         val plat = obj.optString("platform", "").lowercase()
+                        val tlsFp = obj.optString("tls_fp", "").trim().lowercase()
+                        val tlsFlag = obj.optBoolean("tls", false) || tlsFp.isNotEmpty()
                         val key = "$srcIp:$port"
                         synchronized(found) {
                             found[key] = DiscoveredEntry(
-                                host = DiscoveredHost(name, srcIp, port, plat),
+                                host = DiscoveredHost(name, srcIp, port, plat, tlsFlag, tlsFp),
                                 lastSeenMs = System.currentTimeMillis(),
                                 fromUdp = true
                             )

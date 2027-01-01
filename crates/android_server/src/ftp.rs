@@ -164,7 +164,7 @@ async fn handle_ftp_session(stream: TcpStream, peer: SocketAddr, state: WebDavSt
             }
             "PASS" => {
                 logged_in = true;
-                state.record_client_connected(&peer_ip);
+                state.record_ftp_client_connected(&peer_ip);
                 let _ = send_reply(&mut writer, 230, "Logged in (read-only share).").await;
             }
             "QUIT" => {
@@ -233,7 +233,7 @@ async fn handle_ftp_session(stream: TcpStream, peer: SocketAddr, state: WebDavSt
                     let _ = send_reply(&mut writer, 530, "Please log in with USER and PASS.").await;
                     continue;
                 }
-                state.record_client_connected(&peer_ip);
+                state.record_ftp_client_connected(&peer_ip);
 
                 match cmd.as_str() {
                     "PWD" | "XPWD" => {

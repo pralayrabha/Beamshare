@@ -5,10 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use android_server::security::{
+    build_pinned_tls_client_config, ct_eq_str, generate_session_id, open_credentials,
+    EphemeralKeyExchange,
+};
 use futures_util::StreamExt;
 use reqwest::multipart::{Form, Part};
 use reqwest::StatusCode;
-use shared::{ApiErrorBody, FileEntry, MoveCopyRequest, AUTH_PIN_HEADER};
+use sha2::{Digest, Sha256};
+use shared::{
+    ApiErrorBody, FileEntry, FileHashResponse, HandshakeAck, HandshakeInit, MoveCopyRequest,
+    AUTH_PIN_HEADER, FILE_SHA256_HEADER, PROTOCOL_VERSION, SESSION_ID_HEADER, SESSION_TOKEN_HEADER,
+};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
@@ -71,6 +79,7 @@ struct CountingStream {
     progress: Arc<Mutex<Option<TransferProgress>>>,
     gen_slot: Arc<AtomicU64>,
     my_gen: u64,
+    hasher: Arc<Mutex<Sha256>>,
 }
 
 impl futures_util::Stream for CountingStream {
@@ -85,6 +94,9 @@ impl futures_util::Stream for CountingStream {
         }
         let res = Pin::new(&mut self.inner).poll_next(cx);
         if let Poll::Ready(Some(Ok(ref chunk))) = res {
+            if let Ok(mut h) = self.hasher.lock() {
+                h.update(chunk);
+            }
             self.sent = self.sent.saturating_add(chunk.len() as u64);
             if self.last_update.elapsed().as_millis() >= 80 || self.sent >= self.total {
                 let (speed_bps, eta_secs) = compute_speed_eta(self.sent, self.total, self.started);
@@ -116,10 +128,18 @@ impl futures_util::Stream for CountingStream {
 pub struct ApiClient {
     http: reqwest::Client,
     pub base_url: String,
+    /// Separate plain HTTP base URL used strictly for external media players that reject
+    /// ephemeral self-signed certificates; protected by the short-lived random `?token=`.
+    stream_base_url: String,
     pin: String,
+    session_id: String,
+    session_token: String,
+    tls_enabled: bool,
+    tls_fp: String,
 }
 
 impl ApiClient {
+    #[allow(dead_code)]
     pub fn new(host: &str, port: u16, pin: &str) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(6))
@@ -131,19 +151,172 @@ impl ApiClient {
         } else {
             format!("http://{trimmed_host}:{port}")
         };
+        let stream_base_url = base_url.replacen("https://", "http://", 1);
         Ok(Self {
             http,
             base_url,
+            stream_base_url,
             pin: pin.trim().to_string(),
+            session_id: String::new(),
+            session_token: String::new(),
+            tls_enabled: false,
+            tls_fp: String::new(),
         })
+    }
+
+    /// Negotiates an X-Share v2 session (ephemeral X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305
+    /// + certificate-pinned TLS 1.3), falling back cleanly to plain HTTP for older v1 peers.
+    pub async fn connect_secure(
+        host: &str,
+        port: u16,
+        client_name: &str,
+        expected_tls_fp: &str,
+    ) -> Result<(Self, Option<String>, Option<String>), String> {
+        let trimmed_host = host
+            .trim()
+            .trim_end_matches('/')
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let plain_base = format!("http://{trimmed_host}:{port}");
+        let bootstrap = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+        let mut peer_device: Option<String> = None;
+        let mut peer_platform: Option<String> = None;
+        let mut server_tls_fp = String::new();
+        let mut server_has_tls = false;
+
+        if let Ok(resp) = bootstrap.get(format!("{plain_base}/health")).send().await {
+            if resp.status().is_success() {
+                if let Ok(info) = resp.json::<serde_json::Value>().await {
+                    peer_device = info
+                        .get("device")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string);
+                    peer_platform = info
+                        .get("platform")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_ascii_lowercase());
+                    server_has_tls = info.get("tls").and_then(|v| v.as_bool()).unwrap_or(false);
+                    server_tls_fp = info
+                        .get("tls_fp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                }
+            }
+        }
+
+        let expected_fp = expected_tls_fp.trim().to_ascii_lowercase();
+        if !expected_fp.is_empty() && !server_tls_fp.is_empty() {
+            let len = expected_fp.len().min(server_tls_fp.len());
+            if len < 16 || !ct_eq_str(&expected_fp[..len], &server_tls_fp[..len]) {
+                return Err(
+                    "TLS fingerprint mismatch between discovery beacon and host — connection refused."
+                        .into(),
+                );
+            }
+        }
+
+        if server_has_tls && !server_tls_fp.is_empty() {
+            let session_id = generate_session_id();
+            let kx = EphemeralKeyExchange::generate()?;
+            let init = HandshakeInit {
+                session_id: session_id.clone(),
+                client_name: client_name.to_string(),
+                platform: std::env::consts::OS.to_string(),
+                client_pub_x25519_hex: kx.public_hex.clone(),
+                protocol: PROTOCOL_VERSION,
+            };
+            let hs_resp = bootstrap
+                .post(format!("{plain_base}/api/handshake"))
+                .json(&init)
+                .send()
+                .await
+                .map_err(|e| format!("Security handshake failed: {e}"))?;
+            if !hs_resp.status().is_success() {
+                return Err(parse_api_error(hs_resp).await);
+            }
+            let ack = hs_resp
+                .json::<HandshakeAck>()
+                .await
+                .map_err(|e| format!("Invalid handshake response: {e}"))?;
+
+            let ack_fp = ack.tls_fp.trim().to_ascii_lowercase();
+            if !ct_eq_str(&server_tls_fp, &ack_fp) {
+                return Err(
+                    "Host TLS fingerprint changed during handshake — connection aborted.".into(),
+                );
+            }
+            let (aead_key, derived_tok) = kx.derive_keys(&ack.server_pub_x25519_hex, &session_id)?;
+            let creds = open_credentials(&aead_key, &session_id, &ack.encrypted_session)?;
+            if !ct_eq_str(&creds.pairing_token, derived_tok.as_str()) {
+                return Err("Pairing token verification failed.".into());
+            }
+
+            let tls_cfg = build_pinned_tls_client_config(&ack_fp)?;
+            let tls_client = reqwest::Client::builder()
+                .use_preconfigured_tls((*tls_cfg).clone())
+                .connect_timeout(Duration::from_secs(6))
+                .build()
+                .map_err(|e| format!("Failed to build pinned TLS client: {e}"))?;
+
+            let client = Self {
+                http: tls_client,
+                base_url: format!("https://{trimmed_host}:{port}"),
+                stream_base_url: plain_base,
+                pin: String::new(),
+                session_id,
+                session_token: creds.pairing_token,
+                tls_enabled: true,
+                tls_fp: ack_fp,
+            };
+            if peer_device.is_none() && !ack.server_name.trim().is_empty() {
+                peer_device = Some(ack.server_name);
+            }
+            if peer_platform.is_none() && !ack.platform.trim().is_empty() {
+                peer_platform = Some(ack.platform.to_ascii_lowercase());
+            }
+            return Ok((client, peer_device, peer_platform));
+        }
+
+        // Fallback for legacy v1 X-Share / Beamshare servers without TLS.
+        let legacy = Self::new(trimmed_host, port, "")?;
+        Ok((legacy, peer_device, peer_platform))
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.tls_enabled
+    }
+
+    pub fn security_badge(&self) -> String {
+        if self.tls_enabled {
+            let short_fp: String = self.tls_fp.chars().take(8).collect();
+            format!("TLS 1.3 · SHA-256 ({short_fp})")
+        } else {
+            "Legacy LAN (No TLS)".to_string()
+        }
+    }
+
+    fn auth_req(&self, mut rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.session_token.is_empty() {
+            rb = rb
+                .header(SESSION_TOKEN_HEADER, &self.session_token)
+                .header(SESSION_ID_HEADER, &self.session_id);
+        }
+        rb.header(AUTH_PIN_HEADER, &self.pin)
     }
 
     pub async fn list_files(&self, rel_path: &str) -> Result<Vec<FileEntry>, String> {
         let resp = self
-            .http
-            .get(format!("{}/api/files", self.base_url))
+            .auth_req(self.http.get(format!("{}/api/files", self.base_url)))
             .query(&[("path", rel_path)])
-            .header(AUTH_PIN_HEADER, &self.pin)
             .send()
             .await
             .map_err(|e| format!("Connection error: {e}"))?;
@@ -158,9 +331,7 @@ impl ApiClient {
 
     pub async fn get_stream_token(&self) -> Result<String, String> {
         let resp = self
-            .http
-            .get(format!("{}/api/stream-token", self.base_url))
-            .header(AUTH_PIN_HEADER, &self.pin)
+            .auth_req(self.http.get(format!("{}/api/stream-token", self.base_url)))
             .send()
             .await
             .map_err(|e| format!("Stream session error: {e}"))?;
@@ -179,17 +350,33 @@ impl ApiClient {
     }
 
     pub fn build_stream_url(&self, rel_path: &str, token: &str) -> Result<String, String> {
-        let endpoint = format!("{}/api/download", self.base_url);
+        // External video/image players don't trust ephemeral self-signed certs; the stream token
+        // authorizes zero-copy HTTP Range playback directly from the server's same port.
+        let endpoint = format!("{}/api/download", self.stream_base_url);
         let url = reqwest::Url::parse_with_params(&endpoint, &[("path", rel_path), ("token", token)])
             .map_err(|e| format!("Failed building stream URL: {e}"))?;
         Ok(url.to_string())
     }
 
+    pub async fn verify_file_hash(&self, rel_path: &str) -> Result<FileHashResponse, String> {
+        let resp = self
+            .auth_req(self.http.get(format!("{}/api/file-hash", self.base_url)))
+            .query(&[("path", rel_path)])
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("Integrity check error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(parse_api_error(resp).await);
+        }
+        resp.json::<FileHashResponse>()
+            .await
+            .map_err(|e| format!("Invalid file hash response: {e}"))
+    }
+
     pub async fn ping(&self) -> Result<String, String> {
         let resp = self
-            .http
-            .get(format!("{}/api/ping", self.base_url))
-            .header(AUTH_PIN_HEADER, &self.pin)
+            .auth_req(self.http.get(format!("{}/api/ping", self.base_url)))
             .timeout(Duration::from_millis(2500))
             .send()
             .await
@@ -227,9 +414,7 @@ impl ApiClient {
             detail: detail.to_string(),
         };
         let _ = self
-            .http
-            .post(format!("{}/api/activity", self.base_url))
-            .header(AUTH_PIN_HEADER, &self.pin)
+            .auth_req(self.http.post(format!("{}/api/activity", self.base_url)))
             .timeout(Duration::from_secs(3))
             .json(&payload)
             .send()
@@ -238,14 +423,12 @@ impl ApiClient {
 
     pub async fn disconnect(&self) {
         let _ = self
-            .http
-            .post(format!("{}/api/disconnect", self.base_url))
-            .header(AUTH_PIN_HEADER, &self.pin)
+            .auth_req(self.http.post(format!("{}/api/disconnect", self.base_url)))
             .send()
             .await;
     }
 
-    /// Streams a remote file with live progress & cancellation into `dest_dir` (for Download or Move-to-This-Device).
+    /// Streams a remote file with live progress, cancellation, and post-transfer SHA-256 verification.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_file(
         &self,
@@ -268,10 +451,8 @@ impl ApiClient {
             .map_err(|e| format!("Refused unsafe filename from server: {e}"))?;
         let dest = unique_local_path(dest_dir, &safe_name);
         let resp = self
-            .http
-            .get(format!("{}/api/download", self.base_url))
+            .auth_req(self.http.get(format!("{}/api/download", self.base_url)))
             .query(&[("path", entry.path.as_str())])
-            .header(AUTH_PIN_HEADER, &self.pin)
             .send()
             .await
             .map_err(|e| format!("Download failed: {e}"))?;
@@ -286,6 +467,7 @@ impl ApiClient {
             .map_err(|e| format!("Failed to save file: {e}"))?;
         let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, raw_file);
         let mut stream = resp.bytes_stream();
+        let mut hasher = Sha256::new();
         let started = Instant::now();
         let mut last_update = Instant::now();
         let mut received = 0u64;
@@ -322,6 +504,7 @@ impl ApiClient {
                     return Err(format!("Download stream error: {e}"));
                 }
             };
+            hasher.update(&chunk);
             if let Err(e) = writer.write_all(&chunk).await {
                 drop(writer);
                 let _ = tokio::fs::remove_file(&dest).await;
@@ -355,10 +538,24 @@ impl ApiClient {
             let _ = tokio::fs::remove_file(&dest).await;
             return Err(format!("Disk flush error: {e}"));
         }
+        drop(writer);
+
+        if self.tls_enabled && !cancel.load(Ordering::Relaxed) {
+            let local_sha = hex::encode(hasher.finalize());
+            if let Ok(remote) = self.verify_file_hash(&entry.path).await {
+                if !ct_eq_str(&local_sha, &remote.sha256.trim().to_ascii_lowercase()) {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return Err(format!(
+                        "SHA-256 integrity mismatch for '{safe_name}' — incomplete file removed."
+                    ));
+                }
+            }
+        }
         Ok(dest)
     }
 
-    /// Streams a local file as a multipart upload with live speed/ETA progress and cancellation.
+    /// Streams a local file as a multipart upload with live speed/ETA, cancellation,
+    /// and inline SHA-256 verification against the server's `X-File-Sha256` response header.
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_file(
         &self,
@@ -407,6 +604,7 @@ impl ApiClient {
             },
         );
 
+        let hasher = Arc::new(Mutex::new(Sha256::new()));
         let stream = CountingStream {
             inner: ReaderStream::with_capacity(file, IO_BUF_SIZE),
             sent: 0,
@@ -420,16 +618,15 @@ impl ApiClient {
             progress,
             gen_slot,
             my_gen,
+            hasher: hasher.clone(),
         };
         let body = reqwest::Body::wrap_stream(stream);
         let part = Part::stream_with_length(body, total).file_name(filename.clone());
         let form = Form::new().part("file", part);
 
         let resp = self
-            .http
-            .post(format!("{}/api/upload", self.base_url))
+            .auth_req(self.http.post(format!("{}/api/upload", self.base_url)))
             .query(&[("path", target_dir_rel)])
-            .header(AUTH_PIN_HEADER, &self.pin)
             .multipart(form)
             .send()
             .await
@@ -444,6 +641,25 @@ impl ApiClient {
         if !resp.status().is_success() {
             return Err(parse_api_error(resp).await);
         }
+        let remote_sha = resp
+            .headers()
+            .get(FILE_SHA256_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(expected_sha) = remote_sha {
+            if !expected_sha.is_empty() {
+                let local_sha = hasher
+                    .lock()
+                    .ok()
+                    .map(|h| hex::encode(h.clone().finalize()))
+                    .unwrap_or_default();
+                if !local_sha.is_empty() && !ct_eq_str(&local_sha, &expected_sha) {
+                    return Err(format!(
+                        "SHA-256 verification failed after uploading '{filename}'."
+                    ));
+                }
+            }
+        }
         let mut items = resp
             .json::<Vec<FileEntry>>()
             .await
@@ -455,9 +671,7 @@ impl ApiClient {
 
     pub async fn move_entry(&self, src: &str, dest_dir: &str) -> Result<FileEntry, String> {
         let resp = self
-            .http
-            .post(format!("{}/api/move", self.base_url))
-            .header(AUTH_PIN_HEADER, &self.pin)
+            .auth_req(self.http.post(format!("{}/api/move", self.base_url)))
             .json(&MoveCopyRequest {
                 src: src.to_string(),
                 dest_dir: dest_dir.to_string(),
@@ -475,9 +689,7 @@ impl ApiClient {
 
     pub async fn copy_entry(&self, src: &str, dest_dir: &str) -> Result<FileEntry, String> {
         let resp = self
-            .http
-            .post(format!("{}/api/copy", self.base_url))
-            .header(AUTH_PIN_HEADER, &self.pin)
+            .auth_req(self.http.post(format!("{}/api/copy", self.base_url)))
             .json(&MoveCopyRequest {
                 src: src.to_string(),
                 dest_dir: dest_dir.to_string(),
@@ -495,10 +707,8 @@ impl ApiClient {
 
     pub async fn delete_entry(&self, rel_path: &str) -> Result<(), String> {
         let resp = self
-            .http
-            .delete(format!("{}/api/delete", self.base_url))
+            .auth_req(self.http.delete(format!("{}/api/delete", self.base_url)))
             .query(&[("path", rel_path)])
-            .header(AUTH_PIN_HEADER, &self.pin)
             .send()
             .await
             .map_err(|e| format!("Delete failed: {e}"))?;
@@ -537,7 +747,7 @@ async fn parse_api_error(resp: reqwest::Response) -> String {
         return err.message;
     }
     if status == StatusCode::UNAUTHORIZED {
-        return "Invalid PIN. Check the 6-digit PIN shown on the host device.".to_string();
+        return "Session expired or rejected. Reconnect to the device.".to_string();
     }
     format!("Server returned HTTP {status}")
 }

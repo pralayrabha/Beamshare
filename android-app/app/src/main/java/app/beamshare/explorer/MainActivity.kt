@@ -302,11 +302,15 @@ class MainActivity : ComponentActivity() {
                             openAllFilesAccessSettings()
                             Toast.makeText(this, "Grant All Files Access first", Toast.LENGTH_LONG).show()
                         } else {
+                            val autoHotspot = !HotspotController.isWifiConnected(this) &&
+                                !HotspotController.isHotspotEnabled(this) &&
+                                HotspotController.hasHotspotPermission(this)
                             val intent = Intent(this, FileServerService::class.java).apply {
                                 action = FileServerService.ACTION_START
                                 putExtra(FileServerService.EXTRA_PIN, pin)
                                 putExtra(FileServerService.EXTRA_PORT, port)
                                 putExtra(FileServerService.EXTRA_ROOT_PATH, rootPath)
+                                putExtra(FileServerService.EXTRA_START_HOTSPOT, autoHotspot)
                             }
                             ContextCompat.startForegroundService(this, intent)
                         }
@@ -1728,6 +1732,9 @@ private fun BrowseAndStreamScreen(
     val scope = rememberCoroutineScope()
 
     var discovered by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
+    var blePeers by remember { mutableStateOf<List<BleTransport.BlePeer>>(emptyList()) }
+    val wifiConnector = remember { WifiConnector(context) }
+    var securityBadge by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
     var portStr by remember { mutableStateOf("8080") }
     var pin by remember { mutableStateOf("") }
@@ -1761,6 +1768,12 @@ private fun BrowseAndStreamScreen(
     val portNum = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 8080
     val hostLbl = connectedLabel.ifBlank { "Remote Device" }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            wifiConnector.disconnect()
+        }
+    }
+
     fun dismissActiveTransfer() {
         transferGen += 1L
         activeCancel?.set(true)
@@ -1771,10 +1784,12 @@ private fun BrowseAndStreamScreen(
     fun forceDisconnected(message: String?) {
         connectGen += 1L
         dismissActiveTransfer()
+        wifiConnector.disconnect()
         connected = false
         busy = false
         sessionId = ""
         streamToken = ""
+        securityBadge = ""
         streamPreview = null
         actionEntry = null
         confirmDelete = null
@@ -1886,10 +1901,16 @@ private fun BrowseAndStreamScreen(
 
     DisposableEffect(connected, manualMode) {
         if (!connected && !manualMode) {
-            val stop = PhoneStreamClient.startDiscovery(context) { list ->
+            val stopLan = PhoneStreamClient.startDiscovery(context) { list ->
                 discovered = list
             }
-            onDispose { stop() }
+            val stopBle = BleTransport.startScanning(context) { peers ->
+                blePeers = peers
+            }
+            onDispose {
+                stopLan()
+                stopBle()
+            }
         } else {
             onDispose {}
         }
@@ -1912,6 +1933,61 @@ private fun BrowseAndStreamScreen(
                 if (myGen != connectGen) return@launch
                 errorMsg = e.message ?: "Failed loading folder"
                 if (!connected) connected = false
+            } finally {
+                if (myGen == connectGen) {
+                    busy = false
+                }
+            }
+        }
+    }
+
+    fun connectSecureAndLoad(
+        targetHost: String,
+        targetPort: Int,
+        targetName: String,
+        targetPlatform: String,
+        expectedTlsFp: String
+    ) {
+        val myGen = ++connectGen
+        host = targetHost
+        portStr = targetPort.toString()
+        pin = ""
+        connectedLabel = targetName
+        connectedPlatform = targetPlatform
+        busy = true
+        errorMsg = null
+        scope.launch {
+            try {
+                val sess = withContext(Dispatchers.IO) {
+                    PhoneStreamClient.connectSecure(targetHost, targetPort, ownDeviceName(), expectedTlsFp)
+                }
+                val list = withContext(Dispatchers.IO) {
+                    PhoneStreamClient.listFiles(targetHost, targetPort, "", "")
+                }
+                val tok = if (sess.streamToken.isNotBlank()) sess.streamToken else withContext(Dispatchers.IO) {
+                    PhoneStreamClient.getStreamToken(targetHost, targetPort, "")
+                }
+                val pingRes = withContext(Dispatchers.IO) {
+                    PhoneStreamClient.ping(targetHost, targetPort, "")
+                }
+                if (myGen != connectGen) return@launch
+                if (sess.serverName.isNotBlank() && targetName.isBlank()) {
+                    connectedLabel = sess.serverName
+                }
+                if (sess.platform.isNotBlank() && targetPlatform.isBlank()) {
+                    connectedPlatform = sess.platform
+                }
+                securityBadge = PhoneStreamClient.securityLabel(targetHost, targetPort)
+                streamToken = tok
+                sessionId = if (pingRes is PingResult.Ok) pingRes.sessionId else sess.sessionId
+                entries = list
+                currentPath = ""
+                connected = true
+            } catch (e: Exception) {
+                if (myGen != connectGen) return@launch
+                connected = false
+                securityBadge = ""
+                errorMsg = e.message ?: "Could not establish secure connection."
             } finally {
                 if (myGen == connectGen) {
                     busy = false
@@ -2405,28 +2481,7 @@ private fun BrowseAndStreamScreen(
                                                 shape = RoundedCornerShape(16.dp)
                                             )
                                             .clickable {
-                                                host = d.host
-                                                portStr = d.port.toString()
-                                                pin = ""
-                                                connectedLabel = d.name
-                                                connectedPlatform = d.platform
-                                                loadDir(d.host, d.port, "", "") {
-                                                    sessionId = ""
-                                                    connected = true
-                                                    scope.launch {
-                                                        streamToken = withContext(Dispatchers.IO) {
-                                                            PhoneStreamClient.getStreamToken(d.host, d.port, "")
-                                                        }
-                                                    }
-                                                    scope.launch {
-                                                        val pingRes = withContext(Dispatchers.IO) {
-                                                            PhoneStreamClient.ping(d.host, d.port, "")
-                                                        }
-                                                        if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
-                                                            sessionId = pingRes.sessionId
-                                                        }
-                                                    }
-                                                }
+                                                connectSecureAndLoad(d.host, d.port, d.name, d.platform, d.tlsFp)
                                             }
                                     ) {
                                         Row(
@@ -2453,10 +2508,82 @@ private fun BrowseAndStreamScreen(
                                             }
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Text("${d.host}:${d.port} • Tap to connect", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                val secTag = if (d.tls) " · TLS" else ""
+                                                Text("${d.host}:${d.port}$secTag • Tap to connect", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                             if (selected) {
                                                 PulsingStatusDot(color = Color(0xFF06B6D4), active = true, size = 12.dp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = blePeers.isNotEmpty() && !busy,
+                            enter = fadeIn(tween(240)),
+                            exit = fadeOut(tween(160))
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("NEARBY BLE PEERS (ENCRYPTED HANDSHAKE)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                blePeers.forEach { bp ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier.fillMaxWidth().clickable {
+                                            busy = true
+                                            errorMsg = null
+                                            BleTransport.requestEncryptedWifiCredentials(
+                                                context = context,
+                                                deviceAddress = bp.address,
+                                                clientName = ownDeviceName(),
+                                                onCredentials = { creds ->
+                                                    val ssid = creds.optString("ssid", "")
+                                                    val pass = creds.optString("password", "")
+                                                    val ip = creds.optString("host_ip", "")
+                                                    val p = creds.optInt("port", 8080)
+                                                    val fp = creds.optString("tls_fp", "")
+                                                    if (ssid.isNotBlank()) {
+                                                        wifiConnector.connectToHotspot(
+                                                            ssid = ssid,
+                                                            password = pass,
+                                                            onConnected = {
+                                                                if (ip.isNotBlank()) {
+                                                                    connectSecureAndLoad(ip, p, bp.name, bp.platform, fp)
+                                                                } else {
+                                                                    busy = false
+                                                                    errorMsg = "Joined '$ssid', but host IP was missing."
+                                                                }
+                                                            },
+                                                            onError = { err ->
+                                                                busy = false
+                                                                errorMsg = err
+                                                            }
+                                                        )
+                                                    } else if (ip.isNotBlank()) {
+                                                        connectSecureAndLoad(ip, p, bp.name, bp.platform, fp)
+                                                    } else {
+                                                        busy = false
+                                                        errorMsg = "No reachable network info returned over BLE."
+                                                    }
+                                                },
+                                                onError = { err ->
+                                                    busy = false
+                                                    errorMsg = err
+                                                }
+                                            )
+                                        }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Bluetooth, contentDescription = null, tint = Color(0xFF0284C7))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(bp.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("BLE (${bp.rssi} dBm) · No passwords broadcast", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                         }
                                     }
@@ -2548,28 +2675,10 @@ private fun BrowseAndStreamScreen(
                         Button(
                             enabled = !busy && host.isNotBlank(),
                             onClick = {
-                                val h = host.trim()
-                                val p = portNum
-                                pin = ""
-                                val label = connectedLabel.ifBlank { "Remote Device" }
-                                loadDir(h, p, "", "") {
-                                    connectedLabel = label
-                                    sessionId = ""
-                                    connected = true
-                                    scope.launch {
-                                        streamToken = withContext(Dispatchers.IO) {
-                                            PhoneStreamClient.getStreamToken(h, p, "")
-                                        }
-                                    }
-                                    scope.launch {
-                                        val pingRes = withContext(Dispatchers.IO) {
-                                            PhoneStreamClient.ping(h, p, "")
-                                        }
-                                        if (pingRes is PingResult.Ok && pingRes.sessionId.isNotBlank()) {
-                                            sessionId = pingRes.sessionId
-                                        }
-                                    }
-                                }
+                                 val h = host.trim()
+                                 val p = portNum
+                                 val label = connectedLabel.ifBlank { "Remote Device" }
+                                 connectSecureAndLoad(h, p, label, connectedPlatform, "")
                             },
                             shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.fillMaxWidth().height(50.dp)
@@ -2598,7 +2707,8 @@ private fun BrowseAndStreamScreen(
                         Text(hostLbl, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
-                            Text("Connected", fontSize = 11.sp, color = Color(0xFF059669), fontWeight = FontWeight.SemiBold)
+                            val connText = if (securityBadge.isNotBlank()) "Connected · $securityBadge" else "Connected"
+                            Text(connText, fontSize = 11.sp, color = Color(0xFF059669), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

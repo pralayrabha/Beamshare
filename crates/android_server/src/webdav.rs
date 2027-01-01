@@ -189,12 +189,15 @@ pub struct DirectTransferStatus {
     pub cancelled: bool,
     pub completed: bool,
     pub remaining_ttl_secs: u64,
+    pub ftp_connected: bool,
+    pub ftp_remaining_secs: u64,
     pub buffer_size_mb: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
 const MAX_DIRECT_HISTORY: usize = 200;
+const FTP_CONNECTED_TTL_SECS: u64 = 30 * 60;
 
 struct Metrics {
     active_client_ip: String,
@@ -209,6 +212,7 @@ struct Metrics {
     speed_bps: f64,
     completed_ids: HashSet<String>,
     history: Vec<shared::ServerHistoryEvent>,
+    ftp_expires_at: Option<Instant>,
     expired: bool,
     cancelled: bool,
     last_error: Option<String>,
@@ -376,6 +380,7 @@ impl WebDavState {
                 speed_bps: 0.0,
                 completed_ids: HashSet::new(),
                 history: Vec::new(),
+                ftp_expires_at: None,
                 expired: false,
                 cancelled: false,
                 last_error: None,
@@ -386,6 +391,7 @@ impl WebDavState {
 
     pub fn snapshot(&self, running: bool) -> DirectTransferStatus {
         let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let elapsed_secs = m
             .transfer_started_at
             .map(|s| s.elapsed().as_secs())
@@ -401,10 +407,15 @@ impl WebDavState {
                 }
             })
             .unwrap_or(0.0);
-        let remaining_ttl_secs = self
-            .expires_at
-            .saturating_duration_since(Instant::now())
-            .as_secs();
+        let (ftp_connected, ftp_remaining_secs) = match m.ftp_expires_at {
+            Some(exp) => (true, exp.saturating_duration_since(now).as_secs()),
+            None => (false, 0),
+        };
+        let remaining_ttl_secs = if ftp_connected {
+            ftp_remaining_secs
+        } else {
+            self.expires_at.saturating_duration_since(now).as_secs()
+        };
         let completed_files = m.completed_ids.len() as u32;
         // Folder & Storage modes stay mounted/browsable until stopped or expired.
         let completed = self.share_kind == "files"
@@ -436,14 +447,27 @@ impl WebDavState {
             cancelled: m.cancelled,
             completed,
             remaining_ttl_secs,
+            ftp_connected,
+            ftp_remaining_secs,
             buffer_size_mb: (self.buffer_size_bytes / (1024 * 1024)).max(1) as u32,
             last_error: m.last_error.clone(),
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn record_client_connected(&self, ip: &str) {
         if let Ok(mut m) = self.metrics.lock() {
             m.active_client_ip = ip.to_string();
+        }
+    }
+
+    /// Starts the exact 30-minute FTP countdown the first time a client connects through FTP.
+    pub(crate) fn record_ftp_client_connected(&self, ip: &str) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.active_client_ip = ip.to_string();
+            if m.ftp_expires_at.is_none() {
+                m.ftp_expires_at = Some(Instant::now() + Duration::from_secs(FTP_CONNECTED_TTL_SECS));
+            }
         }
     }
 
@@ -662,17 +686,31 @@ pub fn start_direct_server_with_lister(
                     }
                 };
                 let ttl_state = state.clone();
-                let ttl_dur = ttl_state
-                    .expires_at
-                    .saturating_duration_since(Instant::now());
 
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = tokio::time::sleep(ttl_dur) => {
-                            info!("PC Direct Transfer session expired automatically.");
-                            ttl_state.mark_expired();
+                    let mut interval = tokio::time::interval(Duration::from_secs(1));
+                    loop {
+                        tokio::select! {
+                            _ = interval.tick() => {
+                                let now = Instant::now();
+                                let hard_expired = now >= ttl_state.expires_at;
+                                let ftp_expired = ttl_state
+                                    .metrics
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.ftp_expires_at)
+                                    .map(|exp| now >= exp)
+                                    .unwrap_or(false);
+                                if hard_expired || ftp_expired {
+                                    info!(
+                                        "PC Direct Transfer stopped automatically (ftp_expired={ftp_expired}, hard_expired={hard_expired})."
+                                    );
+                                    ttl_state.mark_expired();
+                                    break;
+                                }
+                            }
+                            _ = shutdown_ttl.cancelled() => break,
                         }
-                        _ = shutdown_ttl.cancelled() => {}
                     }
                 });
 

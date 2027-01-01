@@ -191,6 +191,33 @@ class HotspotController(private val context: Context) {
                 null
             }
         }
+        /**
+         * Best-effort detection of clients connected to the phone's hotspot Wi-Fi
+         * (reads /proc/net/arp on non-restricted ROMs; falls back cleanly if blocked by SELinux).
+         */
+        fun detectConnectedHotspotClients(): List<String> {
+            val out = ArrayList<String>()
+            try {
+                val f = java.io.File("/proc/net/arp")
+                if (!f.canRead()) return out
+                f.readLines().drop(1).forEach { line ->
+                    val cols = line.trim().split(Regex("\\s+"))
+                    if (cols.size >= 6) {
+                        val ip = cols[0]
+                        val flags = cols[2]
+                        val mac = cols[3]
+                        val dev = cols[5].lowercase()
+                        val isHotspotDev = dev.startsWith("ap") || dev.startsWith("swlan") ||
+                            dev.startsWith("softap") || dev.startsWith("wlan") || dev.startsWith("p2p")
+                        if (isHotspotDev && flags != "0x0" && mac != "00:00:00:00:00:00" && ip.contains('.')) {
+                            out.add(ip)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            return out
+        }
     }
 
     /**
@@ -217,6 +244,32 @@ class HotspotController(private val context: Context) {
             onStarted = { ssid, pass, ip -> onStarted(ssid, pass, ip, false) },
             onError = onError
         )
+    }
+
+    /**
+     * Starts Android Local-Only Hotspot first (reservation stays active until `stopHotspot()`),
+     * falling back automatically to an already-enabled Mobile Hotspot if LOHS is unavailable or denied.
+     */
+    fun startLocalOnlyHotspotFirst(
+        onStarted: (ssid: String, password: String, ip: String, isSystemHotspot: Boolean) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (hasHotspotPermission(context)) {
+            startLocalOnlyHotspot(
+                onStarted = { ssid, pass, ip -> onStarted(ssid, pass, ip, false) },
+                onError = { err ->
+                    val activeIp = detectStrictHotspotIpv4()
+                        ?: if (isHotspotEnabled(context)) detectHotspotIpv4() else null
+                    if (!activeIp.isNullOrBlank()) {
+                        onStarted("", "", activeIp, true)
+                    } else {
+                        onError(err)
+                    }
+                }
+            )
+            return
+        }
+        useActiveHotspotOrStart(onStarted, onError)
     }
 
     fun startLocalOnlyHotspot(

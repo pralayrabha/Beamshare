@@ -17,6 +17,8 @@ pub struct DiscoveredPhone {
     pub host: String,
     pub port: u16,
     pub platform: String,
+    pub tls: bool,
+    pub tls_fp: String,
 }
 
 impl DiscoveredPhone {
@@ -73,6 +75,14 @@ impl DiscoveryHandle {
                                     .get_property_val_str("platform")
                                     .map(|s| s.to_ascii_lowercase())
                                     .unwrap_or_default();
+                                let tls = info
+                                    .get_property_val_str("tls")
+                                    .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                                    .unwrap_or(false);
+                                let tls_fp = info
+                                    .get_property_val_str("tls_fp")
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .unwrap_or_default();
                                 // Prefer IPv4 addresses for reliability over local hotspots.
                                 let host = info
                                     .get_addresses()
@@ -91,6 +101,8 @@ impl DiscoveryHandle {
                                                     host: h,
                                                     port,
                                                     platform,
+                                                    tls: tls || !tls_fp.is_empty(),
+                                                    tls_fp,
                                                 },
                                                 last_seen: Instant::now(),
                                                 from_udp: false,
@@ -129,6 +141,8 @@ impl DiscoveryHandle {
                         platform: String::new(),
                         port: 0,
                         ip: String::new(),
+                        tls: false,
+                        tls_fp: String::new(),
                     })
                     .unwrap_or_default();
                     let mut buf = [0u8; 1024];
@@ -168,6 +182,7 @@ impl DiscoveryHandle {
                                             pkt.name.trim().to_string()
                                         };
                                         let platform = pkt.platform.to_ascii_lowercase();
+                                        let tls_fp = pkt.tls_fp.trim().to_ascii_lowercase();
                                         let key = format!("{host}:{}", pkt.port);
                                         if let Ok(mut g) = map.lock() {
                                             g.insert(
@@ -178,6 +193,8 @@ impl DiscoveryHandle {
                                                         host,
                                                         port: pkt.port,
                                                         platform,
+                                                        tls: pkt.tls || !tls_fp.is_empty(),
+                                                        tls_fp,
                                                     },
                                                     last_seen: Instant::now(),
                                                     from_udp: true,

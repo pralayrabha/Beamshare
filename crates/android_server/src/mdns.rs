@@ -168,6 +168,11 @@ fn clean_instance_name(device_name: &str) -> String {
 
 /// Broadcasts `_xshare._tcp.local.` via mDNS/DNS-SD so clients discover this device automatically.
 pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
+    register_mdns_with_tls(device_name, port, "")
+}
+
+/// Broadcasts `_xshare._tcp.local.` with optional public TLS certificate fingerprint (zero secrets).
+pub fn register_mdns_with_tls(device_name: &str, port: u16, tls_fp: &str) -> Option<ServiceDaemon> {
     let daemon = match ServiceDaemon::new() {
         Ok(d) => d,
         Err(e) => {
@@ -201,11 +206,15 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
 
     let port_str = port.to_string();
     let platform = current_platform();
+    let tls_flag = if tls_fp.is_empty() { "0" } else { "1" };
+    let tls_fp_short: String = tls_fp.chars().take(32).collect();
     let props = [
         ("device", instance_name.as_str()),
         ("platform", platform),
         ("port", port_str.as_str()),
-        ("v", "1"),
+        ("v", "2"),
+        ("tls", tls_flag),
+        ("tls_fp", tls_fp_short.as_str()),
     ];
 
     match ServiceInfo::new(
@@ -223,7 +232,7 @@ pub fn register_mdns(device_name: &str, port: u16) -> Option<ServiceDaemon> {
             if let Err(e) = daemon.register(info) {
                 warn!("Failed to register mDNS service {SERVICE_TYPE}: {e}");
             } else {
-                info!("mDNS advertising {instance_name}.{SERVICE_TYPE} ({ip_str}:{port}, {platform})");
+                info!("mDNS advertising {instance_name}.{SERVICE_TYPE} ({ip_str}:{port}, {platform}, tls={tls_flag})");
             }
         }
         Err(e) => {
@@ -247,6 +256,10 @@ pub struct UdpDiscoveryPacket {
     pub port: u16,
     #[serde(default)]
     pub ip: String,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub tls_fp: String,
 }
 
 /// Binds a reusable UDP broadcast socket on `DISCOVERY_UDP_PORT` (falling back to ephemeral port if busy).
@@ -279,6 +292,10 @@ pub struct DiscoveryBeacon {
 
 impl DiscoveryBeacon {
     pub fn start(device_name: &str, port: u16) -> Option<Self> {
+        Self::start_with_tls(device_name, port, "")
+    }
+
+    pub fn start_with_tls(device_name: &str, port: u16, tls_fp: &str) -> Option<Self> {
         let (socket, bound_fixed) = match bind_discovery_udp_socket(true) {
             Ok(s) => s,
             Err(e) => {
@@ -290,6 +307,8 @@ impl DiscoveryBeacon {
         let stop_flag = stop.clone();
         let name = clean_instance_name(device_name);
         let platform = current_platform().to_string();
+        let tls_flag = !tls_fp.is_empty();
+        let tls_fp_short: String = tls_fp.chars().take(32).collect();
 
         let thread = thread::Builder::new()
             .name("xshare-udp-beacon".into())
@@ -307,6 +326,8 @@ impl DiscoveryBeacon {
                         platform: platform.clone(),
                         port,
                         ip,
+                        tls: tls_flag,
+                        tls_fp: tls_fp_short.clone(),
                     };
                     serde_json::to_vec(&pkt).ok()
                 };

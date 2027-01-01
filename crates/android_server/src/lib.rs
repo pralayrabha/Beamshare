@@ -1,24 +1,41 @@
 pub mod ftp;
 pub mod mdns;
 pub mod path_guard;
+pub mod security;
 pub mod server;
 pub mod webdav;
 
+use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use mdns_sd::ServiceDaemon;
-use shared::FileExplorerError;
-use tokio::net::TcpListener;
+use shared::{
+    FileExplorerError, HandshakeAck, HandshakeInit, NetworkChoice, SafeBleMetadata,
+    WifiCredentialsPayload, PROTOCOL_VERSION,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use crate::mdns::{register_mdns, DiscoveryBeacon};
+use crate::mdns::{detect_local_ipv4_addrs, register_mdns_with_tls, DiscoveryBeacon};
+use crate::security::{
+    encode_safe_ble_metadata, generate_session_id, open_credentials, random_token_hex,
+    seal_credentials, EphemeralKeyExchange, TlsIdentity, DEFAULT_SESSION_TTL_SECS,
+};
 use crate::server::{build_router, ServerState};
 
 struct RunningServer {
@@ -30,41 +47,146 @@ struct RunningServer {
 }
 
 static SERVER_HANDLE: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
+static PENDING_KX: OnceLock<Mutex<HashMap<String, EphemeralKeyExchange>>> = OnceLock::new();
 
 fn server_slot() -> &'static Mutex<Option<RunningServer>> {
     SERVER_HANDLE.get_or_init(|| Mutex::new(None))
 }
 
-struct TunedListener(TcpListener);
+fn pending_kx_slot() -> &'static Mutex<HashMap<String, EphemeralKeyExchange>> {
+    PENDING_KX.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
-impl axum::serve::Listener for TunedListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = SocketAddr;
+enum MaybeTlsStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.0.accept().await {
-                Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    let sock = socket2::SockRef::from(&stream);
-                    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-                    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-                    return (stream, addr);
-                }
-                Err(e) => {
-                    error!("Accept error: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            }
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
         }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
     }
 }
 
-/// Starts the Tokio multi-threaded Axum HTTP file explorer server and mDNS broadcaster.
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
+struct MaybeTlsListener {
+    rx: mpsc::Receiver<(MaybeTlsStream, SocketAddr)>,
+    local_addr: SocketAddr,
+}
+
+impl MaybeTlsListener {
+    fn spawn(
+        listener: TcpListener,
+        acceptor: Option<TlsAcceptor>,
+        shutdown: CancellationToken,
+    ) -> io::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        let (tx, rx) = mpsc::channel::<(MaybeTlsStream, SocketAddr)>(64);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, addr)) => {
+                                let _ = stream.set_nodelay(true);
+                                let sock = socket2::SockRef::from(&stream);
+                                let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+                                let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+                                let acc = acceptor.clone();
+                                let tx_c = tx.clone();
+                                tokio::spawn(async move {
+                                    // Peek first byte: 0x16 == TLS ClientHello handshake record.
+                                    let mut first = [0u8; 1];
+                                    let is_tls = matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(3),
+                                            stream.peek(&mut first),
+                                        )
+                                        .await,
+                                        Ok(Ok(1)) if first[0] == 0x16
+                                    );
+                                    let wrapped = if is_tls {
+                                        let Some(tls_acc) = acc else { return; };
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(6),
+                                            tls_acc.accept(stream),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(ts)) => MaybeTlsStream::Tls(Box::new(ts)),
+                                            _ => return,
+                                        }
+                                    } else {
+                                        MaybeTlsStream::Plain(stream)
+                                    };
+                                    let _ = tx_c.send((wrapped, addr)).await;
+                                });
+                            }
+                            Err(e) => {
+                                error!("Accept error: {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self { rx, local_addr })
+    }
+}
+
+impl axum::serve::Listener for MaybeTlsListener {
+    type Io = MaybeTlsStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+/// Starts the Tokio multi-threaded Axum server (dual-mode TLS 1.3 + plain Range fallback),
+/// mDNS broadcaster (with public TLS cert fingerprint), and UDP LAN/hotspot beacon.
 pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), FileExplorerError> {
     let trimmed_pin = pin.trim().to_string();
     if !trimmed_pin.is_empty() && trimmed_pin.len() < 4 {
@@ -84,6 +206,20 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
     // Stop any previous server cleanly before binding the port again.
     stop_server();
 
+    let device_name = detect_device_name();
+    let san_ips: Vec<String> = detect_local_ipv4_addrs()
+        .into_iter()
+        .map(|i| i.to_string())
+        .collect();
+    let tls_identity = TlsIdentity::generate(&device_name, &san_ips).ok();
+    let tls_fp = tls_identity
+        .as_ref()
+        .map(|t| t.cert_fingerprint.clone())
+        .unwrap_or_default();
+    let tls_acceptor = tls_identity
+        .as_ref()
+        .map(|t| TlsAcceptor::from(t.server_config.clone()));
+
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
     let shutdown = CancellationToken::new();
     let shutdown_task = shutdown.clone();
@@ -94,7 +230,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
         .build()
         .map_err(|e| FileExplorerError::Server(format!("Failed to build Tokio runtime: {e}")))?;
 
-    let state = ServerState::new(canonical_root, trimmed_pin);
+    let state = ServerState::with_security(canonical_root, trimmed_pin, tls_fp.clone(), device_name.clone());
     let state_handle = state.clone();
     let router = build_router(state);
 
@@ -111,10 +247,17 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
                     }
                 };
                 let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                info!("X-Share server listening on 0.0.0.0:{bound_port}");
+                let maybe_tls = match MaybeTlsListener::spawn(listener, tls_acceptor, shutdown_task.clone()) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("Listener init failed: {e}")));
+                        return;
+                    }
+                };
+                info!("X-Share v{PROTOCOL_VERSION} server listening on 0.0.0.0:{bound_port} (TLS ready={})", !tls_fp.is_empty());
                 let _ = ready_tx.send(Ok(bound_port));
 
-                let serve_res = axum::serve(TunedListener(listener), router)
+                let serve_res = axum::serve(maybe_tls, router)
                     .with_graceful_shutdown(async move {
                         shutdown_task.cancelled().await;
                     })
@@ -138,9 +281,9 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
         }
     };
 
-    let device_name = detect_device_name();
-    let mdns = register_mdns(&device_name, bound_port);
-    let udp_beacon = DiscoveryBeacon::start(&device_name, bound_port);
+    let advertised_fp = state_handle.tls_fp.as_str().to_string();
+    let mdns = register_mdns_with_tls(&device_name, bound_port, &advertised_fp);
+    let udp_beacon = DiscoveryBeacon::start_with_tls(&device_name, bound_port, &advertised_fp);
 
     if let Ok(mut guard) = server_slot().lock() {
         *guard = Some(RunningServer {
@@ -154,7 +297,7 @@ pub fn start_server(root_path: String, pin: String, port: u16) -> Result<(), Fil
     Ok(())
 }
 
-/// Returns whether a PIN-authenticated client is currently connected to the server.
+/// Returns whether a client is currently connected to the server.
 pub fn is_client_connected() -> bool {
     server_slot()
         .lock()
@@ -163,12 +306,30 @@ pub fn is_client_connected() -> bool {
         .unwrap_or(false)
 }
 
-/// Returns the active 6-digit pairing PIN (changes automatically after every connection).
+/// Returns the active 6-digit pairing PIN (empty in PIN-free negotiated mode).
 pub fn current_pin() -> String {
     server_slot()
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|s| s.state.current_pin()))
+        .unwrap_or_default()
+}
+
+/// Returns the active server's ephemeral TLS certificate SHA-256 fingerprint.
+pub fn current_tls_fingerprint() -> String {
+    server_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.tls_fp.as_str().to_string()))
+        .unwrap_or_default()
+}
+
+/// Returns the active server's temporary session identifier.
+pub fn current_session_id() -> String {
+    server_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.state.session_id.as_str().to_string()))
         .unwrap_or_default()
 }
 
@@ -187,10 +348,11 @@ pub fn drain_history_json() -> String {
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Gracefully stops the running Tokio/Axum server and unregisters mDNS advertisement.
+/// Gracefully stops the server, expires all temporary credentials, and stops mDNS/UDP beacons.
 pub fn stop_server() {
     let taken = server_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(mut srv) = taken {
+        srv.state.session_tokens.revoke_all();
         srv.shutdown.cancel();
         if let Some(beacon) = srv.udp_beacon.take() {
             beacon.stop();
@@ -201,6 +363,9 @@ pub fn stop_server() {
         if let Some(handle) = srv.thread.take() {
             let _ = handle.join();
         }
+    }
+    if let Ok(mut pending) = pending_kx_slot().lock() {
+        pending.clear();
     }
 }
 
@@ -256,6 +421,208 @@ pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_getCurrentPi
 ) -> jni::sys::jstring {
     let pin = current_pin();
     env.new_string(pin)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.getTlsFingerprint(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_getTlsFingerprint<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    env.new_string(current_tls_fingerprint())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.getSessionId(): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_getSessionId<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jni::sys::jstring {
+    env.new_string(current_session_id())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.createBleAdvertisementJson(hosting: Boolean, hotspotCapable: Boolean): String`
+/// Strictly excludes Wi-Fi passwords and pairing tokens.
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_createBleAdvertisementJson<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    hosting: jboolean,
+    hotspot_capable: jboolean,
+) -> jni::sys::jstring {
+    let sid = current_session_id();
+    let session_tag: String = if sid.is_empty() {
+        generate_session_id()
+    } else {
+        sid
+    }
+    .chars()
+    .take(8)
+    .collect();
+    let fp = current_tls_fingerprint();
+    let meta = SafeBleMetadata {
+        session_tag,
+        device_name: detect_device_name(),
+        platform: crate::mdns::current_platform().to_string(),
+        hosting: hosting == JNI_TRUE,
+        hotspot_capable: hotspot_capable == JNI_TRUE,
+        pub_fp_hex: fp.chars().take(16).collect(),
+    };
+    let json = encode_safe_ble_metadata(&meta).unwrap_or_else(|_| "{}".into());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.createHandshakeInitJson(clientName: String, platform: String): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_createHandshakeInitJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    client_name: JString<'local>,
+    platform: JString<'local>,
+) -> jni::sys::jstring {
+    let name: String = env.get_string(&client_name).map(Into::into).unwrap_or_default();
+    let plat: String = env.get_string(&platform).map(Into::into).unwrap_or_default();
+    let out = match EphemeralKeyExchange::generate() {
+        Ok(kx) => {
+            let sid = generate_session_id();
+            let pub_hex = kx.public_hex.clone();
+            if let Ok(mut g) = pending_kx_slot().lock() {
+                if g.len() > 16 {
+                    g.clear();
+                }
+                g.insert(sid.clone(), kx);
+            }
+            let init = HandshakeInit {
+                session_id: sid,
+                client_name: name,
+                platform: plat,
+                client_pub_x25519_hex: pub_hex,
+                protocol: PROTOCOL_VERSION,
+            };
+            serde_json::to_string(&init).unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    };
+    env.new_string(out)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.acceptHandshakeAndSealWifiJson(initJson, ssid, password, hostIp, port, networkChoice): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_acceptHandshakeAndSealWifiJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    init_json: JString<'local>,
+    ssid: JString<'local>,
+    password: JString<'local>,
+    host_ip: JString<'local>,
+    port: jint,
+    network_choice: JString<'local>,
+) -> jni::sys::jstring {
+    let raw_init: String = env.get_string(&init_json).map(Into::into).unwrap_or_default();
+    let ssid_s: String = env.get_string(&ssid).map(Into::into).unwrap_or_default();
+    let pass_s: String = env.get_string(&password).map(Into::into).unwrap_or_default();
+    let ip_s: String = env.get_string(&host_ip).map(Into::into).unwrap_or_default();
+    let choice_s: String = env.get_string(&network_choice).map(Into::into).unwrap_or_default();
+    let port_u16 = u16::try_from(port).unwrap_or(shared::DEFAULT_PORT);
+
+    let choice = match choice_s.trim() {
+        "existing_wifi" => NetworkChoice::ExistingWifi,
+        "wifi_direct" => NetworkChoice::WifiDirect,
+        "windows_mobile_hotspot" => NetworkChoice::WindowsMobileHotspot,
+        _ => NetworkChoice::AndroidLocalOnlyHotspot,
+    };
+
+    let result_json = (|| -> Result<String, String> {
+        let init: HandshakeInit = serde_json::from_str(&raw_init)
+            .map_err(|e| format!("Invalid HandshakeInit: {e}"))?;
+        let kx = EphemeralKeyExchange::generate()?;
+        let server_pub = kx.public_hex.clone();
+        let (aead_key, pairing_token) = kx.derive_keys(&init.client_pub_x25519_hex, &init.session_id)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let expires_unix = now.saturating_add(DEFAULT_SESSION_TTL_SECS);
+        let stream_tok = server_slot()
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|srv| {
+                    srv.state.session_tokens.register(
+                        init.session_id.clone(),
+                        pairing_token.to_string(),
+                        DEFAULT_SESSION_TTL_SECS,
+                    );
+                    srv.state.current_stream_token()
+                })
+            })
+            .unwrap_or_else(|| random_token_hex(16));
+        let tls_fp = current_tls_fingerprint();
+        let creds = WifiCredentialsPayload {
+            session_id: init.session_id.clone(),
+            pairing_token: pairing_token.to_string(),
+            stream_token: stream_tok,
+            ssid: ssid_s,
+            password: pass_s,
+            host_ip: ip_s,
+            port: port_u16,
+            tls_fp: tls_fp.clone(),
+            expires_unix,
+            network_choice: choice,
+        };
+        let encrypted_session = seal_credentials(&aead_key, &init.session_id, &creds)?;
+        let ack = HandshakeAck {
+            session_id: init.session_id,
+            server_name: detect_device_name(),
+            platform: crate::mdns::current_platform().to_string(),
+            server_pub_x25519_hex: server_pub,
+            tls_fp: tls_fp.clone(),
+            protocol: PROTOCOL_VERSION,
+            expires_unix,
+            capabilities: crate::security::current_capabilities(!tls_fp.is_empty()),
+            encrypted_session,
+        };
+        serde_json::to_string(&ack).map_err(|e| format!("Serialize ack failed: {e}"))
+    })()
+    .unwrap_or_default();
+
+    env.new_string(result_json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// JNI export: `RustServerBridge.openHandshakeAckAndCredentialsJson(ackJson: String): String`
+#[no_mangle]
+pub extern "system" fn Java_app_beamshare_explorer_RustServerBridge_openHandshakeAckAndCredentialsJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    ack_json: JString<'local>,
+) -> jni::sys::jstring {
+    let raw_ack: String = env.get_string(&ack_json).map(Into::into).unwrap_or_default();
+    let result_json = (|| -> Result<String, String> {
+        let ack: HandshakeAck = serde_json::from_str(&raw_ack)
+            .map_err(|e| format!("Invalid HandshakeAck: {e}"))?;
+        let kx = pending_kx_slot()
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&ack.session_id))
+            .ok_or_else(|| "Missing ephemeral handshake state".to_string())?;
+        let (aead_key, _) = kx.derive_keys(&ack.server_pub_x25519_hex, &ack.session_id)?;
+        let creds = open_credentials(&aead_key, &ack.session_id, &ack.encrypted_session)?;
+        serde_json::to_string(&creds).map_err(|e| format!("Serialize creds failed: {e}"))
+    })()
+    .unwrap_or_default();
+    env.new_string(result_json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }

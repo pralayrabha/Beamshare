@@ -64,6 +64,10 @@ data class PcDirectState(
     val completed: Boolean = false,
     val expired: Boolean = false,
     val cancelled: Boolean = false,
+    val isLocalOnlyHotspot: Boolean = false,
+    val wifiClientConnected: Boolean = false,
+    val ftpConnected: Boolean = false,
+    val ftpRemainingSecs: Long = 0L,
     val networkWarning: String? = null,
     val error: String? = null
 )
@@ -189,11 +193,12 @@ class PcDirectService : Service() {
         )
 
         if (mode == "hotspot") {
-            hotspotController?.useActiveHotspotOrStart(
+            hotspotController?.startLocalOnlyHotspotFirst(
                 onStarted = { ssid, pass, ip, isSystemHotspot ->
                     _state.value = _state.value.copy(
                         hotspotSsid = if (isSystemHotspot) "" else ssid,
                         hotspotPassword = if (isSystemHotspot) "" else pass,
+                        isLocalOnlyHotspot = !isSystemHotspot,
                         bindIp = ip
                     )
                     launchRustServer(
@@ -359,6 +364,16 @@ class PcDirectService : Service() {
                 val clientIp = o.optNonNullString("active_client_ip", cur.activeClientIp)
                 val activeFile = o.optNonNullString("active_file", cur.activeFile)
                 val ttl = o.optLong("remaining_ttl_secs", 0L)
+                val ftpConnected = o.optBoolean("ftp_connected", cur.ftpConnected)
+                val ftpRemainingSecs = o.optLong("ftp_remaining_secs", cur.ftpRemainingSecs)
+                val wifiClient = if (activeMode == "hotspot") {
+                    cur.wifiClientConnected ||
+                        clientIp.isNotBlank() ||
+                        ftpConnected ||
+                        HotspotController.detectConnectedHotspotClients().isNotEmpty()
+                } else {
+                    true
+                }
                 val err = if (o.isNull("last_error")) {
                     cur.error?.takeIf { it.isNotBlank() && it != "null" }
                 } else {
@@ -385,6 +400,9 @@ class PcDirectService : Service() {
                     completedFiles = doneFiles,
                     totalFiles = totalFiles,
                     remainingTtlSecs = ttl,
+                    wifiClientConnected = wifiClient,
+                    ftpConnected = ftpConnected,
+                    ftpRemainingSecs = ftpRemainingSecs,
                     completed = completed,
                     expired = expired,
                     cancelled = cancelled,
@@ -411,6 +429,15 @@ class PcDirectService : Service() {
                         "Sending to Windows PC ($pct%)",
                         String.format(Locale.US, "%.1f MB/s • %s", mbps, activeFile)
                     )
+                } else if (ftpConnected && ftpRemainingSecs > 0L) {
+                    val mm = ftpRemainingSecs / 60L
+                    val ss = ftpRemainingSecs % 60L
+                    if (cur.ftpRemainingSecs != ftpRemainingSecs || !cur.ftpConnected) {
+                        updateNotification(
+                            "PC Direct Connected (FTP)",
+                            String.format(Locale.US, "Auto-stops in %02d:%02d", mm, ss)
+                        )
+                    }
                 } else if (clientIp.isNotBlank() && cur.activeClientIp.isBlank()) {
                     // Hide address in persistent notification once Windows connects
                     updateNotification("PC Direct Connected", "File sharing active")
@@ -520,6 +547,10 @@ class PcDirectService : Service() {
             activeClientIp = "",
             activeStreams = 0,
             speedBps = 0.0,
+            wifiClientConnected = false,
+            ftpConnected = false,
+            ftpRemainingSecs = 0L,
+            isLocalOnlyHotspot = false,
             cancelled = cur.cancelled || userCancelled,
             error = if (userCancelled) null else cur.error?.takeIf { it.isNotBlank() && it != "null" }
         )

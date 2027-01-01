@@ -41,6 +41,7 @@ class FileServerService : Service() {
         const val EXTRA_PIN = "pin"
         const val EXTRA_PORT = "port"
         const val EXTRA_ROOT_PATH = "root_path"
+        const val EXTRA_START_HOTSPOT = "start_hotspot"
 
         private val _status = MutableStateFlow(ServerStatus())
         val status: StateFlow<ServerStatus> = _status.asStateFlow()
@@ -70,9 +71,14 @@ class FileServerService : Service() {
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private var pollTask: ScheduledFuture<*>? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var hotspotController: HotspotController? = null
+    @Volatile private var hotspotSsid: String = ""
+    @Volatile private var hotspotPass: String = ""
+    @Volatile private var hotspotIp: String = ""
 
     override fun onCreate() {
         super.onCreate()
+        hotspotController = HotspotController(applicationContext)
         createNotificationChannel()
     }
 
@@ -86,6 +92,7 @@ class FileServerService : Service() {
 
         val pin = intent?.getStringExtra(EXTRA_PIN)?.trim().orEmpty()
         val port = intent?.getIntExtra(EXTRA_PORT, 8080) ?: 8080
+        val startHotspot = intent?.getBooleanExtra(EXTRA_START_HOTSPOT, false) ?: false
         val defaultRoot = Environment.getExternalStorageDirectory().absolutePath
         val requestedRoot = intent?.getStringExtra(EXTRA_ROOT_PATH)?.trim().orEmpty()
         val rootPath = requestedRoot.ifEmpty { defaultRoot }
@@ -103,30 +110,70 @@ class FileServerService : Service() {
 
         acquireMulticastLock()
 
-        executor.execute {
-            val (ok, err) = try {
-                val started = RustServerBridge.startServer(rootPath, pin, port)
-                if (started) true to null else false to "Could not start server on port $port (check folder permissions or port conflict)."
-            } catch (e: UnsatisfiedLinkError) {
-                false to "Native library failed to load: ${e.message}"
-            } catch (e: Throwable) {
-                false to "Server error: ${e.message}"
+        val launchServer: (String) -> Unit = { bindIp ->
+            executor.execute {
+                val (ok, err) = try {
+                    val started = RustServerBridge.startServer(rootPath, pin, port)
+                    if (started) true to null else false to "Could not start server on port $port (check folder permissions or port conflict)."
+                } catch (e: UnsatisfiedLinkError) {
+                    false to "Native library failed to load: ${e.message}"
+                } catch (e: Throwable) {
+                    false to "Server error: ${e.message}"
+                }
+                _status.value = ServerStatus(
+                    running = ok,
+                    pin = pin,
+                    port = port,
+                    rootPath = rootPath,
+                    clientConnected = false,
+                    error = err
+                )
+                if (ok) {
+                    BleTransport.startHostAdvertising(
+                        applicationContext,
+                        hosting = true,
+                        hotspotCapable = HotspotController.hasHotspotPermission(applicationContext)
+                    ) {
+                        val liveIp = hotspotIp.ifBlank { NetworkUtils.getLocalIpv4() }
+                        BleTransport.CredentialProvider(
+                            ssid = hotspotSsid,
+                            password = hotspotPass,
+                            hostIp = liveIp,
+                            port = port,
+                            networkChoice = if (hotspotSsid.isNotBlank()) "android_local_only_hotspot" else "existing_wifi"
+                        )
+                    }
+                    startConnectionPolling(bindIp, port)
+                } else {
+                    hotspotController?.stopHotspot()
+                    releaseMulticastLock()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
-            _status.value = ServerStatus(
-                running = ok,
-                pin = pin,
-                port = port,
-                rootPath = rootPath,
-                clientConnected = false,
-                error = err
+        }
+
+        if (startHotspot) {
+            hotspotController?.startLocalOnlyHotspotFirst(
+                onStarted = { ssid, pass, hsIp, _ ->
+                    hotspotSsid = ssid
+                    hotspotPass = pass
+                    hotspotIp = hsIp
+                    launchServer(hsIp)
+                },
+                onError = {
+                    // Continue over active Wi-Fi if hotspot could not be reserved
+                    hotspotSsid = ""
+                    hotspotPass = ""
+                    hotspotIp = ""
+                    launchServer(ip)
+                }
             )
-            if (ok) {
-                startConnectionPolling(ip, port)
-            } else {
-                releaseMulticastLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
+        } else {
+            hotspotSsid = ""
+            hotspotPass = ""
+            hotspotIp = ""
+            launchServer(ip)
         }
 
         return START_STICKY
@@ -179,11 +226,16 @@ class FileServerService : Service() {
         pollTask?.cancel(false)
         pollTask = null
         val current = _status.value
+        BleTransport.stopHostAdvertising()
         try {
             RustServerBridge.stopServer()
         } catch (_: Throwable) {
             // Library may not have loaded yet.
         }
+        hotspotController?.stopHotspot()
+        hotspotSsid = ""
+        hotspotPass = ""
+        hotspotIp = ""
         _status.value = current.copy(running = false, clientConnected = false, pin = "")
         releaseMulticastLock()
     }

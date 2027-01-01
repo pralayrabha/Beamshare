@@ -7,24 +7,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use shared::{
-    ActivityLogRequest, ApiErrorBody, FileEntry, FileExplorerError, MoveCopyRequest,
-    ServerHistoryEvent, AUTH_PIN_HEADER,
+    ActivityLogRequest, ApiErrorBody, FileEntry, FileExplorerError, FileHashResponse,
+    HandshakeAck, HandshakeInit, MoveCopyRequest, NetworkChoice, ServerHistoryEvent,
+    WifiCredentialsPayload, AUTH_PIN_HEADER, FILE_SHA256_HEADER, PROTOCOL_VERSION,
+    SESSION_ID_HEADER, SESSION_TOKEN_HEADER,
 };
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tower_http::services::ServeFile;
 use uuid::Uuid;
 
 use crate::path_guard::{
     resolve_existing_path, resolve_upload_target, to_relative_posix, unique_target_path,
+};
+use crate::security::{
+    compute_file_sha256_streaming, ct_eq_str, current_capabilities, seal_credentials,
+    EphemeralKeyExchange, SessionTokenStore, DEFAULT_SESSION_TTL_SECS,
 };
 
 const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB streaming buffer
@@ -70,6 +76,9 @@ pub struct ServerState {
     pub pin: Arc<RwLock<String>>,
     pub stream_token: Arc<RwLock<String>>,
     pub session_id: Arc<String>,
+    pub tls_fp: Arc<String>,
+    pub device_name: Arc<String>,
+    pub session_tokens: SessionTokenStore,
     pub client_connected: Arc<AtomicBool>,
     pub last_client_ms: Arc<AtomicU64>,
     pub history: Arc<Mutex<Vec<ServerHistoryEvent>>>,
@@ -77,11 +86,23 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(canonical_root: PathBuf, pin: String) -> Self {
+        Self::with_security(canonical_root, pin, String::new(), "X-Share".to_string())
+    }
+
+    pub fn with_security(
+        canonical_root: PathBuf,
+        pin: String,
+        tls_fp: String,
+        device_name: String,
+    ) -> Self {
         Self {
             canonical_root: Arc::new(canonical_root),
             pin: Arc::new(RwLock::new(pin)),
             stream_token: Arc::new(RwLock::new(random_token())),
             session_id: Arc::new(Uuid::new_v4().simple().to_string()),
+            tls_fp: Arc::new(tls_fp),
+            device_name: Arc::new(device_name),
+            session_tokens: SessionTokenStore::default(),
             client_connected: Arc::new(AtomicBool::new(false)),
             last_client_ms: Arc::new(AtomicU64::new(0)),
             history: Arc::new(Mutex::new(Vec::new())),
@@ -102,6 +123,7 @@ impl ServerState {
     pub fn rotate_pin_and_disconnect(&self) -> String {
         self.client_connected.store(false, Ordering::Relaxed);
         self.last_client_ms.store(0, Ordering::Relaxed);
+        self.session_tokens.revoke_all();
         let next_pin = {
             let old = self.current_pin();
             if old.trim().is_empty() {
@@ -181,12 +203,6 @@ fn error_response(err: FileExplorerError) -> Response {
     (status, Json(ApiErrorBody::new(code, err.to_string()))).into_response()
 }
 
-fn ct_eq_str(expected: &str, supplied: &str) -> bool {
-    let e = expected.as_bytes();
-    let s = supplied.as_bytes();
-    e.len() == s.len() && bool::from(e.ct_eq(s))
-}
-
 fn extract_query_token(uri_query: Option<&str>) -> Option<String> {
     let q = uri_query?;
     for pair in q.split('&') {
@@ -197,9 +213,11 @@ fn extract_query_token(uri_query: Option<&str>) -> Option<String> {
     None
 }
 
-/// Constant-time `X-Auth-Pin` verification middleware protecting every `/api/*` endpoint.
-/// For `/api/download`, also permits the server's random `?token=` so media players / tags
-/// can stream with HTTP Range seeking without putting the 6-digit PIN in URLs.
+/// Constant-time auth middleware protecting `/api/*`.
+/// Accepts:
+/// 1. Negotiated `X-Session-Token` (bound to `X-Session-Id`) from X25519 handshake,
+/// 2. Legacy `X-Auth-Pin` (or open LAN mode when server PIN is empty), or
+/// 3. Short-lived `?token=` on `/api/download` for zero-copy external media-player streaming.
 async fn auth_pin_middleware(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -211,8 +229,22 @@ async fn auth_pin_middleware(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
+    let supplied_session_tok = headers
+        .get(SESSION_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let supplied_session_id = headers
+        .get(SESSION_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
 
     let path = req.uri().path();
+    let session_tok_ok = !supplied_session_tok.is_empty()
+        && state
+            .session_tokens
+            .validate(supplied_session_id, supplied_session_tok);
     let current_pin = state.current_pin();
     let pin_ok = current_pin.is_empty() || ct_eq_str(&current_pin, supplied_pin);
     let is_download = path.ends_with("/download");
@@ -225,9 +257,9 @@ async fn auth_pin_middleware(
         false
     };
 
-    if !pin_ok && !token_ok {
+    if !session_tok_ok && !pin_ok && !token_ok {
         return error_response(FileExplorerError::Unauthorized(
-            "Missing or invalid X-Auth-Pin header".into(),
+            "Missing or invalid session token / X-Auth-Pin header".into(),
         ));
     }
 
@@ -238,23 +270,121 @@ async fn auth_pin_middleware(
     next.run(req).await
 }
 
-/// `GET /health` — minimal unauthenticated liveness check exposing only server session_id.
+/// `GET /health` — minimal unauthenticated liveness & public capability descriptor (zero secrets).
 async fn health(State(state): State<ServerState>) -> impl IntoResponse {
+    let has_tls = !state.tls_fp.is_empty();
     Json(serde_json::json!({
         "status": "ok",
         "session_id": state.session_id.as_str(),
+        "protocol": PROTOCOL_VERSION,
+        "tls": has_tls,
+        "tls_fp": state.tls_fp.as_str(),
+        "device": state.device_name.as_str(),
+        "platform": crate::mdns::current_platform(),
+        "capabilities": current_capabilities(has_tls),
     }))
 }
 
-/// `GET /api/ping` — authenticated heartbeat used by clients to detect server stop / PIN rotation.
+/// `POST /api/handshake` — mutual ephemeral X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305
+/// session negotiation. Returns an encrypted session bundle containing the pairing token,
+/// stream token, and pinned TLS certificate fingerprint.
+async fn handshake(
+    State(state): State<ServerState>,
+    Json(init): Json<HandshakeInit>,
+) -> Response {
+    let session_id = init.session_id.trim().to_string();
+    if session_id.len() < 8 {
+        return error_response(FileExplorerError::BadRequest(
+            "session_id must be at least 8 characters".into(),
+        ));
+    }
+    let kx = match EphemeralKeyExchange::generate() {
+        Ok(k) => k,
+        Err(e) => return error_response(FileExplorerError::Server(e)),
+    };
+    let server_pub_hex = kx.public_hex.clone();
+    let (aead_key, pairing_token) = match kx.derive_keys(&init.client_pub_x25519_hex, &session_id) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(FileExplorerError::BadRequest(e)),
+    };
+
+    let expires_unix = state.session_tokens.register(
+        session_id.clone(),
+        pairing_token.to_string(),
+        DEFAULT_SESSION_TTL_SECS,
+    );
+    state.mark_connected();
+
+    let payload = WifiCredentialsPayload {
+        session_id: session_id.clone(),
+        pairing_token: pairing_token.to_string(),
+        stream_token: state.current_stream_token(),
+        ssid: String::new(),
+        password: String::new(),
+        host_ip: String::new(),
+        port: 0,
+        tls_fp: state.tls_fp.as_str().to_string(),
+        expires_unix,
+        network_choice: NetworkChoice::ExistingWifi,
+    };
+    let encrypted_session = match seal_credentials(&aead_key, &session_id, &payload) {
+        Ok(e) => e,
+        Err(e) => return error_response(FileExplorerError::Server(e)),
+    };
+    let has_tls = !state.tls_fp.is_empty();
+    let ack = HandshakeAck {
+        session_id,
+        server_name: state.device_name.as_str().to_string(),
+        platform: crate::mdns::current_platform().to_string(),
+        server_pub_x25519_hex: server_pub_hex,
+        tls_fp: state.tls_fp.as_str().to_string(),
+        protocol: PROTOCOL_VERSION,
+        expires_unix,
+        capabilities: current_capabilities(has_tls),
+        encrypted_session,
+    };
+    Json(ack).into_response()
+}
+
+/// `GET /api/file-hash?path=<rel_path>` — streaming 4 MiB SHA-256 digest for post-transfer integrity checks.
+async fn file_hash(
+    State(state): State<ServerState>,
+    Query(query): Query<PathQuery>,
+) -> Response {
+    let abs_file = match resolve_existing_path(&state.canonical_root, &query.path) {
+        Ok(p) => p,
+        Err(e) => return error_response(e),
+    };
+    if !abs_file.is_file() {
+        return error_response(FileExplorerError::BadRequest(
+            "Requested path is not a regular file".into(),
+        ));
+    }
+    let rel_path = query.path.clone();
+    let res = tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&abs_file)).await;
+    match res {
+        Ok(Ok((size, sha256))) => Json(FileHashResponse {
+            path: rel_path,
+            size,
+            sha256,
+        })
+        .into_response(),
+        Ok(Err(e)) => error_response(FileExplorerError::Io(format!("Hash failed: {e}"))),
+        Err(e) => error_response(FileExplorerError::Server(format!("Hash task failed: {e}"))),
+    }
+}
+
+/// `GET /api/ping` — authenticated heartbeat used by clients to detect server stop / rotation.
 async fn ping(State(state): State<ServerState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "session_id": state.session_id.as_str(),
+        "protocol": PROTOCOL_VERSION,
+        "tls": !state.tls_fp.is_empty(),
     }))
 }
 
-/// `GET /api/stream-token` — returns the session's random streaming token (requires `X-Auth-Pin`).
+/// `GET /api/stream-token` — returns the session's random streaming token.
 async fn get_stream_token(State(state): State<ServerState>) -> impl IntoResponse {
     Json(serde_json::json!({ "token": state.current_stream_token() }))
 }
@@ -448,10 +578,12 @@ async fn upload_files(
         };
         let mut writer = BufWriter::with_capacity(UPLOAD_WRITE_BUF_SIZE, raw_file);
 
+        let mut hasher = Sha256::new();
         let mut written = 0u64;
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
                     if let Err(e) = writer.write_all(&chunk).await {
                         drop(writer);
                         let _ = tokio::fs::remove_file(&temp_path).await;
@@ -471,6 +603,7 @@ async fn upload_files(
                 }
             }
         }
+        let last_digest = hex::encode(hasher.finalize());
 
         if let Err(e) = writer.flush().await {
             drop(writer);
@@ -492,16 +625,19 @@ async fn upload_files(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(raw_name);
-        uploaded.push(FileEntry {
-            name,
-            path: to_relative_posix(&state.canonical_root, &target_path),
-            is_dir: false,
-            size: written,
-            modified_timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        });
+        uploaded.push((
+            FileEntry {
+                name,
+                path: to_relative_posix(&state.canonical_root, &target_path),
+                is_dir: false,
+                size: written,
+                modified_timestamp: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            },
+            last_digest,
+        ));
     }
 
     if uploaded.is_empty() {
@@ -510,7 +646,16 @@ async fn upload_files(
         ));
     }
 
-    (StatusCode::CREATED, Json(uploaded)).into_response()
+    let last_sha = uploaded
+        .last()
+        .map(|(_, d)| d.clone())
+        .unwrap_or_default();
+    let entries: Vec<FileEntry> = uploaded.into_iter().map(|(e, _)| e).collect();
+    let mut resp = (StatusCode::CREATED, Json(entries)).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&last_sha) {
+        resp.headers_mut().insert(FILE_SHA256_HEADER, hv);
+    }
+    resp
 }
 
 fn fast_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
@@ -759,6 +904,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/activity", post(record_activity))
         .route("/disconnect", post(disconnect))
         .route("/files", get(list_files))
+        .route("/file-hash", get(file_hash))
         .route("/download", get(download_file))
         .route("/upload", post(upload_files).layer(DefaultBodyLimit::disable()))
         .route("/move", post(move_entry))
@@ -771,6 +917,7 @@ pub fn build_router(state: ServerState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/api/handshake", post(handshake))
         .nest("/api", api)
         .with_state(state)
 }

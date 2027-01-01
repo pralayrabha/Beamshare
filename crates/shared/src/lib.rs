@@ -10,8 +10,146 @@ pub const DEFAULT_PORT: u16 = 8080;
 /// UDP port used for LAN / mobile-hotspot broadcast beacons and discovery probes alongside mDNS.
 pub const DISCOVERY_UDP_PORT: u16 = 47899;
 
-/// HTTP header carrying the 6-digit pairing PIN on every `/api/*` request.
+/// HTTP header carrying the 6-digit pairing PIN (legacy) on `/api/*` requests.
 pub const AUTH_PIN_HEADER: &str = "X-Auth-Pin";
+
+/// Protocol version advertised during X-Share v2 security negotiation.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// HTTP header carrying the temporary negotiated session bearer token.
+pub const SESSION_TOKEN_HEADER: &str = "X-Session-Token";
+
+/// HTTP header carrying the temporary session identifier.
+pub const SESSION_ID_HEADER: &str = "X-Session-Id";
+
+/// HTTP header carrying the SHA-256 hex digest of a transferred file.
+pub const FILE_SHA256_HEADER: &str = "X-File-Sha256";
+
+/// BLE GATT service UUID advertised publicly (contains NO Wi-Fi password or secrets).
+pub const BLE_SERVICE_UUID: &str = "7f8b0001-5832-4a9c-b2e4-9d1a00000001";
+
+/// BLE GATT characteristic UUID for X25519 public-key handshake initiation/response.
+pub const BLE_CHAR_HANDSHAKE_UUID: &str = "7f8b0002-5832-4a9c-b2e4-9d1a00000001";
+
+/// BLE GATT characteristic UUID carrying AEAD-encrypted Wi-Fi credentials after key exchange.
+pub const BLE_CHAR_CREDENTIAL_UUID: &str = "7f8b0003-5832-4a9c-b2e4-9d1a00000001";
+
+/// The four platform-pair connection adapter modes sharing one Rust transfer engine.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterKind {
+    AndroidToWindows,
+    WindowsToAndroid,
+    AndroidToAndroid,
+    WindowsToWindows,
+}
+
+/// Preferred transport/network selection order negotiated by the Connection Manager.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkChoice {
+    ExistingWifi,
+    WifiDirect,
+    WindowsMobileHotspot,
+    AndroidLocalOnlyHotspot,
+}
+
+/// Advertised non-secret peer capabilities.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SessionCapabilities {
+    #[serde(default)]
+    pub protocol: u32,
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub ble: bool,
+    #[serde(default)]
+    pub local_only_hotspot: bool,
+    #[serde(default)]
+    pub wifi_direct: bool,
+    #[serde(default)]
+    pub windows_hotspot: bool,
+    #[serde(default)]
+    pub zero_copy_stream: bool,
+    #[serde(default)]
+    pub sha256_integrity: bool,
+}
+
+/// Step 1 of mutual handshake: sent by initiator with ephemeral X25519 public key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeInit {
+    pub session_id: String,
+    pub client_name: String,
+    pub platform: String,
+    /// Lowercase hex-encoded 32-byte ephemeral X25519 public key.
+    pub client_pub_x25519_hex: String,
+    #[serde(default)]
+    pub protocol: u32,
+}
+
+/// AEAD-encrypted envelope (`ChaCha20-Poly1305`) bound to `session_id` as AAD.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EncryptedEnvelope {
+    pub session_id: String,
+    /// Lowercase hex-encoded 12-byte random nonce.
+    pub nonce_hex: String,
+    /// Lowercase hex-encoded ciphertext + 16-byte Poly1305 authentication tag.
+    pub ciphertext_hex: String,
+}
+
+/// Encrypted payload sealed inside `EncryptedEnvelope` during BLE or control negotiation.
+/// Never transmitted in cleartext advertisements.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WifiCredentialsPayload {
+    pub session_id: String,
+    pub pairing_token: String,
+    pub stream_token: String,
+    #[serde(default)]
+    pub ssid: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub host_ip: String,
+    pub port: u16,
+    /// SHA-256 fingerprint (hex) of the host's ephemeral TLS certificate for pinning.
+    pub tls_fp: String,
+    pub expires_unix: u64,
+    pub network_choice: NetworkChoice,
+}
+
+/// Step 2 of mutual handshake: server returns ephemeral X25519 public key + encrypted session bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeAck {
+    pub session_id: String,
+    pub server_name: String,
+    pub platform: String,
+    pub server_pub_x25519_hex: String,
+    pub tls_fp: String,
+    pub protocol: u32,
+    pub expires_unix: u64,
+    pub capabilities: SessionCapabilities,
+    pub encrypted_session: EncryptedEnvelope,
+}
+
+/// Response body returned by `GET /api/file-hash?path=<rel_path>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileHashResponse {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Non-secret compact BLE service data payload.
+/// Explicitly contains NO Wi-Fi SSID password, pairing token, or private key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SafeBleMetadata {
+    pub session_tag: String,
+    pub device_name: String,
+    pub platform: String,
+    pub hosting: bool,
+    pub hotspot_capable: bool,
+    pub pub_fp_hex: String,
+}
 
 /// Represents a single file or directory entry returned by `GET /api/files`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

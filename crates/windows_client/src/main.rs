@@ -15,9 +15,14 @@ use tokio::runtime::Runtime;
 
 mod api;
 mod discovery;
+mod platform_adapters;
 
 use api::{ApiClient, TransferProgress};
 use discovery::{DiscoveredPhone, DiscoveryHandle};
+use platform_adapters::{
+    choose_windows_to_windows_network, probe_capabilities, remove_temp_hotspot_profile,
+    scan_ble_peers, BleDiscoveredPeer, PlatformWirelessCaps,
+};
 
 const GITHUB_REPO_URL: &str = "https://github.com/pralayrabha/Beamshare";
 const MAX_HISTORY_ITEMS: usize = 500;
@@ -1087,6 +1092,16 @@ struct LocalMovePickerState {
 }
 
 enum AppMsg {
+    ConnectedSecure {
+        client: ApiClient,
+        entries: Vec<FileEntry>,
+        session_id: String,
+        stream_token: String,
+        peer_name: Option<String>,
+        peer_platform: Option<String>,
+    },
+    CapabilitiesReady(PlatformWirelessCaps),
+    BlePeersReady(Vec<BleDiscoveredPeer>),
     DirectoryLoaded { path: String, entries: Vec<FileEntry> },
     StreamTokenReady(String),
     StreamUrlReady { name: String, size: u64, rel_path: String, url: String },
@@ -1160,6 +1175,13 @@ struct XShareApp {
     share_running: bool,
     share_ip: String,
     share_error: Option<String>,
+
+    // v2 Platform connection adapters (Windows wlanapi.dll, BLE, W2W Connection Manager)
+    platform_caps: PlatformWirelessCaps,
+    ble_peers: Vec<BleDiscoveredPeer>,
+    ble_scanning: bool,
+    w2w_hotspot_approved: bool,
+    temp_hotspot_ssid: Option<String>,
 }
 
 impl XShareApp {
@@ -1176,6 +1198,14 @@ impl XShareApp {
             .to_string();
         let own_name = android_server::detect_device_name();
         let now = std::time::Instant::now();
+
+        let cap_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("xshare-cap-probe".into())
+            .spawn(move || {
+                let _ = cap_tx.send(AppMsg::CapabilitiesReady(probe_capabilities()));
+            })
+            .ok();
 
         Self {
             rt,
@@ -1224,6 +1254,14 @@ impl XShareApp {
             share_running: false,
             share_ip: detect_local_ipv4().map(|i| i.to_string()).unwrap_or_default(),
             share_error: None,
+            platform_caps: PlatformWirelessCaps {
+                platform: std::env::consts::OS,
+                ..PlatformWirelessCaps::default()
+            },
+            ble_peers: Vec::new(),
+            ble_scanning: false,
+            w2w_hotspot_approved: false,
+            temp_hotspot_ssid: None,
         }
     }
 
@@ -1401,6 +1439,46 @@ impl XShareApp {
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                AppMsg::ConnectedSecure {
+                    client,
+                    entries,
+                    session_id,
+                    stream_token,
+                    peer_name,
+                    peer_platform,
+                } => {
+                    self.busy = false;
+                    self.error_banner = None;
+                    let badge = client.security_badge();
+                    self.status_note = Some(format!("Connected ({badge})"));
+                    self.client = Some(client);
+                    self.current_path.clear();
+                    self.entries = entries;
+                    if !session_id.is_empty() {
+                        self.session_id = Some(session_id);
+                    }
+                    if !stream_token.is_empty() {
+                        self.stream_token = stream_token;
+                    }
+                    if let Some(n) = peer_name {
+                        self.connected_name = n;
+                    }
+                    if let Some(p) = peer_platform {
+                        self.connected_platform = p;
+                    }
+                }
+                AppMsg::CapabilitiesReady(caps) => {
+                    self.platform_caps = caps;
+                }
+                AppMsg::BlePeersReady(peers) => {
+                    self.ble_scanning = false;
+                    if peers.is_empty() {
+                        self.status_note = Some("No nearby X-Share BLE advertisements found.".to_string());
+                    } else {
+                        self.status_note = Some(format!("Found {} nearby BLE device(s).", peers.len()));
+                    }
+                    self.ble_peers = peers;
+                }
                 AppMsg::DirectoryLoaded { path, entries } => {
                     if self.client.is_some() {
                         self.busy = false;
@@ -1544,6 +1622,14 @@ impl XShareApp {
     }
 
     fn connect(&mut self, host_override: Option<(String, u16, String, String)>) {
+        self.connect_with_fp(host_override, String::new());
+    }
+
+    fn connect_with_fp(
+        &mut self,
+        host_override: Option<(String, u16, String, String)>,
+        expected_tls_fp: String,
+    ) {
         let (host, port, label, platform) = if let Some((h, p, n, plat)) = host_override {
             self.host_input = h.clone();
             self.port_input = p.to_string();
@@ -1563,44 +1649,60 @@ impl XShareApp {
             return;
         }
 
-        match ApiClient::new(&host, port, "") {
-            Ok(client) => {
-                self.error_banner = None;
-                self.status_note = None;
-                self.busy = true;
-                self.session_id = None;
-                self.ping_inflight = false;
-                self.ping_fail_count = 0;
-                self.last_ping_at = std::time::Instant::now();
-                self.connected_name = label;
-                self.connected_platform = platform;
-                let tx = self.tx.clone();
-                let c_clone = client.clone();
-                self.client = Some(client);
-                self.rt.spawn(async move {
-                    match c_clone.list_files("").await {
-                        Ok(entries) => {
-                            let _ = tx.send(AppMsg::DirectoryLoaded {
-                                path: String::new(),
-                                entries,
-                            });
-                            if let Ok(sid) = c_clone.ping().await {
-                                let _ = tx.send(AppMsg::PingOk(sid));
-                            }
-                            if let Ok(tok) = c_clone.get_stream_token().await {
-                                let _ = tx.send(AppMsg::StreamTokenReady(tok));
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(AppMsg::ConnectFailed(e));
-                        }
+        self.error_banner = None;
+        self.status_note = Some("Negotiating secure X25519 + TLS 1.3 session…".to_string());
+        self.busy = true;
+        self.client = None;
+        self.session_id = None;
+        self.stream_token.clear();
+        self.ping_inflight = false;
+        self.ping_fail_count = 0;
+        self.last_ping_at = std::time::Instant::now();
+        self.connected_name = label;
+        self.connected_platform = platform;
+
+        let tx = self.tx.clone();
+        let own_name = self.own_name.clone();
+        self.rt.spawn(async move {
+            match ApiClient::connect_secure(&host, port, &own_name, &expected_tls_fp).await {
+                Ok((client, peer_name, peer_platform)) => match client.list_files("").await {
+                    Ok(entries) => {
+                        let sid = client.ping().await.unwrap_or_default();
+                        let tok = client.get_stream_token().await.unwrap_or_default();
+                        let _ = tx.send(AppMsg::ConnectedSecure {
+                            client,
+                            entries,
+                            session_id: sid,
+                            stream_token: tok,
+                            peer_name,
+                            peer_platform,
+                        });
                     }
-                });
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(AppMsg::ConnectFailed(e));
+                }
             }
-            Err(e) => {
-                self.error_banner = Some(e);
-            }
+        });
+    }
+
+    fn start_ble_scan(&mut self) {
+        if self.ble_scanning {
+            return;
         }
+        self.ble_scanning = true;
+        self.status_note = Some("Scanning nearby BLE advertisements (no passwords broadcast)…".into());
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("xshare-ble-scan".into())
+            .spawn(move || {
+                let peers = scan_ble_peers(4);
+                let _ = tx.send(AppMsg::BlePeersReady(peers));
+            })
+            .ok();
     }
 
     fn disconnect(&mut self) {
@@ -1608,6 +1710,11 @@ impl XShareApp {
         if let Some(client) = self.client.take() {
             self.rt.spawn(async move {
                 client.disconnect().await;
+            });
+        }
+        if let Some(ssid) = self.temp_hotspot_ssid.take() {
+            std::thread::spawn(move || {
+                remove_temp_hotspot_profile(&ssid);
             });
         }
         self.stream_token.clear();
@@ -2671,20 +2778,21 @@ impl XShareApp {
                     if let Some(idx) = paint_radar_orbit_stage(ui, &phones, &self.host_input, &self.port_input, dark) {
                         if let Some(p) = phones.get(idx) {
                             let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
-                            self.connect(Some(target));
+                            self.connect_with_fp(Some(target), p.tls_fp.clone());
                         }
                     }
                 }
 
                 if !phones.is_empty() && !self.busy {
                     ui.add_space(8.0);
-                    let mut connect_target: Option<(String, u16, String, String)> = None;
+                    let mut connect_target: Option<((String, u16, String, String), String)> = None;
                     for p in &phones {
                         let selected =
                             self.host_input == p.host && self.port_input == p.port.to_string();
                         let icon = device_icon_emoji(&p.platform);
+                        let sec_tag = if p.tls { "  ·  TLS" } else { "" };
                         let btn = egui::Button::new(
-                            RichText::new(format!("{icon}  {}   ({}:{})  •  Click to connect", p.name, p.host, p.port))
+                            RichText::new(format!("{icon}  {}   ({}:{}){sec_tag}  •  Click to connect", p.name, p.host, p.port))
                                 .strong()
                                 .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
                         )
@@ -2706,12 +2814,37 @@ impl XShareApp {
                         .corner_radius(egui::CornerRadius::same(12))
                         .min_size(Vec2::new(ui.available_width(), 38.0));
                         if ui.add(btn).clicked() {
-                            connect_target = Some((p.host.clone(), p.port, p.name.clone(), p.platform.clone()));
+                            connect_target = Some(((p.host.clone(), p.port, p.name.clone(), p.platform.clone()), p.tls_fp.clone()));
                         }
                         ui.add_space(4.0);
                     }
-                    if let Some(target) = connect_target {
-                        self.connect(Some(target));
+                    if let Some((target, fp)) = connect_target {
+                        self.connect_with_fp(Some(target), fp);
+                    }
+                }
+
+                if self.platform_caps.ble_available && !self.busy {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let label = if self.ble_scanning { "Scanning BLE…" } else { "Scan BLE Nearby" };
+                        if ui.add_enabled(!self.ble_scanning, egui::Button::new(label).corner_radius(egui::CornerRadius::same(99))).clicked() {
+                            self.start_ble_scan();
+                        }
+                        ui.label(
+                            RichText::new("Zero Wi-Fi passwords are ever broadcast over BLE.")
+                                .small()
+                                .color(muted),
+                        );
+                    });
+                    if !self.ble_peers.is_empty() {
+                        ui.add_space(4.0);
+                        for bp in &self.ble_peers {
+                            ui.label(
+                                RichText::new(format!("• BLE: {} ({} dBm)", bp.name, bp.rssi))
+                                    .small()
+                                    .color(muted),
+                            );
+                        }
                     }
                 }
             });
@@ -2802,6 +2935,16 @@ impl XShareApp {
             ui.add_space(4.0);
             paint_status_dot(ui, Color32::from_rgb(16, 185, 129), true);
             ui.label(RichText::new("Connected").color(Color32::from_rgb(16, 185, 129)).strong());
+            if let Some(ref c) = self.client {
+                let badge = c.security_badge();
+                let sec_col = if c.is_tls() {
+                    Color32::from_rgb(5, 150, 105)
+                } else {
+                    Color32::from_rgb(202, 138, 4)
+                };
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("•  {badge}")).small().color(sec_col));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
@@ -3438,10 +3581,16 @@ impl XShareApp {
                                     .color(blue),
                             );
                         });
+                        let tls_fp = android_server::current_tls_fingerprint();
+                        let tls_short: String = tls_fp.chars().take(12).collect();
                         ui.label(
-                            RichText::new("Click this PC in the other device's radar to connect automatically — no PIN needed.")
-                                .small()
-                                .color(muted),
+                            RichText::new(if tls_short.is_empty() {
+                                "Click this PC in the other device's radar to connect automatically — no PIN needed.".to_string()
+                            } else {
+                                format!("TLS 1.3 ready (pin {tls_short}…) — click this PC in the other device's radar to connect automatically.")
+                            })
+                            .small()
+                            .color(muted),
                         );
                     });
                 });
@@ -3469,6 +3618,37 @@ impl XShareApp {
                 .clicked()
             {
                 self.start_share_server();
+            }
+        });
+
+        ui.add_space(10.0);
+        let same_wifi = !self.share_ip.is_empty();
+        let (_choice, reason) = choose_windows_to_windows_network(
+            same_wifi,
+            &self.platform_caps,
+            self.w2w_hotspot_approved,
+        );
+        modern_card(dark, None).show(ui, |ui| {
+            ui.label(RichText::new("Connection Manager (Windows ↔ Windows / Android)").size(14.0).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new(reason).small().color(muted));
+            ui.add_space(4.0);
+            let wfd = if self.platform_caps.wifi_direct_supported { "Supported" } else { "Unavailable" };
+            let ble = if self.platform_caps.ble_available { "Ready" } else { "Unavailable" };
+            let wlan = if self.platform_caps.wifi_auto_connect { "Ready" } else { "Manual" };
+            ui.label(
+                RichText::new(format!(
+                    "Priority: 1) Existing Wi-Fi  →  2) Wi-Fi Direct ({wfd})  →  3) Windows Hotspot (permission)  •  WLAN API: {wlan}  •  BLE: {ble}"
+                ))
+                .small()
+                .color(muted),
+            );
+            if cfg!(target_os = "windows") && self.platform_caps.windows_hotspot_supported {
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.w2w_hotspot_approved,
+                    "Allow Windows Mobile Hotspot fallback when no shared Wi-Fi / Wi-Fi Direct is available",
+                );
             }
         });
     }
