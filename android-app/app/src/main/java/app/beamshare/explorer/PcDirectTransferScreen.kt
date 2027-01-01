@@ -26,6 +26,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -965,11 +966,33 @@ private fun ConnectionModeScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(err, fontSize = 13.sp, color = Color(0xFF991B1B))
                     if (chosenMode == "hotspot") {
-                        OutlinedButton(
-                            onClick = { HotspotController.openHotspotSettings(context) },
-                            shape = RoundedCornerShape(999.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Open Hotspot Settings", fontSize = 12.sp)
+                            if (!HotspotController.isLocationEnabled(context)) {
+                                Button(
+                                    onClick = { HotspotController.openLocationSettings(context) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text("Turn On Location", fontSize = 12.sp)
+                                }
+                            }
+                            if (!HotspotController.hasHotspotPermission(context)) {
+                                OutlinedButton(
+                                    onClick = { HotspotController.openAppSettings(context) },
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text("App Permissions", fontSize = 12.sp, color = Color(0xFF991B1B))
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { HotspotController.openHotspotSettings(context) },
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text("Open Hotspot", fontSize = 12.sp, color = Color(0xFF991B1B))
+                            }
                         }
                     }
                 }

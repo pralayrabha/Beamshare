@@ -42,15 +42,64 @@ class HotspotController(private val context: Context) {
             }
         }
 
-        fun hasHotspotPermission(context: Context): Boolean {
+        fun hasNearbyWifiPermission(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) ==
-                    PackageManager.PERMISSION_GRANTED ||
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
                     PackageManager.PERMISSION_GRANTED
             } else {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
-                    PackageManager.PERMISSION_GRANTED
+                true
+            }
+        }
+
+        fun hasFineLocationPermission(context: Context): Boolean {
+            return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+        fun hasHotspotPermission(context: Context): Boolean {
+            // Require both on Android 13+ before skipping the permission prompt so OEM ROMs
+            // (ColorOS / RealmeUI / OxygenOS / OneUI) that check ACCESS_FINE_LOCATION still prompt cleanly.
+            return hasNearbyWifiPermission(context) && hasFineLocationPermission(context)
+        }
+
+        fun isLocationEnabled(context: Context): Boolean {
+            return try {
+                val lm = context.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+                    ?: return true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    lm.isLocationEnabled
+                } else {
+                    @Suppress("DEPRECATION")
+                    Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE) !=
+                        Settings.Secure.LOCATION_MODE_OFF
+                }
+            } catch (_: Throwable) {
+                true
+            }
+        }
+
+        fun openLocationSettings(context: Context) {
+            try {
+                context.startActivity(
+                    Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            } catch (_: Throwable) {
+            }
+        }
+
+        fun openAppSettings(context: Context) {
+            try {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null)
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            } catch (_: Throwable) {
             }
         }
 
@@ -260,7 +309,7 @@ class HotspotController(private val context: Context) {
         onStarted: (ssid: String, password: String, ip: String, isSystemHotspot: Boolean) -> Unit,
         onError: (String) -> Unit
     ) {
-        if (hasHotspotPermission(context)) {
+        if (hasHotspotPermission(context) || hasNearbyWifiPermission(context)) {
             startLocalOnlyHotspot(
                 onStarted = { ssid, pass, ip -> onStarted(ssid, pass, ip, false) },
                 onError = { err ->
@@ -287,8 +336,12 @@ class HotspotController(private val context: Context) {
             onError("Wi-Fi service is unavailable on this device.")
             return
         }
-        if (!hasHotspotPermission(context)) {
-            onError("Turn on your phone's Mobile Hotspot first, or grant Nearby Wi-Fi & Location permissions.")
+        if (!hasHotspotPermission(context) && !hasNearbyWifiPermission(context)) {
+            onError("Grant Nearby Wi-Fi & Precise Location permissions to create a hotspot, or enable Mobile Hotspot in Settings.")
+            return
+        }
+        if (!isLocationEnabled(context) && !hasFineLocationPermission(context)) {
+            onError("Turn ON Location (GPS) and grant Precise Location permission so Android can create a local Wi-Fi hotspot, or enable Mobile Hotspot in Settings.")
             return
         }
         stopHotspot()
@@ -327,7 +380,19 @@ class HotspotController(private val context: Context) {
             if (!existingIp.isNullOrBlank()) {
                 onStarted("", "", existingIp)
             } else {
-                onError("Android blocked auto-hotspot creation. Grant Location permission (and turn Location ON) or enable Mobile Hotspot in Settings.")
+                val reason = e.message?.trim()?.take(140).orEmpty()
+                val hint = when {
+                    !isLocationEnabled(context) ->
+                        "Location (GPS) is OFF. Turn ON Location to create a local hotspot, or open Mobile Hotspot."
+                    !hasFineLocationPermission(context) ->
+                        "Grant Precise Location permission (not Approximate) so Android allows creating a local hotspot, or open Mobile Hotspot."
+                    !hasNearbyWifiPermission(context) ->
+                        "Grant Nearby Devices permission so Android allows creating a local hotspot, or open Mobile Hotspot."
+                    else ->
+                        "Android blocked auto-hotspot creation."
+                }
+                val full = if (reason.isNotEmpty()) "$hint ($reason)" else hint
+                onError(full)
             }
         } catch (e: Throwable) {
             onError("Hotspot error: ${e.message}")

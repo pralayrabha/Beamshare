@@ -1443,7 +1443,37 @@ private fun SharePhoneScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(errMsg, modifier = Modifier.padding(14.dp), fontSize = 13.sp, color = Color(0xFF991B1B))
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(errMsg, fontSize = 13.sp, color = Color(0xFF991B1B))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (!HotspotController.isLocationEnabled(context)) {
+                            Button(
+                                onClick = { HotspotController.openLocationSettings(context) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text("Turn On Location", fontSize = 12.sp)
+                            }
+                        }
+                        if (!HotspotController.hasHotspotPermission(context)) {
+                            OutlinedButton(
+                                onClick = { HotspotController.openAppSettings(context) },
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text("App Permissions", fontSize = 12.sp, color = Color(0xFF991B1B))
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { HotspotController.openHotspotSettings(context) },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text("Open Hotspot", fontSize = 12.sp, color = Color(0xFF991B1B))
+                        }
+                    }
+                }
             }
         }
 
