@@ -38,8 +38,8 @@ use uuid::Uuid;
 use crate::path_guard::{resolve_existing_path, to_relative_posix};
 
 pub const MIN_BUFFER_BYTES: usize = 1024 * 1024; // 1 MiB
-pub const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
-pub const DEFAULT_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+pub const DEFAULT_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 60; // 30 minutes
 const POOL_SLOTS_PER_STREAM: usize = 4; // 4–16 MiB bounded RAM per active stream
 const SAF_DIR_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -772,8 +772,8 @@ impl axum::serve::Listener for DirectTunedListener {
                 Ok((stream, addr)) => {
                     let _ = stream.set_nodelay(true);
                     let sock = socket2::SockRef::from(&stream);
-                    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-                    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+                    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+                    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
                     return (stream, addr);
                 }
                 Err(e) => {

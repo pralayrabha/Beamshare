@@ -686,7 +686,7 @@ object PhoneStreamClient {
             val started = System.nanoTime()
             var lastEmit = 0L
             var received = 0L
-            val buf = ByteArray(1024 * 1024)
+            val buf = ByteArray(4 * 1024 * 1024)
 
             onProgress(
                 TransferProgressState(
@@ -703,8 +703,8 @@ object PhoneStreamClient {
                 )
             )
 
-            BufferedInputStream(conn.inputStream, 2 * 1024 * 1024).use { input ->
-                BufferedOutputStream(target.outputStream, 2 * 1024 * 1024).use { out ->
+            BufferedInputStream(conn.inputStream, 4 * 1024 * 1024).use { input ->
+                BufferedOutputStream(target.outputStream, 4 * 1024 * 1024).use { out ->
                     while (true) {
                         if (cancel.get()) {
                             throw InterruptedException("Cancelled")
@@ -788,7 +788,7 @@ object PhoneStreamClient {
             val boundary = "----X-Share${UUID.randomUUID().toString().replace("-", "")}"
             val conn = openApiConnection(host, port, "/api/upload?path=${encode(remoteDir)}", "POST", pin, 6000, 60000).apply {
                 doOutput = true
-                setChunkedStreamingMode(1024 * 1024)
+                setChunkedStreamingMode(4 * 1024 * 1024)
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             }
             val md = MessageDigest.getInstance("SHA-256")
@@ -796,10 +796,10 @@ object PhoneStreamClient {
                 val started = System.nanoTime()
                 var lastEmit = 0L
                 var sent = 0L
-                val buf = ByteArray(1024 * 1024)
+                val buf = ByteArray(4 * 1024 * 1024)
                 onProgress(TransferProgressState(true, fileName, index + 1, totalFiles, 0L, totalBytes, 0.0, null))
 
-                DataOutputStream(BufferedOutputStream(conn.outputStream, 1024 * 1024)).use { out ->
+                DataOutputStream(BufferedOutputStream(conn.outputStream, 4 * 1024 * 1024)).use { out ->
                     out.writeBytes("--$boundary\r\n")
                     out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"$fileName\"\r\n")
                     out.writeBytes("Content-Type: application/octet-stream\r\n\r\n")

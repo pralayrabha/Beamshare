@@ -124,8 +124,8 @@ impl MaybeTlsListener {
                             Ok((stream, addr)) => {
                                 let _ = stream.set_nodelay(true);
                                 let sock = socket2::SockRef::from(&stream);
-                                let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-                                let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+                                let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+                                let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
                                 let acc = acceptor.clone();
                                 let tx_c = tx.clone();
                                 tokio::spawn(async move {

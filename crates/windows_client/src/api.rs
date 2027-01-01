@@ -20,7 +20,7 @@ use shared::{
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
-const IO_BUF_SIZE: usize = 4 * 1024 * 1024;
+const IO_BUF_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct TransferProgress {
@@ -142,6 +142,8 @@ impl ApiClient {
     #[allow(dead_code)]
     pub fn new(host: &str, port: u16, pin: &str) -> Result<Self, String> {
         let http = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .http1_only()
             .connect_timeout(Duration::from_secs(6))
             .build()
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
@@ -263,6 +265,8 @@ impl ApiClient {
             let tls_cfg = build_pinned_tls_client_config(&ack_fp)?;
             let tls_client = reqwest::Client::builder()
                 .use_preconfigured_tls((*tls_cfg).clone())
+                .tcp_nodelay(true)
+                .http1_only()
                 .connect_timeout(Duration::from_secs(6))
                 .build()
                 .map_err(|e| format!("Failed to build pinned TLS client: {e}"))?;

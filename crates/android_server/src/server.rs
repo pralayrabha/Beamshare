@@ -34,7 +34,7 @@ use crate::security::{
 };
 
 const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB streaming buffer
-const UPLOAD_WRITE_BUF_SIZE: usize = 2 * 1024 * 1024; // 2 MiB buffered flash write
+const UPLOAD_WRITE_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB buffered flash write
 const CLIENT_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const MAX_SERVER_HISTORY: usize = 500;
 
@@ -522,7 +522,7 @@ async fn download_file(
         ));
     }
 
-    let mut service = ServeFile::new(&abs_file);
+    let mut service = ServeFile::new(&abs_file).with_buf_chunk_size(FAST_COPY_BUF_SIZE);
     match service.try_call(req).await {
         Ok(res) => res.into_response(),
         Err(e) => error_response(FileExplorerError::Io(format!("Failed to stream file: {e}"))),
