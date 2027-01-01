@@ -26,6 +26,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.UUID
@@ -74,9 +77,12 @@ object BleTransport {
     private var credentialProvider: (() -> CredentialProvider?)? = null
     @Volatile
     private var lastAckBytes: ByteArray = ByteArray(0)
-    @Volatile
-    var lastAdvertiseError: String? = null
-        private set
+    private val _advertiseError = MutableStateFlow<String?>(null)
+    val advertiseError: StateFlow<String?> = _advertiseError.asStateFlow()
+    private val _advertisingActive = MutableStateFlow(false)
+    val advertisingActive: StateFlow<Boolean> = _advertisingActive.asStateFlow()
+    val lastAdvertiseError: String?
+        get() = _advertiseError.value
 
     fun requiredPermissions(): Array<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -184,7 +190,8 @@ object BleTransport {
             .build()
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-                lastAdvertiseError = null
+                _advertiseError.value = null
+                _advertisingActive.value = true
             }
 
             override fun onStartFailure(errorCode: Int) {
@@ -192,14 +199,20 @@ object BleTransport {
                     try {
                         launchAdvertising(adv, includeNameInScanResp = false, tagBytes = tagBytes)
                     } catch (e: Throwable) {
-                        lastAdvertiseError = "BLE advertise retry failed: ${e.message}"
+                        _advertisingActive.value = false
+                        _advertiseError.value = "BLE advertise retry failed: ${e.message}"
                     }
                     return
                 }
-                lastAdvertiseError = when (errorCode) {
+                if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
+                    _advertiseError.value = null
+                    _advertisingActive.value = true
+                    return
+                }
+                _advertisingActive.value = false
+                _advertiseError.value = when (errorCode) {
                     ADVERTISE_FAILED_DATA_TOO_LARGE -> "BLE packet too large."
                     ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "Too many BLE advertisers active."
-                    ADVERTISE_FAILED_ALREADY_STARTED -> null
                     ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "This phone does not support BLE advertising."
                     else -> "BLE advertising failed (code $errorCode)."
                 }
@@ -218,23 +231,27 @@ object BleTransport {
         provider: () -> CredentialProvider?
     ): Boolean {
         if (!hasPermissions(context)) {
-            lastAdvertiseError = "Bluetooth permissions not granted."
+            _advertisingActive.value = false
+            _advertiseError.value = "Bluetooth permissions not granted."
             return false
         }
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return false
         val adapter: BluetoothAdapter = mgr.adapter ?: return false
         if (!adapter.isEnabled) {
-            lastAdvertiseError = "Bluetooth is turned OFF."
+            _advertisingActive.value = false
+            _advertiseError.value = "Bluetooth is turned OFF."
             return false
         }
 
         if (isAdvertising()) {
             credentialProvider = provider
+            _advertiseError.value = null
+            _advertisingActive.value = true
             return true
         }
         stopHostAdvertising()
         credentialProvider = provider
-        lastAdvertiseError = null
+        _advertiseError.value = null
 
         return try {
             val server = mgr.openGattServer(context.applicationContext, object : BluetoothGattServerCallback() {
@@ -311,7 +328,8 @@ object BleTransport {
             gattServer = server
 
             val adv = adapter.bluetoothLeAdvertiser ?: run {
-                lastAdvertiseError = "This phone does not support BLE advertising."
+                _advertisingActive.value = false
+                _advertiseError.value = "This phone does not support BLE advertising."
                 stopHostAdvertising()
                 return false
             }
@@ -329,8 +347,8 @@ object BleTransport {
             launchAdvertising(adv, includeNameInScanResp = true, tagBytes = tagBytes)
             true
         } catch (e: Throwable) {
-            lastAdvertiseError = "BLE start failed: ${e.message}"
             stopHostAdvertising()
+            _advertiseError.value = "BLE start failed: ${e.message}"
             false
         }
     }
@@ -340,6 +358,7 @@ object BleTransport {
         credentialProvider = null
         lastAckBytes = ByteArray(0)
         preparedWrites.clear()
+        _advertisingActive.value = false
         try {
             advCallback?.let { advertiser?.stopAdvertising(it) }
         } catch (_: Throwable) {

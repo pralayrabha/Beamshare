@@ -1183,6 +1183,8 @@ struct XShareApp {
     // v2 Platform connection adapters (Windows wlanapi.dll, BLE, W2W Connection Manager)
     platform_caps: PlatformWirelessCaps,
     ble_peers: Vec<BleDiscoveredPeer>,
+    ble_peer_seen_at: std::collections::HashMap<String, std::time::Instant>,
+    ble_last_scan_finished: Option<std::time::Instant>,
     ble_scanning: bool,
     w2w_hotspot_approved: bool,
     temp_hotspot_ssid: Option<String>,
@@ -1263,6 +1265,8 @@ impl XShareApp {
                 ..PlatformWirelessCaps::default()
             },
             ble_peers: Vec::new(),
+            ble_peer_seen_at: std::collections::HashMap::new(),
+            ble_last_scan_finished: None,
             ble_scanning: false,
             w2w_hotspot_approved: false,
             temp_hotspot_ssid: None,
@@ -1472,20 +1476,47 @@ impl XShareApp {
                     }
                 }
                 AppMsg::CapabilitiesReady(caps) => {
-                    let should_scan = caps.ble_available && !self.ble_scanning;
+                    let should_scan = caps.ble_available && !self.ble_scanning && self.view == ActiveView::Browse && self.client.is_none() && !self.manual_mode;
                     self.platform_caps = caps;
                     if should_scan {
-                        self.start_ble_scan();
+                        self.start_ble_scan(false);
                     }
                 }
                 AppMsg::BlePeersReady(peers) => {
                     self.ble_scanning = false;
-                    if peers.is_empty() {
-                        self.status_note = Some("No nearby X-Share BLE advertisements found.".to_string());
-                    } else {
-                        self.status_note = Some(format!("Found {} nearby BLE device(s).", peers.len()));
+                    let now = std::time::Instant::now();
+                    self.ble_last_scan_finished = Some(now);
+                    let mut by_addr: std::collections::HashMap<String, BleDiscoveredPeer> = self
+                        .ble_peers
+                        .drain(..)
+                        .map(|p| (p.address.clone(), p))
+                        .collect();
+                    for p in peers {
+                        self.ble_peer_seen_at.insert(p.address.clone(), now);
+                        by_addr.insert(p.address.clone(), p);
                     }
-                    self.ble_peers = peers;
+                    let ttl = std::time::Duration::from_secs(20);
+                    self.ble_peer_seen_at
+                        .retain(|_, seen| now.duration_since(*seen) <= ttl);
+                    let mut merged: Vec<BleDiscoveredPeer> = by_addr
+                        .into_iter()
+                        .filter(|(addr, _)| self.ble_peer_seen_at.contains_key(addr))
+                        .map(|(_, p)| p)
+                        .collect();
+                    merged.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.name.cmp(&b.name)));
+                    self.ble_peers = merged;
+                    if !self.ble_peers.is_empty() {
+                        self.status_note = Some(format!(
+                            "Found {} nearby BLE device(s).",
+                            self.ble_peers.len()
+                        ));
+                    } else if self
+                        .status_note
+                        .as_deref()
+                        .is_some_and(|s| s.contains("BLE"))
+                    {
+                        self.status_note = None;
+                    }
                 }
                 AppMsg::TempHotspotSsid(ssid) => {
                     if !ssid.is_empty() {
@@ -1702,12 +1733,14 @@ impl XShareApp {
         });
     }
 
-    fn start_ble_scan(&mut self) {
+    fn start_ble_scan(&mut self, manual: bool) {
         if self.ble_scanning {
             return;
         }
         self.ble_scanning = true;
-        self.status_note = Some("Scanning nearby BLE advertisements (no passwords broadcast)…".into());
+        if manual {
+            self.status_note = Some("Scanning nearby BLE advertisements (no passwords broadcast)…".into());
+        }
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("xshare-ble-scan".into())
@@ -2956,11 +2989,37 @@ impl XShareApp {
                 }
 
                 if self.platform_caps.ble_available && !self.busy {
+                    let due = match self.ble_last_scan_finished {
+                        None => true,
+                        Some(t) => t.elapsed() >= std::time::Duration::from_secs(2),
+                    };
+                    if !self.ble_scanning && due {
+                        self.start_ble_scan(false);
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let label = if self.ble_scanning { "Scanning BLE…" } else { "Scan BLE Nearby" };
-                        if ui.add_enabled(!self.ble_scanning, egui::Button::new(label).corner_radius(egui::CornerRadius::same(99))).clicked() {
-                            self.start_ble_scan();
+                        let dot_color = if self.ble_scanning {
+                            Color32::from_rgb(2, 132, 199)
+                        } else {
+                            Color32::from_rgb(16, 185, 129)
+                        };
+                        let status_text = if self.ble_scanning {
+                            "● BLE auto-scanning nearby…"
+                        } else {
+                            "● BLE auto-scan active"
+                        };
+                        ui.label(RichText::new(status_text).small().strong().color(dot_color));
+                        if ui
+                            .add_enabled(
+                                !self.ble_scanning,
+                                egui::Button::new("Rescan")
+                                    .small()
+                                    .corner_radius(egui::CornerRadius::same(99)),
+                            )
+                            .clicked()
+                        {
+                            self.start_ble_scan(true);
                         }
                         ui.label(
                             RichText::new("Zero Wi-Fi passwords are ever broadcast over BLE.")

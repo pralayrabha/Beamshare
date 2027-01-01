@@ -1338,42 +1338,59 @@ private fun SharePhoneScreen(
     val clientConnected = running && serviceStatus.clientConnected
     val displayIp = if (running && serviceStatus.bindIp.isNotBlank()) serviceStatus.bindIp else localIp
     var bleGranted by remember { mutableStateOf(BleTransport.hasPermissions(context)) }
+    var bleAutoRequested by remember { mutableStateOf(false) }
+    val bleAdvertiseError by BleTransport.advertiseError.collectAsState()
+    val bleAdvertising by BleTransport.advertisingActive.collectAsState()
     val blePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         bleGranted = BleTransport.hasPermissions(context)
     }
 
-    // Pre-connection BLE advertising: nearby Windows / Android X-Share apps see this phone
-    // before joining any Wi-Fi. When a peer taps it, X-Share spins up 5 GHz Wi-Fi Direct
-    // on demand and returns the encrypted credentials over BLE GATT (zero passwords broadcast!).
-    DisposableEffect(bleGranted, running, shareRootPath) {
-        if (bleGranted) {
-            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-            BleTransport.startHostAdvertising(
-                context = context,
-                hosting = true,
-                hotspotCapable = HotspotController.hasHotspotPermission(context)
-            ) {
-                val cur = FileServerService.status.value
-                if (!cur.running) {
-                    mainHandler.post {
-                        if (!FileServerService.status.value.running) {
-                            onStartServer("", port, shareRootPath, true)
-                        }
-                    }
-                    val deadline = System.currentTimeMillis() + 12_000L
-                    while (System.currentTimeMillis() < deadline && !FileServerService.status.value.running) {
-                        if (FileServerService.status.value.error != null) break
-                        try {
-                            Thread.sleep(200L)
-                        } catch (_: InterruptedException) {
-                            break
-                        }
+    LaunchedEffect(Unit) {
+        if (!bleGranted && !bleAutoRequested) {
+            bleAutoRequested = true
+            blePermLauncher.launch(BleTransport.requiredPermissions())
+        }
+    }
+
+    DisposableEffect(context) {
+        val act = context as? ComponentActivity
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                bleGranted = BleTransport.hasPermissions(context)
+                hotspotOn = HotspotController.isHotspotEnabled(context)
+                localIp = NetworkUtils.getLocalIpv4()
+            }
+        }
+        act?.lifecycle?.addObserver(observer)
+        onDispose { act?.lifecycle?.removeObserver(observer) }
+    }
+
+    val bleCredentialProvider: () -> BleTransport.CredentialProvider? = remember(port, shareRootPath) {
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val fn: () -> BleTransport.CredentialProvider? = {
+            val cur = FileServerService.status.value
+            if (!cur.running) {
+                mainHandler.post {
+                    if (!FileServerService.status.value.running) {
+                        onStartServer("", port, shareRootPath, true)
                     }
                 }
-                val live = FileServerService.status.value
-                if (!live.running) return@startHostAdvertising null
+                val deadline = System.currentTimeMillis() + 12_000L
+                while (System.currentTimeMillis() < deadline && !FileServerService.status.value.running) {
+                    if (FileServerService.status.value.error != null) break
+                    try {
+                        Thread.sleep(200L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+            val live = FileServerService.status.value
+            if (!live.running) {
+                null
+            } else {
                 BleTransport.CredentialProvider(
                     ssid = live.hotspotSsid,
                     password = live.hotspotPassword,
@@ -1386,6 +1403,21 @@ private fun SharePhoneScreen(
                     }
                 )
             }
+        }
+        fn
+    }
+
+    // Pre-connection BLE advertising: nearby Windows / Android X-Share apps see this phone
+    // before joining any Wi-Fi. When a peer taps it, X-Share spins up 5 GHz Wi-Fi Direct
+    // on demand and returns the encrypted credentials over BLE GATT (zero passwords broadcast!).
+    DisposableEffect(bleGranted, running, shareRootPath) {
+        if (bleGranted) {
+            BleTransport.startHostAdvertising(
+                context = context,
+                hosting = true,
+                hotspotCapable = HotspotController.hasHotspotPermission(context),
+                provider = bleCredentialProvider
+            )
         }
         onDispose {
             if (!FileServerService.status.value.running) {
@@ -1635,6 +1667,15 @@ private fun SharePhoneScreen(
                                 IconButton(onClick = {
                                     localIp = NetworkUtils.getLocalIpv4()
                                     hotspotOn = HotspotController.isHotspotEnabled(context)
+                                    bleGranted = BleTransport.hasPermissions(context)
+                                    if (bleGranted) {
+                                        BleTransport.startHostAdvertising(
+                                            context = context,
+                                            hosting = true,
+                                            hotspotCapable = HotspotController.hasHotspotPermission(context),
+                                            provider = bleCredentialProvider
+                                        )
+                                    }
                                 }) {
                                     Icon(Icons.Rounded.Refresh, contentDescription = "Refresh IP")
                                 }
@@ -1664,21 +1705,48 @@ private fun SharePhoneScreen(
                         }
                         HorizontalDivider(color = Color(0xFFE2E8F0))
                     }
-                    if (!bleGranted) {
-                        OutlinedButton(
-                            onClick = { blePermLauncher.launch(BleTransport.requiredPermissions()) },
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Enable Bluetooth Discovery", fontSize = 12.sp)
-                        }
-                    } else {
-                        BleTransport.lastAdvertiseError?.let { bleErr ->
+                    val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
+                    if (blePermMissing) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                "BLE discovery: $bleErr",
+                                "BLE discovery needs Bluetooth permission to advertise without Wi-Fi.",
                                 fontSize = 11.sp,
                                 color = Color(0xFFB45309)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { blePermLauncher.launch(BleTransport.requiredPermissions()) },
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Allow Bluetooth", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { HotspotController.openAppSettings(context) },
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text("App Permissions", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    } else if (bleAdvertiseError != null) {
+                        Text(
+                            "BLE discovery: $bleAdvertiseError",
+                            fontSize = 11.sp,
+                            color = Color(0xFFB45309)
+                        )
+                    } else if (bleAdvertising) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
+                            Text(
+                                "BLE pre-discovery active (auto-connect ready)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF0284C7)
                             )
                         }
                     }
@@ -1894,10 +1962,29 @@ private fun BrowseAndStreamScreen(
     var discovered by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
     var blePeers by remember { mutableStateOf<List<BleTransport.BlePeer>>(emptyList()) }
     var browseBleGranted by remember { mutableStateOf(BleTransport.hasPermissions(context)) }
+    var browseBleAutoRequested by remember { mutableStateOf(false) }
     val browseBlePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         browseBleGranted = BleTransport.hasPermissions(context)
+    }
+
+    LaunchedEffect(Unit) {
+        if (!browseBleGranted && !browseBleAutoRequested) {
+            browseBleAutoRequested = true
+            browseBlePermLauncher.launch(BleTransport.requiredPermissions())
+        }
+    }
+
+    DisposableEffect(context) {
+        val act = context as? ComponentActivity
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                browseBleGranted = BleTransport.hasPermissions(context)
+            }
+        }
+        act?.lifecycle?.addObserver(observer)
+        onDispose { act?.lifecycle?.removeObserver(observer) }
     }
     val wifiConnector = remember { WifiConnector(context) }
     var securityBadge by remember { mutableStateOf("") }
