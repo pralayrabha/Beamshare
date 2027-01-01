@@ -21,9 +21,8 @@ use android_server::security::{generate_session_id, open_credentials, EphemeralK
 use api::{ApiClient, TransferProgress};
 use discovery::{DiscoveredPhone, DiscoveryHandle};
 use platform_adapters::{
-    ble_exchange_encrypted_credentials, choose_windows_to_windows_network,
-    connect_to_hotspot_wifi, probe_capabilities, remove_temp_hotspot_profile, scan_ble_peers,
-    BleDiscoveredPeer, PlatformWirelessCaps,
+    ble_exchange_encrypted_credentials, connect_to_hotspot_wifi, probe_capabilities,
+    remove_temp_hotspot_profile, scan_ble_peers, BleDiscoveredPeer, PlatformWirelessCaps,
 };
 use shared::{HandshakeAck, HandshakeInit, PROTOCOL_VERSION};
 
@@ -733,6 +732,7 @@ fn render_brand_logo(ui: &mut egui::Ui, logo: Option<&egui::TextureHandle>, size
 }
 
 /// Paints an AirDrop-inspired ambient radar (3 expanding waves + rotating scan arc + glowing core).
+#[allow(dead_code)]
 fn paint_radar_badge(ui: &mut egui::Ui, diameter: f32, accent: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(diameter, diameter), egui::Sense::hover());
     let center = rect.center();
@@ -1186,6 +1186,7 @@ struct XShareApp {
     ble_peer_seen_at: std::collections::HashMap<String, std::time::Instant>,
     ble_last_scan_finished: Option<std::time::Instant>,
     ble_scanning: bool,
+    #[allow(dead_code)]
     w2w_hotspot_approved: bool,
     temp_hotspot_ssid: Option<String>,
 }
@@ -1665,6 +1666,7 @@ impl XShareApp {
         }
     }
 
+    #[allow(dead_code)]
     fn connect(&mut self, host_override: Option<(String, u16, String, String)>) {
         self.connect_with_fp(host_override, String::new());
     }
@@ -2914,8 +2916,7 @@ impl XShareApp {
         );
         ui.add_space(12.0);
 
-        if !self.manual_mode {
-            modern_card(dark, None).show(ui, |ui| {
+        modern_card(dark, None).show(ui, |ui| {
                 if self.busy {
                     let target_name = if self.connected_name.is_empty() {
                         if self.host_input.is_empty() { "Host" } else { self.host_input.as_str() }
@@ -2925,7 +2926,7 @@ impl XShareApp {
                     paint_connection_wave(ui, target_name, &self.connected_platform, dark);
                 } else {
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
+                        ui.label(RichText::new("Nearby Device").size(16.0).strong());
                         ui.label(
                             RichText::new(if !phones.is_empty() {
                                 format!(
@@ -3075,71 +3076,6 @@ impl XShareApp {
                     }
                 }
             });
-
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                let manual_link = egui::Button::new(
-                    RichText::new("Connect manually")
-                        .size(14.0)
-                        .strong()
-                        .color(Color32::from_rgb(37, 99, 235)),
-                )
-                .frame(false);
-                if ui.add(manual_link).clicked() {
-                    self.error_banner = None;
-                    self.manual_mode = true;
-                }
-            });
-        } else {
-            modern_card(dark, None).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Connect manually").size(16.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let auto_btn = egui::Button::new(
-                            RichText::new("Auto")
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::from_rgb(37, 99, 235)),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(37, 99, 235, if dark { 42 } else { 24 }))
-                        .stroke(Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(99))
-                        .min_size(Vec2::new(72.0, 30.0));
-                        if ui.add(auto_btn).clicked() {
-                            self.error_banner = None;
-                            self.manual_mode = false;
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("IP:").strong());
-                    let ip_resp = ui.add(egui::TextEdit::singleline(&mut self.host_input).hint_text("192.168.43.1").desired_width(190.0));
-                    ui.label(RichText::new("Port:").strong());
-                    let port_resp = ui.add(egui::TextEdit::singleline(&mut self.port_input).desired_width(72.0));
-                    let enter = (ip_resp.lost_focus() || port_resp.lost_focus())
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let connect_btn = egui::Button::new(
-                        RichText::new(if self.busy { "Connecting…" } else { "Connect" })
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgb(37, 99, 235))
-                    .stroke(Stroke::NONE)
-                    .corner_radius(egui::CornerRadius::same(99))
-                    .min_size(Vec2::new(112.0, 34.0));
-                    if (ui.add_enabled(!self.busy, connect_btn).clicked() || enter) && !self.busy {
-                        self.connect(None);
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Enter the IP address and port shown on the host device. Address hides once connected.")
-                        .small()
-                        .color(muted),
-                );
-            });
-        }
     }
 
     fn render_explorer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -3785,43 +3721,126 @@ impl XShareApp {
             if self.share_running {
                 ui.separator();
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    paint_radar_badge(ui, 88.0, emerald);
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            paint_status_dot(ui, emerald, true);
-                            ui.label(
-                                RichText::new(format!("Waiting for device ({SERVICE_TYPE})"))
-                                    .color(emerald)
-                                    .strong(),
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Address:").color(muted));
-                            ui.label(
-                                RichText::new(format!("http://{}:{}/", self.share_ip, self.share_port))
-                                    .monospace()
-                                    .size(16.0)
-                                    .strong()
-                                    .color(blue),
-                            );
-                        });
-                        let tls_fp = android_server::current_tls_fingerprint();
-                        let tls_short: String = tls_fp.chars().take(12).collect();
-                        ui.label(
-                            RichText::new(if tls_short.is_empty() {
-                                "Click this PC in the other device's radar to connect automatically — no PIN needed.".to_string()
-                            } else {
-                                format!("TLS 1.3 ready (pin {tls_short}…) — click this PC in the other device's radar to connect automatically.")
-                            })
-                            .small()
-                            .color(muted),
-                        );
+                let share_port_num: u16 = self.share_port.trim().parse().unwrap_or(DEFAULT_PORT);
+                let nearby_lan: Vec<DiscoveredPhone> = self
+                    .discovery
+                    .list()
+                    .into_iter()
+                    .filter(|p| {
+                        !(p.host == self.share_ip && p.port == share_port_num)
+                            && !p.name.eq_ignore_ascii_case(&self.own_name)
+                    })
+                    .collect();
+                if self.platform_caps.ble_available {
+                    let due = match self.ble_last_scan_finished {
+                        None => true,
+                        Some(t) => t.elapsed() >= std::time::Duration::from_secs(2),
+                    };
+                    if !self.ble_scanning && due {
+                        self.start_ble_scan(false);
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
+                }
+                let total_nearby = nearby_lan.len() + self.ble_peers.len();
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Nearby Device").size(16.0).strong());
+                    ui.horizontal(|ui| {
+                        let caption = if total_nearby == 0 {
+                            "Scanning nearby devices…".to_string()
+                        } else {
+                            format!(
+                                "{total_nearby} nearby device{} detected",
+                                if total_nearby == 1 { "" } else { "s" }
+                            )
+                        };
+                        let spacer = ((ui.available_width() - 210.0) * 0.5).max(0.0);
+                        ui.add_space(spacer);
+                        paint_status_dot(ui, emerald, true);
+                        ui.label(RichText::new(caption).color(emerald).strong());
                     });
                 });
-                ui.add_space(14.0);
+                ui.add_space(4.0);
+                if let Some(idx) = paint_radar_orbit_stage(ui, &nearby_lan, "", "", dark) {
+                    if let Some(p) = nearby_lan.get(idx) {
+                        let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                        let fp = p.tls_fp.clone();
+                        self.navigate_to(ActiveView::Browse);
+                        self.connect_with_fp(Some(target), fp);
+                    }
+                }
+                if !nearby_lan.is_empty() {
+                    ui.add_space(6.0);
+                    let mut lan_target: Option<((String, u16, String, String), String)> = None;
+                    for p in &nearby_lan {
+                        let icon = device_icon_emoji(&p.platform);
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{icon}  {}  •  Click to connect", p.name))
+                                .strong()
+                                .color(ui.visuals().text_color()),
+                        )
+                        .fill(if dark {
+                            Color32::from_rgb(6, 78, 59)
+                        } else {
+                            Color32::from_rgb(236, 253, 245)
+                        })
+                        .stroke(Stroke::new(1.0_f32, emerald))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .min_size(Vec2::new(ui.available_width(), 36.0));
+                        if ui.add(btn).clicked() {
+                            lan_target = Some((
+                                (p.host.clone(), p.port, p.name.clone(), p.platform.clone()),
+                                p.tls_fp.clone(),
+                            ));
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if let Some((target, fp)) = lan_target {
+                        self.navigate_to(ActiveView::Browse);
+                        self.connect_with_fp(Some(target), fp);
+                    }
+                }
+                if !self.ble_peers.is_empty() {
+                    ui.add_space(4.0);
+                    let mut ble_target: Option<BleDiscoveredPeer> = None;
+                    for bp in &self.ble_peers {
+                        let btn = egui::Button::new(
+                            RichText::new(format!(
+                                "📱  {}  ·  BLE ({} dBm)  •  Click to auto-connect",
+                                bp.name, bp.rssi
+                            ))
+                            .strong()
+                            .color(ui.visuals().text_color()),
+                        )
+                        .fill(if dark {
+                            Color32::from_rgb(23, 37, 84)
+                        } else {
+                            Color32::from_rgb(239, 246, 255)
+                        })
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(2, 132, 199)))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .min_size(Vec2::new(ui.available_width(), 36.0));
+                        if ui.add(btn).clicked() {
+                            ble_target = Some(bp.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if let Some(peer) = ble_target {
+                        self.navigate_to(ActiveView::Browse);
+                        self.connect_via_ble(peer);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Address:").color(muted));
+                    ui.label(
+                        RichText::new(format!("http://{}:{}/", self.share_ip, self.share_port))
+                            .monospace()
+                            .size(14.0)
+                            .strong()
+                            .color(blue),
+                    );
+                });
+                ui.add_space(12.0);
                 if ui
                     .add(
                         egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
@@ -3845,37 +3864,6 @@ impl XShareApp {
                 .clicked()
             {
                 self.start_share_server();
-            }
-        });
-
-        ui.add_space(10.0);
-        let same_wifi = !self.share_ip.is_empty();
-        let (_choice, reason) = choose_windows_to_windows_network(
-            same_wifi,
-            &self.platform_caps,
-            self.w2w_hotspot_approved,
-        );
-        modern_card(dark, None).show(ui, |ui| {
-            ui.label(RichText::new("Connection Manager (Windows ↔ Windows / Android)").size(14.0).strong());
-            ui.add_space(4.0);
-            ui.label(RichText::new(reason).small().color(muted));
-            ui.add_space(4.0);
-            let wfd = if self.platform_caps.wifi_direct_supported { "Supported" } else { "Unavailable" };
-            let ble = if self.platform_caps.ble_available { "Ready" } else { "Unavailable" };
-            let wlan = if self.platform_caps.wifi_auto_connect { "Ready" } else { "Manual" };
-            ui.label(
-                RichText::new(format!(
-                    "Priority: 1) Existing Wi-Fi  →  2) Wi-Fi Direct ({wfd})  →  3) Windows Hotspot (permission)  •  WLAN API: {wlan}  •  BLE: {ble}"
-                ))
-                .small()
-                .color(muted),
-            );
-            if cfg!(target_os = "windows") && self.platform_caps.windows_hotspot_supported {
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.w2w_hotspot_approved,
-                    "Allow Windows Mobile Hotspot fallback when no shared Wi-Fi / Wi-Fi Direct is available",
-                );
             }
         });
     }

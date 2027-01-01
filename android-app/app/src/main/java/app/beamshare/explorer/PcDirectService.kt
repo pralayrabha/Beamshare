@@ -104,14 +104,14 @@ class PcDirectService : Service() {
         private const val SESSION_TTL_SECS = 30L * 60L
 
         private val rng = SecureRandom()
-        private val PASS_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+        private const val PASS_CHARS = "0123456789"
 
         private val _state = MutableStateFlow(PcDirectState())
         val state: StateFlow<PcDirectState> = _state.asStateFlow()
 
         fun generateSessionCredentials(): Pair<String, String> {
-            val tag = (1..4).map { "0123456789abcdef"[rng.nextInt(16)] }.joinToString("")
-            val pass = (1..12).map { PASS_CHARS[rng.nextInt(PASS_CHARS.length)] }.joinToString("")
+            val tag = (1..4).map { "0123456789"[rng.nextInt(10)] }.joinToString("")
+            val pass = (1..8).map { PASS_CHARS[rng.nextInt(PASS_CHARS.length)] }.joinToString("")
             return "share-$tag" to pass
         }
 

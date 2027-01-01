@@ -16,6 +16,7 @@ use shared::NetworkChoice;
 pub struct PlatformWirelessCaps {
     #[allow(dead_code)]
     pub platform: &'static str,
+    #[allow(dead_code)]
     pub wifi_auto_connect: bool,
     pub wifi_direct_supported: bool,
     pub windows_hotspot_supported: bool,

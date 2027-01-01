@@ -1337,6 +1337,8 @@ private fun SharePhoneScreen(
     val running = serviceStatus.running
     val clientConnected = running && serviceStatus.clientConnected
     val displayIp = if (running && serviceStatus.bindIp.isNotBlank()) serviceStatus.bindIp else localIp
+    var nearbyLanPeers by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
+    var nearbyBlePeers by remember { mutableStateOf<List<BleTransport.BlePeer>>(emptyList()) }
     var bleGranted by remember { mutableStateOf(BleTransport.hasPermissions(context)) }
     var bleAutoRequested by remember { mutableStateOf(false) }
     val bleAdvertiseError by BleTransport.advertiseError.collectAsState()
@@ -1345,6 +1347,33 @@ private fun SharePhoneScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         bleGranted = BleTransport.hasPermissions(context)
+    }
+
+    DisposableEffect(running, clientConnected, bleGranted, displayIp) {
+        if (running && !clientConnected) {
+            val selfName = ownDeviceName()
+            val stopLan = PhoneStreamClient.startDiscovery(context) { list ->
+                nearbyLanPeers = list.filter { peer ->
+                    !(peer.host == displayIp && peer.port == port) &&
+                        !peer.name.equals(selfName, ignoreCase = true)
+                }
+            }
+            val stopBle = if (bleGranted) {
+                BleTransport.startScanning(context) { peers ->
+                    nearbyBlePeers = peers.filter { !it.name.equals(selfName, ignoreCase = true) }
+                }
+            } else {
+                {}
+            }
+            onDispose {
+                stopLan()
+                stopBle()
+            }
+        } else {
+            nearbyLanPeers = emptyList()
+            nearbyBlePeers = emptyList()
+            onDispose { }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -1615,6 +1644,7 @@ private fun SharePhoneScreen(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (running) {
+                        val totalNearby = nearbyLanPeers.size + nearbyBlePeers.size
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             shape = RoundedCornerShape(24.dp),
@@ -1624,8 +1654,9 @@ private fun SharePhoneScreen(
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp, horizontal = 16.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                Text("Nearby Device", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                                 RadarField(accent = Color(0xFF10B981), size = 132.dp, active = true) {
                                     Box(
                                         modifier = Modifier.size(56.dp).background(Color(0xFF10B981), CircleShape),
@@ -1636,7 +1667,58 @@ private fun SharePhoneScreen(
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 11.dp)
-                                    Text("Broadcasting on local network…", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF059669))
+                                    Text(
+                                        if (totalNearby == 0) "Scanning nearby devices…"
+                                        else "$totalNearby nearby device${if (totalNearby == 1) "" else "s"} detected",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF059669)
+                                    )
+                                }
+                                if (totalNearby > 0) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        nearbyLanPeers.forEach { peer ->
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFF10B981).copy(alpha = 0.12f),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Icon(deviceIcon(peer.platform), contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(20.dp))
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(peer.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        Text("Detected on local network", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        nearbyBlePeers.forEach { bp ->
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFF0284C7).copy(alpha = 0.12f),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.Bluetooth, contentDescription = null, tint = Color(0xFF0284C7), modifier = Modifier.size(20.dp))
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(bp.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        Text("Detected via BLE (${bp.rssi} dBm)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1681,30 +1763,8 @@ private fun SharePhoneScreen(
                                 }
                             }
 
-                    if (running && (serviceStatus.isWifiDirect || serviceStatus.isLocalOnlyHotspot) && serviceStatus.hotspotSsid.isNotBlank()) {
-                        val netLabel = if (serviceStatus.isWifiDirect) {
-                            "AUTO WI-FI DIRECT (${serviceStatus.wifiDirectBand.ifBlank { "5 GHz" }})"
-                        } else {
-                            "AUTO HOTSPOT WI-FI"
-                        }
-                        InfoRow(netLabel, serviceStatus.hotspotSsid) {
-                            copyText(context, "Wi-Fi Name", serviceStatus.hotspotSsid)
-                        }
-                        if (serviceStatus.hotspotPassword.isNotBlank()) {
-                            val keyLabel = if (serviceStatus.isWifiDirect) "8-DIGIT WI-FI PASSWORD" else "ANDROID-REQUIRED KEY"
-                            InfoRow(keyLabel, serviceStatus.hotspotPassword) {
-                                copyText(context, "Wi-Fi Key", serviceStatus.hotspotPassword)
-                            }
-                            if (serviceStatus.isWifiDirect) {
-                                Text(
-                                    "WPA2 requires at least 8 characters (Android blocks 4-character passwords). X-Share Windows/Android peers auto-join via BLE without typing it.",
-                                    fontSize = 11.sp,
-                                    color = Color(0xFF64748B)
-                                )
-                            }
-                        }
-                        HorizontalDivider(color = Color(0xFFE2E8F0))
-                    }
+                    // Wi-Fi name and password stay hidden in Share Device; X-Share peers exchange
+                    // encrypted credentials automatically over BLE GATT when connecting.
                     val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
                     if (blePermMissing) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1991,7 +2051,6 @@ private fun BrowseAndStreamScreen(
     var host by remember { mutableStateOf("") }
     var portStr by remember { mutableStateOf("8080") }
     var pin by remember { mutableStateOf("") }
-    var manualMode by remember { mutableStateOf(false) }
 
     var connected by remember { mutableStateOf(false) }
     var connectedLabel by remember { mutableStateOf("") }
@@ -2152,8 +2211,8 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    DisposableEffect(connected, manualMode, browseBleGranted) {
-        if (!connected && !manualMode) {
+    DisposableEffect(connected, browseBleGranted) {
+        if (!connected) {
             val stopLan = PhoneStreamClient.startDiscovery(context) { list ->
                 discovered = list
             }
@@ -2296,11 +2355,6 @@ private fun BrowseAndStreamScreen(
                 connectGen += 1L
                 busy = false
                 errorMsg = null
-                true
-            }
-            manualMode -> {
-                errorMsg = null
-                manualMode = false
                 true
             }
             else -> false
@@ -2660,7 +2714,6 @@ private fun BrowseAndStreamScreen(
                 )
             }
 
-            if (!manualMode) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(24.dp),
@@ -2672,6 +2725,7 @@ private fun BrowseAndStreamScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Text("Nearby Device", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         AnimatedContent(
                             targetState = busy,
                             transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
@@ -2698,12 +2752,13 @@ private fun BrowseAndStreamScreen(
                                             Icon(Icons.Rounded.Radar, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
                                         }
                                     }
+                                    val totalFound = discovered.size + blePeers.size
                                     Text(
-                                        if (discovered.isEmpty()) "Scanning for _xshare._tcp.local. devices…"
-                                        else "${discovered.size} nearby device${if (discovered.size == 1) "" else "s"} ready",
+                                        if (totalFound == 0) "Scanning nearby devices…"
+                                        else "$totalFound nearby device${if (totalFound == 1) "" else "s"} ready",
                                         fontSize = 12.sp,
-                                        fontWeight = if (discovered.isEmpty()) FontWeight.Normal else FontWeight.Bold,
-                                        color = if (discovered.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
+                                        fontWeight = if (totalFound == 0) FontWeight.Normal else FontWeight.Bold,
+                                        color = if (totalFound == 0) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
                                     )
                                 }
                             }
@@ -2877,89 +2932,6 @@ private fun BrowseAndStreamScreen(
                 }
 
                 errorMsg?.let { Text(it, color = Color(0xFFDC2626), fontSize = 13.sp) }
-
-                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    TextButton(
-                        onClick = {
-                            errorMsg = null
-                            manualMode = true
-                        }
-                    ) {
-                        Text(
-                            "Connect manually",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF2563EB)
-                        )
-                    }
-                }
-            } else {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(24.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Connect manually", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            TextButton(
-                                onClick = {
-                                    errorMsg = null
-                                    manualMode = false
-                                }
-                            ) {
-                                Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Auto", fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = host,
-                            onValueChange = { host = it },
-                            label = { Text("Device IP Address") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = portStr,
-                            onValueChange = { portStr = it },
-                            label = { Text("Port") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        errorMsg?.let { Text(it, color = Color(0xFFDC2626), fontSize = 13.sp) }
-
-                        Button(
-                            enabled = !busy && host.isNotBlank(),
-                            onClick = {
-                                 val h = host.trim()
-                                 val p = portNum
-                                 val label = connectedLabel.ifBlank { "Remote Device" }
-                                 connectSecureAndLoad(h, p, label, connectedPlatform, "")
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.fillMaxWidth().height(50.dp)
-                        ) {
-                            if (busy) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Text("Connect", fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
         }
     } else {
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {

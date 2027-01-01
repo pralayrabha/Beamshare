@@ -1325,16 +1325,16 @@ private fun WaitingForWindowsScreen(
                         if (state.hotspotPassword.isNotBlank()) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                             DirectCopyRow(
-                                if (state.isWifiDirect) "8-DIGIT WI-FI PASSWORD" else "ANDROID-REQUIRED WI-FI KEY",
+                                if (state.isWifiDirect) "8-DIGIT WI-FI PASSWORD (NUMBERS ONLY)" else "ANDROID-REQUIRED WI-FI KEY",
                                 state.hotspotPassword
                             ) {
                                 copyText(context, "Wi-Fi password", state.hotspotPassword)
                             }
                             Text(
                                 if (state.isWifiDirect) {
-                                    "Note: Wi-Fi Direct / WPA2 requires at least 8 characters — Android blocks 4-character passwords."
+                                    "Wi-Fi Direct uses 8 numbers (0–9) — WPA2/Android blocks passwords shorter than 8 digits."
                                 } else {
-                                    "Note: unrooted Android Local-Only Hotspot enforces a temporary OS-generated Wi-Fi key; apps cannot disable it."
+                                    "Note: unrooted Android Local-Only Hotspot generates its own temporary key (apps cannot force numbers-only on fallback hotspot)."
                                 },
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

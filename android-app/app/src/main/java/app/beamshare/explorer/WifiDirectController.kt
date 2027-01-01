@@ -185,6 +185,7 @@ class WifiDirectController(private val context: Context) {
                 val cfg = WifiP2pConfig.Builder()
                     .setNetworkName(fallbackSsid)
                     .setPassphrase(fallbackPass)
+                    .enablePersistentMode(false)
                     .setGroupOperatingBand(band)
                     .build()
                 mgr.createGroup(ch, cfg, listener)
