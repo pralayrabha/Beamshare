@@ -297,14 +297,16 @@ class MainActivity : ComponentActivity() {
                         saveThemeMode(this, next)
                     },
                     onRequestAllFilesAccess = { openAllFilesAccessSettings() },
-                    onStartServer = { pin, port, rootPath ->
+                    onStartServer = { pin, port, rootPath, forceHotspot ->
                         if (!checkAllFilesAccess()) {
                             openAllFilesAccessSettings()
                             Toast.makeText(this, "Grant All Files Access first", Toast.LENGTH_LONG).show()
                         } else {
-                            val autoHotspot = !HotspotController.isWifiConnected(this) &&
-                                !HotspotController.isHotspotEnabled(this) &&
-                                HotspotController.hasHotspotPermission(this)
+                            val autoHotspot = forceHotspot || (
+                                !HotspotController.isWifiConnected(this) &&
+                                    !HotspotController.isHotspotEnabled(this) &&
+                                    HotspotController.hasHotspotPermission(this)
+                                )
                             val intent = Intent(this, FileServerService::class.java).apply {
                                 action = FileServerService.ACTION_START
                                 putExtra(FileServerService.EXTRA_PIN, pin)
@@ -361,7 +363,7 @@ private fun PhoneStreamRoot(
     themeMode: String,
     onChangeTheme: (String) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
-    onStartServer: (String, Int, String) -> Unit,
+    onStartServer: (String, Int, String, Boolean) -> Unit,
     onStopServer: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1324,7 +1326,7 @@ private fun SharePhoneScreen(
     shareRootPath: String,
     onUpdateShareRoot: (String) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
-    onStartServer: (String, Int, String) -> Unit,
+    onStartServer: (String, Int, String, Boolean) -> Unit,
     onStopServer: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1334,6 +1336,7 @@ private fun SharePhoneScreen(
     val port = 8080
     val running = serviceStatus.running
     val clientConnected = running && serviceStatus.clientConnected
+    val displayIp = if (running && serviceStatus.bindIp.isNotBlank()) serviceStatus.bindIp else localIp
 
     LaunchedEffect(running, clientConnected) {
         if (!clientConnected) {
@@ -1357,10 +1360,30 @@ private fun SharePhoneScreen(
         }
     }
 
-    val doStartServer: () -> Unit = {
+    val doStartServer: (Boolean) -> Unit = { forceHotspot ->
         localIp = NetworkUtils.getLocalIpv4()
         hotspotOn = HotspotController.isHotspotEnabled(context)
-        onStartServer("", port, shareRootPath)
+        onStartServer("", port, shareRootPath, forceHotspot)
+    }
+
+    val hotspotPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        hotspotOn = HotspotController.isHotspotEnabled(context)
+        if (hotspotOn || HotspotController.hasHotspotPermission(context)) {
+            doStartServer(true)
+        } else {
+            showHotspotReminder = true
+        }
+    }
+
+    val startWithAutoHotspot: () -> Unit = {
+        hotspotOn = HotspotController.isHotspotEnabled(context)
+        when {
+            hotspotOn -> doStartServer(false)
+            HotspotController.hasHotspotPermission(context) -> doStartServer(true)
+            else -> hotspotPermLauncher.launch(HotspotController.requiredHotspotPermissions())
+        }
     }
 
     if (showHotspotReminder) {
@@ -1369,7 +1392,16 @@ private fun SharePhoneScreen(
             onOpenSettings = { HotspotController.openHotspotSettings(context) },
             onContinue = {
                 showHotspotReminder = false
-                doStartServer()
+                hotspotOn = HotspotController.isHotspotEnabled(context)
+                if (hotspotOn || HotspotController.hasHotspotPermission(context)) {
+                    doStartServer(!hotspotOn)
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Allow Nearby Wi-Fi / Location permission or turn on Mobile Hotspot first.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         )
     }
@@ -1522,7 +1554,18 @@ private fun SharePhoneScreen(
                                 }
                             }
 
-                    InfoRow("LOCAL ADDRESS", "http://$localIp:$port/") { copyText(context, "Address", "http://$localIp:$port/") }
+                    if (running && serviceStatus.isLocalOnlyHotspot && serviceStatus.hotspotSsid.isNotBlank()) {
+                        InfoRow("AUTO HOTSPOT WI-FI", serviceStatus.hotspotSsid) {
+                            copyText(context, "Wi-Fi Name", serviceStatus.hotspotSsid)
+                        }
+                        if (serviceStatus.hotspotPassword.isNotBlank()) {
+                            InfoRow("ANDROID-REQUIRED KEY", serviceStatus.hotspotPassword) {
+                                copyText(context, "Wi-Fi Key", serviceStatus.hotspotPassword)
+                            }
+                        }
+                        HorizontalDivider(color = Color(0xFFE2E8F0))
+                    }
+                    InfoRow("LOCAL ADDRESS", "http://$displayIp:$port/") { copyText(context, "Address", "http://$displayIp:$port/") }
                     HorizontalDivider(color = Color(0xFFE2E8F0))
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("SHARED FOLDER", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
@@ -1562,9 +1605,9 @@ private fun SharePhoneScreen(
                         onClick = {
                             hotspotOn = HotspotController.isHotspotEnabled(context)
                             if (!hotspotOn && !HotspotController.isWifiConnected(context)) {
-                                showHotspotReminder = true
+                                startWithAutoHotspot()
                             } else {
-                                doStartServer()
+                                doStartServer(false)
                             }
                         },
                         modifier = Modifier.weight(1f).height(52.dp),
@@ -1578,10 +1621,10 @@ private fun SharePhoneScreen(
                         onClick = {
                             hotspotOn = HotspotController.isHotspotEnabled(context)
                             if (!hotspotOn) {
-                                showHotspotReminder = true
+                                startWithAutoHotspot()
                             } else {
                                 Toast.makeText(context, "Mobile Hotspot is ON!", Toast.LENGTH_SHORT).show()
-                                doStartServer()
+                                doStartServer(false)
                             }
                         },
                         modifier = Modifier.height(52.dp),

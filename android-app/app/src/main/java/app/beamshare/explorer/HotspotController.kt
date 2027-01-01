@@ -43,8 +43,14 @@ class HotspotController(private val context: Context) {
         }
 
         fun hasHotspotPermission(context: Context): Boolean {
-            return requiredHotspotPermissions().all { perm ->
-                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) ==
+                    PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                    PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                    PackageManager.PERMISSION_GRANTED
             }
         }
 
@@ -321,7 +327,7 @@ class HotspotController(private val context: Context) {
             if (!existingIp.isNullOrBlank()) {
                 onStarted("", "", existingIp)
             } else {
-                onError("Turn on your phone's Mobile Hotspot directly in Settings (avoids Location permission), then try again.")
+                onError("Android blocked auto-hotspot creation. Grant Location permission (and turn Location ON) or enable Mobile Hotspot in Settings.")
             }
         } catch (e: Throwable) {
             onError("Hotspot error: ${e.message}")

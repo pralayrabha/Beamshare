@@ -25,6 +25,10 @@ data class ServerStatus(
     val pin: String = "",
     val port: Int = 8080,
     val rootPath: String = "",
+    val bindIp: String = "",
+    val hotspotSsid: String = "",
+    val hotspotPassword: String = "",
+    val isLocalOnlyHotspot: Boolean = false,
     val clientConnected: Boolean = false,
     val error: String? = null
 )
@@ -104,13 +108,14 @@ class FileServerService : Service() {
             pin = pin,
             port = port,
             rootPath = rootPath,
+            bindIp = ip,
             clientConnected = false,
             error = null
         )
 
         acquireMulticastLock()
 
-        val launchServer: (String) -> Unit = { bindIp ->
+        val launchServer: (String, Boolean) -> Unit = { bindIp, isLohs ->
             executor.execute {
                 val (ok, err) = try {
                     val started = RustServerBridge.startServer(rootPath, pin, port)
@@ -125,10 +130,16 @@ class FileServerService : Service() {
                     pin = pin,
                     port = port,
                     rootPath = rootPath,
+                    bindIp = bindIp,
+                    hotspotSsid = if (ok && isLohs) hotspotSsid else "",
+                    hotspotPassword = if (ok && isLohs) hotspotPass else "",
+                    isLocalOnlyHotspot = ok && isLohs,
                     clientConnected = false,
                     error = err
                 )
                 if (ok) {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm?.notify(NOTIFICATION_ID, buildNotification(bindIp, port, pin, false))
                     BleTransport.startHostAdvertising(
                         applicationContext,
                         hosting = true,
@@ -155,25 +166,40 @@ class FileServerService : Service() {
 
         if (startHotspot) {
             hotspotController?.startLocalOnlyHotspotFirst(
-                onStarted = { ssid, pass, hsIp, _ ->
-                    hotspotSsid = ssid
-                    hotspotPass = pass
+                onStarted = { ssid, pass, hsIp, isSystemHotspot ->
+                    hotspotSsid = if (isSystemHotspot) "" else ssid
+                    hotspotPass = if (isSystemHotspot) "" else pass
                     hotspotIp = hsIp
-                    launchServer(hsIp)
+                    launchServer(hsIp, !isSystemHotspot)
                 },
-                onError = {
-                    // Continue over active Wi-Fi if hotspot could not be reserved
+                onError = { err ->
                     hotspotSsid = ""
                     hotspotPass = ""
                     hotspotIp = ""
-                    launchServer(ip)
+                    if (HotspotController.isWifiConnected(applicationContext) ||
+                        HotspotController.isHotspotEnabled(applicationContext)
+                    ) {
+                        launchServer(ip, false)
+                    } else {
+                        _status.value = ServerStatus(
+                            running = false,
+                            pin = pin,
+                            port = port,
+                            rootPath = rootPath,
+                            clientConnected = false,
+                            error = err
+                        )
+                        releaseMulticastLock()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                 }
             )
         } else {
             hotspotSsid = ""
             hotspotPass = ""
             hotspotIp = ""
-            launchServer(ip)
+            launchServer(ip, false)
         }
 
         return START_STICKY
@@ -236,7 +262,14 @@ class FileServerService : Service() {
         hotspotSsid = ""
         hotspotPass = ""
         hotspotIp = ""
-        _status.value = current.copy(running = false, clientConnected = false, pin = "")
+        _status.value = current.copy(
+            running = false,
+            clientConnected = false,
+            pin = "",
+            hotspotSsid = "",
+            hotspotPassword = "",
+            isLocalOnlyHotspot = false
+        )
         releaseMulticastLock()
     }
 

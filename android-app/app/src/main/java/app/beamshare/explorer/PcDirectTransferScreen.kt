@@ -878,11 +878,7 @@ private fun ConnectionModeScreen(
         if (HotspotController.isHotspotEnabled(context) || HotspotController.hasHotspotPermission(context)) {
             onStartApproved()
         } else {
-            Toast.makeText(
-                context,
-                "Turn on Mobile Hotspot in Settings to share without Location permission.",
-                Toast.LENGTH_LONG
-            ).show()
+            showHotspotReminder = true
         }
     }
 
@@ -917,11 +913,9 @@ private fun ConnectionModeScreen(
 
     val requestAndStart: () -> Unit = {
         hotspotOn = HotspotController.isHotspotEnabled(context)
-        if (chosenMode == "hotspot" && !hotspotOn) {
-            showHotspotReminder = true
-        } else {
-            launchStartNow()
-        }
+        // Always attempt automatic LocalOnlyHotspot creation first (requesting runtime permission
+        // directly if needed) instead of asking the user to turn on Mobile Hotspot manually.
+        launchStartNow()
     }
 
     if (showHotspotReminder) {
@@ -931,10 +925,14 @@ private fun ConnectionModeScreen(
             onContinue = {
                 showHotspotReminder = false
                 hotspotOn = HotspotController.isHotspotEnabled(context)
-                if (hotspotOn) {
+                if (hotspotOn || HotspotController.hasHotspotPermission(context)) {
                     onStartApproved()
                 } else {
-                    launchStartNow()
+                    Toast.makeText(
+                        context,
+                        "Allow Nearby Wi-Fi / Location permission or turn on Mobile Hotspot first.",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         )
@@ -964,7 +962,17 @@ private fun ConnectionModeScreen(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(err, modifier = Modifier.padding(14.dp), fontSize = 13.sp, color = Color(0xFF991B1B))
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(err, fontSize = 13.sp, color = Color(0xFF991B1B))
+                    if (chosenMode == "hotspot") {
+                        OutlinedButton(
+                            onClick = { HotspotController.openHotspotSettings(context) },
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text("Open Hotspot Settings", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
 
@@ -973,15 +981,11 @@ private fun ConnectionModeScreen(
             icon = Icons.Rounded.WifiTethering,
             accent = Color(0xFF059669),
             title = "Android Hotspot (Offline)",
-            subtitle = "Starts an Android Local-Only Hotspot automatically (or uses your active Mobile Hotspot). Shows Wi-Fi name first, then FTP address after PC joins.",
-            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Will start Local-Only Hotspot (or prompt to enable Mobile Hotspot)",
+            subtitle = "Creates an Android Local-Only Hotspot automatically when you tap Start Sharing below (falls back to your Mobile Hotspot only if blocked).",
+            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Ready to create temporary Wi-Fi automatically",
             onClick = {
                 if (!starting) {
                     onSelectMode("hotspot")
-                    hotspotOn = HotspotController.isHotspotEnabled(context)
-                    if (!hotspotOn && !HotspotController.hasHotspotPermission(context)) {
-                        showHotspotReminder = true
-                    }
                 }
             }
         )
