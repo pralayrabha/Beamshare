@@ -27,14 +27,17 @@ import android.os.Build
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * Android BLE Discovery & Encrypted Credential Exchange adapter.
  *
  * SECURITY:
  * - BLE advertisements contain ONLY public UUID + short non-secret metadata
- *   (device name, platform, hosting flag, public fingerprint prefix).
+ *   (device name in scan response, hosting flag, public fingerprint prefix).
  * - Hotspot passwords and pairing tokens are NEVER placed in unencrypted advertisements.
  * - Credentials are exchanged strictly inside a GATT session using Rust's ephemeral
  *   X25519 + HKDF-SHA256 + ChaCha20-Poly1305 AEAD envelope.
@@ -60,6 +63,8 @@ object BleTransport {
         val networkChoice: String
     )
 
+    private val bleExecutor = Executors.newSingleThreadExecutor()
+    private val preparedWrites = ConcurrentHashMap<String, ByteArrayOutputStream>()
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advCallback: AdvertiseCallback? = null
     private var gattServer: BluetoothGattServer? = null
@@ -69,6 +74,9 @@ object BleTransport {
     private var credentialProvider: (() -> CredentialProvider?)? = null
     @Volatile
     private var lastAckBytes: ByteArray = ByteArray(0)
+    @Volatile
+    var lastAdvertiseError: String? = null
+        private set
 
     fun requiredPermissions(): Array<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -105,16 +113,120 @@ object BleTransport {
     }
 
     @SuppressLint("MissingPermission")
+    private fun processHandshakePayload(
+        device: BluetoothDevice?,
+        requestId: Int,
+        payload: ByteArray,
+        responseNeeded: Boolean
+    ) {
+        // Dispatch off the Bluetooth Binder thread because starting Wi-Fi Direct on demand
+        // can take several seconds; blocking the Binder thread stalls other GATT callbacks.
+        bleExecutor.execute {
+            val initJson = String(payload, Charsets.UTF_8)
+            val creds = try {
+                credentialProvider?.invoke()
+            } catch (_: Throwable) {
+                null
+            }
+            val ackJson = if (creds != null) {
+                try {
+                    RustServerBridge.acceptHandshakeAndSealWifiJson(
+                        initJson,
+                        creds.ssid,
+                        creds.password,
+                        creds.hostIp,
+                        creds.port,
+                        creds.networkChoice
+                    )
+                } catch (_: Throwable) {
+                    ""
+                }
+            } else {
+                ""
+            }
+            lastAckBytes = ackJson.toByteArray(Charsets.UTF_8)
+            if (responseNeeded) {
+                try {
+                    val status = if (ackJson.isNotBlank()) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE
+                    gattServer?.sendResponse(device, requestId, status, 0, null)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun launchAdvertising(
+        adv: BluetoothLeAdvertiser,
+        includeNameInScanResp: Boolean,
+        tagBytes: ByteArray
+    ) {
+        // Primary packet carries ONLY the 128-bit UUID (21 bytes <= 31-byte legacy BLE limit).
+        // Putting device name in the primary packet caused ADVERTISE_FAILED_DATA_TOO_LARGE
+        // on almost every Android phone whose Bluetooth name is longer than 8 characters.
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+        val scanResp = if (includeNameInScanResp) {
+            AdvertiseData.Builder()
+                .setIncludeDeviceName(true)
+                .build()
+        } else {
+            AdvertiseData.Builder()
+                .addServiceData(ParcelUuid(SERVICE_UUID), tagBytes)
+                .build()
+        }
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setConnectable(true)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .build()
+        val cb = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                lastAdvertiseError = null
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                if (includeNameInScanResp && errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE) {
+                    try {
+                        launchAdvertising(adv, includeNameInScanResp = false, tagBytes = tagBytes)
+                    } catch (e: Throwable) {
+                        lastAdvertiseError = "BLE advertise retry failed: ${e.message}"
+                    }
+                    return
+                }
+                lastAdvertiseError = when (errorCode) {
+                    ADVERTISE_FAILED_DATA_TOO_LARGE -> "BLE packet too large."
+                    ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "Too many BLE advertisers active."
+                    ADVERTISE_FAILED_ALREADY_STARTED -> null
+                    ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "This phone does not support BLE advertising."
+                    else -> "BLE advertising failed (code $errorCode)."
+                }
+            }
+        }
+        advCallback = cb
+        advertiser = adv
+        adv.startAdvertising(settings, data, scanResp, cb)
+    }
+
+    @SuppressLint("MissingPermission")
     fun startHostAdvertising(
         context: Context,
         hosting: Boolean,
         hotspotCapable: Boolean,
         provider: () -> CredentialProvider?
     ): Boolean {
-        if (!hasPermissions(context)) return false
+        if (!hasPermissions(context)) {
+            lastAdvertiseError = "Bluetooth permissions not granted."
+            return false
+        }
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return false
         val adapter: BluetoothAdapter = mgr.adapter ?: return false
-        if (!adapter.isEnabled) return false
+        if (!adapter.isEnabled) {
+            lastAdvertiseError = "Bluetooth is turned OFF."
+            return false
+        }
 
         if (isAdvertising()) {
             credentialProvider = provider
@@ -122,6 +234,7 @@ object BleTransport {
         }
         stopHostAdvertising()
         credentialProvider = provider
+        lastAdvertiseError = null
 
         return try {
             val server = mgr.openGattServer(context.applicationContext, object : BluetoothGattServerCallback() {
@@ -134,32 +247,35 @@ object BleTransport {
                     offset: Int,
                     value: ByteArray?
                 ) {
-                    if (characteristic?.uuid == CHAR_HANDSHAKE_UUID && value != null && value.isNotEmpty()) {
-                        val initJson = String(value, Charsets.UTF_8)
-                        val creds = credentialProvider?.invoke()
-                        val ackJson = if (creds != null) {
-                            try {
-                                RustServerBridge.acceptHandshakeAndSealWifiJson(
-                                    initJson,
-                                    creds.ssid,
-                                    creds.password,
-                                    creds.hostIp,
-                                    creds.port,
-                                    creds.networkChoice
-                                )
-                            } catch (_: Throwable) {
-                                ""
+                    if (characteristic?.uuid == CHAR_HANDSHAKE_UUID && value != null) {
+                        if (preparedWrite) {
+                            val key = device?.address ?: "peer"
+                            val buf = preparedWrites.getOrPut(key) { ByteArrayOutputStream() }
+                            if (offset == 0) buf.reset()
+                            buf.write(value)
+                            if (responseNeeded) {
+                                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                             }
-                        } else {
-                            ""
+                            return
                         }
-                        lastAckBytes = ackJson.toByteArray(Charsets.UTF_8)
-                        if (responseNeeded) {
-                            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                        if (value.isNotEmpty()) {
+                            processHandshakePayload(device, requestId, value, responseNeeded)
+                            return
                         }
-                    } else if (responseNeeded) {
+                    }
+                    if (responseNeeded) {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                     }
+                }
+
+                override fun onExecuteWrite(device: BluetoothDevice?, requestId: Int, execute: Boolean) {
+                    val key = device?.address ?: "peer"
+                    val buf = preparedWrites.remove(key)
+                    if (!execute || buf == null || buf.size() == 0) {
+                        gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                        return
+                    }
+                    processHandshakePayload(device, requestId, buf.toByteArray(), responseNeeded = true)
                 }
 
                 override fun onCharacteristicReadRequest(
@@ -194,7 +310,11 @@ object BleTransport {
             server.addService(svc)
             gattServer = server
 
-            val adv = adapter.bluetoothLeAdvertiser ?: return false
+            val adv = adapter.bluetoothLeAdvertiser ?: run {
+                lastAdvertiseError = "This phone does not support BLE advertising."
+                stopHostAdvertising()
+                return false
+            }
             // Strictly non-secret metadata only — NO Wi-Fi password or pairing token in advertisements!
             val safeMeta = try {
                 RustServerBridge.createBleAdvertisementJson(hosting, hotspotCapable)
@@ -206,24 +326,10 @@ object BleTransport {
             } catch (_: Throwable) {
                 "xshare".toByteArray(Charsets.UTF_8)
             }
-            val data = AdvertiseData.Builder()
-                .setIncludeDeviceName(true)
-                .addServiceUuid(ParcelUuid(SERVICE_UUID))
-                .build()
-            val scanResp = AdvertiseData.Builder()
-                .addServiceData(ParcelUuid(SERVICE_UUID), tagBytes)
-                .build()
-            val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                .setConnectable(true)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-                .build()
-            val cb = object : AdvertiseCallback() {}
-            advCallback = cb
-            advertiser = adv
-            adv.startAdvertising(settings, data, scanResp, cb)
+            launchAdvertising(adv, includeNameInScanResp = true, tagBytes = tagBytes)
             true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            lastAdvertiseError = "BLE start failed: ${e.message}"
             stopHostAdvertising()
             false
         }
@@ -233,6 +339,7 @@ object BleTransport {
     fun stopHostAdvertising() {
         credentialProvider = null
         lastAckBytes = ByteArray(0)
+        preparedWrites.clear()
         try {
             advCallback?.let { advertiser?.stopAdvertising(it) }
         } catch (_: Throwable) {
@@ -335,7 +442,33 @@ object BleTransport {
             onError("Could not create ephemeral X25519 handshake.")
             return
         }
-        device.connectGatt(context.applicationContext, false, object : BluetoothGattCallback() {
+        val gattCallback = object : BluetoothGattCallback() {
+            private fun handleCredentialRead(gatt: BluetoothGatt, rawBytes: ByteArray, status: Int) {
+                val raw = String(rawBytes, Charsets.UTF_8)
+                try {
+                    gatt.close()
+                } catch (_: Throwable) {
+                }
+                if (status != BluetoothGatt.GATT_SUCCESS || raw.isBlank()) {
+                    onError("Could not read encrypted session credentials over BLE.")
+                    return
+                }
+                val decrypted = try {
+                    RustServerBridge.openHandshakeAckAndCredentialsJson(raw)
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (decrypted.isBlank()) {
+                    onError("Failed to authenticate/decrypt BLE credentials.")
+                    return
+                }
+                try {
+                    onCredentials(JSONObject(decrypted))
+                } catch (e: Throwable) {
+                    onError("Invalid credentials payload: ${e.message}")
+                }
+            }
+
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     if (!gatt.requestMtu(512)) {
@@ -359,8 +492,15 @@ object BleTransport {
                     onError("Peer does not expose X-Share BLE handshake service.")
                     return
                 }
-                hs.value = initJson.toByteArray(Charsets.UTF_8)
-                gatt.writeCharacteristic(hs)
+                val bytes = initJson.toByteArray(Charsets.UTF_8)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeCharacteristic(hs, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                } else {
+                    @Suppress("DEPRECATION")
+                    hs.value = bytes
+                    @Suppress("DEPRECATION")
+                    gatt.writeCharacteristic(hs)
+                }
             }
 
             override fun onCharacteristicWrite(
@@ -380,29 +520,26 @@ object BleTransport {
             override fun onCharacteristicRead(
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
                 status: Int
             ) {
-                val raw = characteristic.value?.let { String(it, Charsets.UTF_8) }.orEmpty()
-                gatt.close()
-                if (status != BluetoothGatt.GATT_SUCCESS || raw.isBlank()) {
-                    onError("Could not read encrypted session credentials over BLE.")
-                    return
-                }
-                val decrypted = try {
-                    RustServerBridge.openHandshakeAckAndCredentialsJson(raw)
-                } catch (e: Throwable) {
-                    ""
-                }
-                if (decrypted.isBlank()) {
-                    onError("Failed to authenticate/decrypt BLE credentials.")
-                    return
-                }
-                try {
-                    onCredentials(JSONObject(decrypted))
-                } catch (e: Throwable) {
-                    onError("Invalid credentials payload: ${e.message}")
-                }
+                handleCredentialRead(gatt, value, status)
             }
-        })
+
+            @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int
+            ) {
+                @Suppress("DEPRECATION")
+                handleCredentialRead(gatt, characteristic.value ?: ByteArray(0), status)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            device.connectGatt(context.applicationContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            device.connectGatt(context.applicationContext, false, gattCallback)
+        }
     }
 }

@@ -1673,6 +1673,14 @@ private fun SharePhoneScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Enable Bluetooth Discovery", fontSize = 12.sp)
                         }
+                    } else {
+                        BleTransport.lastAdvertiseError?.let { bleErr ->
+                            Text(
+                                "BLE discovery: $bleErr",
+                                fontSize = 11.sp,
+                                color = Color(0xFFB45309)
+                            )
+                        }
                     }
                     InfoRow("LOCAL ADDRESS", "http://$displayIp:$port/") { copyText(context, "Address", "http://$displayIp:$port/") }
                     HorizontalDivider(color = Color(0xFFE2E8F0))

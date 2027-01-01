@@ -161,10 +161,15 @@ class WifiDirectController(private val context: Context) {
                     return
                 }
                 active = false
+                val locHint = if (!HotspotController.isLocationEnabled(context)) {
+                    " Turn ON Location (GPS) and retry."
+                } else {
+                    ""
+                }
                 val msg = when (reason) {
                     WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct is not supported on this device."
                     WifiP2pManager.BUSY -> "Wi-Fi Direct is busy — turn off any active hotspot/cast and try again."
-                    else -> "Wi-Fi Direct group creation failed (code $reason)."
+                    else -> "Wi-Fi Direct group creation failed (code $reason).$locHint"
                 }
                 onError(msg)
             }

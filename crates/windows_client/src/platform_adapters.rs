@@ -398,7 +398,7 @@ mod windows_impl {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "try { [Windows.Devices.Bluetooth.BluetoothAdapter,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null; $a = [Windows.Devices.Bluetooth.BluetoothAdapter]::GetDefaultAsync().GetAwaiter().GetResult(); if ($a -and $a.IsLowEnergySupported) { 'OK' } } catch {}",
+                "try { Add-Type -AssemblyName System.Runtime.WindowsRuntime; $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; [Windows.Devices.Bluetooth.BluetoothAdapter,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null; $op = [Windows.Devices.Bluetooth.BluetoothAdapter]::GetDefaultAsync(); $t = $asTask.MakeGenericMethod([Windows.Devices.Bluetooth.BluetoothAdapter]).Invoke($null, @($op)); if ($t.Wait(5000) -and $t.Result -and $t.Result.IsLowEnergySupported) { 'OK' } } catch {}",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -421,7 +421,9 @@ mod windows_impl {
             r#"
 $ErrorActionPreference='SilentlyContinue'
 [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher,Windows.Devices.Bluetooth.Advertisement,ContentType=WindowsRuntime] > $null
+[Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode,Windows.Devices.Bluetooth.Advertisement,ContentType=WindowsRuntime] > $null
 $w = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher]::new()
+$w.ScanningMode = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode]::Active
 $uuid = [guid]'7f8b0001-5832-4a9c-b2e4-9d1a00000001'
 $found = @{{}}
 $w.add_Received({{
@@ -543,16 +545,19 @@ try {{
             .output()
             .map_err(|e| format!("Failed launching Windows BLE helper: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if !out.status.success() || text.starts_with("ERROR:") || text.is_empty() {
             let err_msg = text
                 .strip_prefix("ERROR:")
                 .unwrap_or(&text)
                 .trim()
                 .to_string();
-            return Err(if err_msg.is_empty() {
-                "BLE GATT handshake failed (ensure Bluetooth is ON and peer is nearby).".into()
-            } else {
+            return Err(if !err_msg.is_empty() {
                 err_msg
+            } else if !stderr.is_empty() {
+                stderr
+            } else {
+                "BLE GATT handshake failed (ensure Bluetooth is ON and peer is nearby).".into()
             });
         }
         Ok(text)
