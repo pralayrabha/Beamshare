@@ -393,18 +393,7 @@ mod windows_impl {
                 wifi_direct = true;
             }
         }
-        let ble_check = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "try { Add-Type -AssemblyName System.Runtime.WindowsRuntime; $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; [Windows.Devices.Bluetooth.BluetoothAdapter,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null; $op = [Windows.Devices.Bluetooth.BluetoothAdapter]::GetDefaultAsync(); $t = $asTask.MakeGenericMethod([Windows.Devices.Bluetooth.BluetoothAdapter]).Invoke($null, @($op)); if ($t.Wait(5000) -and $t.Result -and $t.Result.IsLowEnergySupported) { 'OK' } } catch {}",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("OK"))
-            .unwrap_or(false);
+        let ble_check = check_ble_supported();
 
         PlatformWirelessCaps {
             platform: "windows",
@@ -415,152 +404,235 @@ mod windows_impl {
         }
     }
 
+    const XSHARE_SERVICE_GUID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x7f8b0001_5832_4a9c_b2e4_9d1a00000001);
+    const XSHARE_CHAR_HANDSHAKE_GUID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x7f8b0002_5832_4a9c_b2e4_9d1a00000001);
+    const XSHARE_CHAR_CREDENTIAL_GUID: windows::core::GUID =
+        windows::core::GUID::from_u128(0x7f8b0003_5832_4a9c_b2e4_9d1a00000001);
+
+    fn init_winrt_mta() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
+    fn check_ble_supported() -> bool {
+        use windows::Devices::Bluetooth::BluetoothAdapter;
+        init_winrt_mta();
+        let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
+            return false;
+        };
+        let Ok(adapter) = op.get() else {
+            return false;
+        };
+        adapter.IsLowEnergySupported().unwrap_or(false)
+    }
+
     pub fn scan_ble(timeout_secs: u64) -> Vec<BleDiscoveredPeer> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use windows::Devices::Bluetooth::Advertisement::{
+            BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+            BluetoothLEScanningMode,
+        };
+        use windows::Foundation::TypedEventHandler;
+
+        init_winrt_mta();
         let secs = timeout_secs.clamp(2, 10);
-        let script = format!(
-            r#"
-$ErrorActionPreference='SilentlyContinue'
-[Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher,Windows.Devices.Bluetooth.Advertisement,ContentType=WindowsRuntime] > $null
-[Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode,Windows.Devices.Bluetooth.Advertisement,ContentType=WindowsRuntime] > $null
-$w = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher]::new()
-$w.ScanningMode = [Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode]::Active
-$uuid = [guid]'7f8b0001-5832-4a9c-b2e4-9d1a00000001'
-$found = @{{}}
-$w.add_Received({{
-  param($s,$e)
-  if ($e.Advertisement.ServiceUuids -contains $uuid) {{
-    $n = $e.Advertisement.LocalName
-    if ([string]::IsNullOrWhiteSpace($n)) {{ $n = 'X-Share BLE Device' }}
-    $found[$e.BluetoothAddress.ToString()] = "$n|$($e.BluetoothAddress)|$($e.RawSignalStrengthInDBm)"
-  }}
-}})
-$w.Start()
-Start-Sleep -Seconds {secs}
-$w.Stop()
-$found.Values | ForEach-Object {{ Write-Output $_ }}
-"#
-        );
-        let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
+        let Ok(watcher) = BluetoothLEAdvertisementWatcher::new() else {
             return Vec::new();
         };
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.trim().split('|');
-                let name = parts.next()?.to_string();
-                let address = parts.next()?.to_string();
-                let rssi = parts.next()?.parse::<i32>().unwrap_or(-70);
-                Some(BleDiscoveredPeer {
-                    name,
-                    address,
-                    rssi,
-                })
+        // Active scanning requests ScanResponse packets where Android places its Bluetooth name.
+        let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
+
+        let matched: Arc<Mutex<HashMap<u64, i32>>> = Arc::new(Mutex::new(HashMap::new()));
+        let names: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let matched_cb = Arc::clone(&matched);
+        let names_cb = Arc::clone(&names);
+
+        let handler = TypedEventHandler::<
+            BluetoothLEAdvertisementWatcher,
+            BluetoothLEAdvertisementReceivedEventArgs,
+        >::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let Ok(addr) = args.BluetoothAddress() else {
+                return Ok(());
+            };
+            let rssi = args.RawSignalStrengthInDBm().unwrap_or(-70) as i32;
+            let Ok(adv) = args.Advertisement() else {
+                return Ok(());
+            };
+            if let Ok(local_name) = adv.LocalName() {
+                let s = local_name.to_string_lossy();
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(mut map) = names_cb.lock() {
+                        map.insert(addr, trimmed.to_string());
+                    }
+                }
+            }
+            // Do NOT filter strictly at OS level because ScanResponse packets omit ServiceUuids.
+            if let Ok(uuids) = adv.ServiceUuids() {
+                if let Ok(count) = uuids.Size() {
+                    for i in 0..count {
+                        if let Ok(u) = uuids.GetAt(i) {
+                            if u == XSHARE_SERVICE_GUID {
+                                if let Ok(mut map) = matched_cb.lock() {
+                                    map.insert(addr, rssi);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let Ok(token) = watcher.Received(&handler) else {
+            return Vec::new();
+        };
+        if watcher.Start().is_err() {
+            let _ = watcher.RemoveReceived(token);
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+        let _ = watcher.Stop();
+        let _ = watcher.RemoveReceived(token);
+
+        let names_snap = names.lock().map(|m| m.clone()).unwrap_or_default();
+        let matched_snap = matched.lock().map(|m| m.clone()).unwrap_or_default();
+        matched_snap
+            .into_iter()
+            .map(|(addr, rssi)| BleDiscoveredPeer {
+                name: names_snap
+                    .get(&addr)
+                    .cloned()
+                    .unwrap_or_else(|| "X-Share BLE Device".to_string()),
+                address: addr.to_string(),
+                rssi,
             })
             .collect()
     }
 
     pub fn ble_exchange_credentials(ble_address: &str, init_json: &str) -> Result<String, String> {
+        use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
+        use windows::Devices::Bluetooth::GenericAttributeProfile::{
+            GattCommunicationStatus, GattWriteOption,
+        };
+        use windows::Storage::Streams::{DataReader, DataWriter};
+
+        init_winrt_mta();
         let addr_clean: String = ble_address.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-        if addr_clean.is_empty() {
-            return Err("Invalid BLE device address.".into());
-        }
-        let init_b64 = b64_encode(init_json.as_bytes());
-        let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-try {{
-  Add-Type -AssemblyName System.Runtime.WindowsRuntime
-  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-  }})[0]
-  function Await-Op($op, $resultType) {{
-    $t = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
-    if (-not $t.Wait(20000)) {{ throw 'BLE operation timed out' }}
-    return $t.Result
-  }}
+        let addr: u64 = addr_clean
+            .parse()
+            .map_err(|_| "Invalid BLE device address.".to_string())?;
 
-  [Windows.Devices.Bluetooth.BluetoothLEDevice,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattReadResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteResult,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteOption,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Devices.Bluetooth.BluetoothCacheMode,Windows.Devices.Bluetooth,ContentType=WindowsRuntime] > $null
-  [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime] > $null
-  [Windows.Storage.Streams.DataReader,Windows.Storage.Streams,ContentType=WindowsRuntime] > $null
+        let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
+            .map_err(|e| format!("BLE device lookup failed: {e}"))?
+            .get()
+            .map_err(|e| format!("Could not open BLE device: {e}"))?;
 
-  $dev = Await-Op ([Windows.Devices.Bluetooth.BluetoothLEDevice]::FromBluetoothAddressAsync([uint64]{addr_clean})) ([Windows.Devices.Bluetooth.BluetoothLEDevice])
-  if (-not $dev) {{ throw 'Could not connect to BLE device' }}
-  try {{
-    $svcUuid = [guid]'7f8b0001-5832-4a9c-b2e4-9d1a00000001'
-    $hsUuid = [guid]'7f8b0002-5832-4a9c-b2e4-9d1a00000001'
-    $credUuid = [guid]'7f8b0003-5832-4a9c-b2e4-9d1a00000001'
+        let result = (|| -> Result<String, String> {
+            let svcs_res = dev
+                .GetGattServicesForUuidWithCacheModeAsync(
+                    XSHARE_SERVICE_GUID,
+                    BluetoothCacheMode::Uncached,
+                )
+                .map_err(|e| format!("BLE service discovery start failed: {e}"))?
+                .get()
+                .map_err(|e| format!("BLE service discovery failed: {e}"))?;
+            if svcs_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
+                return Err(format!(
+                    "BLE service unreachable (status {:?}). Ensure Bluetooth is ON and peer is nearby.",
+                    svcs_res.Status().ok()
+                ));
+            }
+            let svcs = svcs_res.Services().map_err(|e| e.to_string())?;
+            if svcs.Size().map_err(|e| e.to_string())? < 1 {
+                return Err("X-Share BLE GATT service not found on peer.".into());
+            }
+            let svc = svcs.GetAt(0).map_err(|e| e.to_string())?;
 
-    $svcsRes = Await-Op ($dev.GetGattServicesForUuidAsync($svcUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattDeviceServicesResult])
-    if ($svcsRes.Services.Count -lt 1) {{ throw 'X-Share BLE GATT service not found on peer' }}
-    $svc = $svcsRes.Services[0]
+            let gatt_res = (|| -> Result<String, String> {
+                let hs_res = svc
+                    .GetCharacteristicsForUuidWithCacheModeAsync(
+                        XSHARE_CHAR_HANDSHAKE_GUID,
+                        BluetoothCacheMode::Uncached,
+                    )
+                    .map_err(|e| format!("BLE handshake characteristic lookup failed: {e}"))?
+                    .get()
+                    .map_err(|e| format!("BLE handshake characteristic failed: {e}"))?;
+                let hs_chars = hs_res.Characteristics().map_err(|e| e.to_string())?;
+                if hs_chars.Size().map_err(|e| e.to_string())? < 1 {
+                    return Err("BLE handshake characteristic missing.".into());
+                }
+                let hs_char = hs_chars.GetAt(0).map_err(|e| e.to_string())?;
 
-    $hsRes = Await-Op ($svc.GetCharacteristicsForUuidAsync($hsUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
-    if ($hsRes.Characteristics.Count -lt 1) {{ throw 'BLE handshake characteristic missing' }}
-    $hsChar = $hsRes.Characteristics[0]
+                let writer = DataWriter::new().map_err(|e| e.to_string())?;
+                writer
+                    .WriteBytes(init_json.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                let buf = writer.DetachBuffer().map_err(|e| e.to_string())?;
+                let w_status = hs_char
+                    .WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithResponse)
+                    .map_err(|e| format!("BLE handshake write start failed: {e}"))?
+                    .get()
+                    .map_err(|e| format!("BLE handshake write failed: {e}"))?;
+                if w_status != GattCommunicationStatus::Success {
+                    return Err(format!("BLE handshake write rejected (status {:?}).", w_status));
+                }
 
-    $bytes = [Convert]::FromBase64String('{init_b64}')
-    $writer = [Windows.Storage.Streams.DataWriter]::new()
-    $writer.WriteBytes($bytes)
-    $buf = $writer.DetachBuffer()
-    $wRes = Await-Op ($hsChar.WriteValueWithResultAsync($buf, [Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteOption]::WriteWithResponse)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattWriteResult])
-    if ($wRes.Status -ne [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus]::Success) {{
-      throw "BLE handshake write failed ($($wRes.Status))"
-    }}
+                let cred_res = svc
+                    .GetCharacteristicsForUuidWithCacheModeAsync(
+                        XSHARE_CHAR_CREDENTIAL_GUID,
+                        BluetoothCacheMode::Uncached,
+                    )
+                    .map_err(|e| format!("BLE credential characteristic lookup failed: {e}"))?
+                    .get()
+                    .map_err(|e| format!("BLE credential characteristic failed: {e}"))?;
+                let cred_chars = cred_res.Characteristics().map_err(|e| e.to_string())?;
+                if cred_chars.Size().map_err(|e| e.to_string())? < 1 {
+                    return Err("BLE credential characteristic missing.".into());
+                }
+                let cred_char = cred_chars.GetAt(0).map_err(|e| e.to_string())?;
 
-    $credRes = Await-Op ($svc.GetCharacteristicsForUuidAsync($credUuid, [Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattCharacteristicsResult])
-    if ($credRes.Characteristics.Count -lt 1) {{ throw 'BLE credential characteristic missing' }}
-    $credChar = $credRes.Characteristics[0]
+                let r_res = cred_char
+                    .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+                    .map_err(|e| format!("BLE credential read start failed: {e}"))?
+                    .get()
+                    .map_err(|e| format!("BLE credential read failed: {e}"))?;
+                if r_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
+                    return Err(format!(
+                        "BLE credential read rejected (status {:?}).",
+                        r_res.Status().ok()
+                    ));
+                }
+                let r_buf = r_res.Value().map_err(|e| e.to_string())?;
+                let reader = DataReader::FromBuffer(&r_buf).map_err(|e| e.to_string())?;
+                let len = reader.UnconsumedBufferLength().map_err(|e| e.to_string())? as usize;
+                let mut out_bytes = vec![0u8; len];
+                reader
+                    .ReadBytes(&mut out_bytes)
+                    .map_err(|e| e.to_string())?;
+                let ack = String::from_utf8_lossy(&out_bytes).trim().to_string();
+                if ack.is_empty() {
+                    return Err("Peer returned empty BLE credential response.".into());
+                }
+                Ok(ack)
+            })();
 
-    $rRes = Await-Op ($credChar.ReadValueAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.GenericAttributeProfile.GattReadResult])
-    if ($rRes.Status -ne [Windows.Devices.Bluetooth.GenericAttributeProfile.GattCommunicationStatus]::Success) {{
-      throw "BLE credential read failed ($($rRes.Status))"
-    }}
-    $reader = [Windows.Storage.Streams.DataReader]::FromBuffer($rRes.Value)
-    $outBytes = New-Object byte[] $reader.UnconsumedBufferLength
-    $reader.ReadBytes($outBytes)
-    $ack = [System.Text.Encoding]::UTF8.GetString($outBytes)
-    Write-Output $ack
-  }} finally {{
-    $dev.Dispose()
-  }}
-}} catch {{
-  Write-Output ("ERROR:" + $_.Exception.Message)
-  exit 1
-}}
-"#
-        );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed launching Windows BLE helper: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if !out.status.success() || text.starts_with("ERROR:") || text.is_empty() {
-            let err_msg = text
-                .strip_prefix("ERROR:")
-                .unwrap_or(&text)
-                .trim()
-                .to_string();
-            return Err(if !err_msg.is_empty() {
-                err_msg
-            } else if !stderr.is_empty() {
-                stderr
-            } else {
-                "BLE GATT handshake failed (ensure Bluetooth is ON and peer is nearby).".into()
-            });
-        }
-        Ok(text)
+            let _ = svc.Close();
+            gatt_res
+        })();
+
+        let _ = dev.Close();
+        result
     }
 }
 

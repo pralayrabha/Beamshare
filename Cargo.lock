@@ -5153,6 +5153,7 @@ dependencies = [
  "shared",
  "tokio",
  "tokio-util",
+ "windows",
 ]
 
 [[package]]

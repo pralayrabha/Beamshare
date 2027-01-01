@@ -2927,16 +2927,26 @@ impl XShareApp {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("Nearby Devices (Auto-Discovery)").size(16.0).strong());
                         ui.label(
-                            RichText::new(if phones.is_empty() {
-                                "Scanning for devices running X-Share or Beamshare File Access…".to_string()
-                            } else {
+                            RichText::new(if !phones.is_empty() {
                                 format!(
                                     "{} device{} found nearby — click a device on the radar or list.",
                                     phones.len(),
                                     if phones.len() == 1 { "" } else { "s" }
                                 )
+                            } else if !self.ble_peers.is_empty() {
+                                format!(
+                                    "{} nearby BLE device{} found — click below to auto-connect Wi-Fi Direct.",
+                                    self.ble_peers.len(),
+                                    if self.ble_peers.len() == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Scanning for devices running X-Share or Beamshare File Access…".to_string()
                             })
-                            .color(if phones.is_empty() { muted } else { Color32::from_rgb(16, 185, 129) }),
+                            .color(if phones.is_empty() && self.ble_peers.is_empty() {
+                                muted
+                            } else {
+                                Color32::from_rgb(16, 185, 129)
+                            }),
                         );
                     });
                     ui.add_space(4.0);
