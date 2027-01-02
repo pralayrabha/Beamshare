@@ -168,6 +168,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 fn device_icon_emoji(platform: &str) -> &'static str {
     let p = platform.to_lowercase();
     if p.contains("windows") || p.contains("linux") || p.contains("mac") {
@@ -653,6 +654,145 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, pulse: bool) {
         );
     }
     painter.circle_filled(center, 4.0, color);
+}
+
+/// Paints a green status dot that blinks smoothly once every 3 seconds when connected.
+fn paint_blink_dot_3s(ui: &mut egui::Ui, color: Color32, tooltip: &str) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    let t = ui.input(|i| i.time) as f32;
+    let cycle = t.rem_euclid(3.0);
+    // Blink bright with an expanding glow ring during the first 0.7s of every 3s cycle.
+    if cycle < 0.7 {
+        let p = cycle / 0.7;
+        let ring_r = 4.5 + p * 6.0;
+        let alpha = ((1.0 - p) * 180.0).clamp(0.0, 180.0) as u8;
+        painter.circle_filled(
+            center,
+            ring_r,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+        );
+        painter.circle_filled(center, 4.8, color);
+    } else {
+        painter.circle_filled(
+            center,
+            4.2,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 105),
+        );
+    }
+    resp.on_hover_text(tooltip);
+}
+
+fn rail_icon_button(
+    ui: &mut egui::Ui,
+    active: bool,
+    enabled: bool,
+    dark: bool,
+    tooltip: &str,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> egui::Response {
+    let size = Vec2::new(42.0, 34.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && resp.hovered();
+    let accent = Color32::from_rgb(37, 99, 235);
+    let bg = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 68 } else { 32 })
+    } else if hovered {
+        if dark {
+            Color32::from_rgb(51, 65, 85)
+        } else {
+            Color32::from_rgb(226, 232, 240)
+        }
+    } else if dark {
+        Color32::from_rgb(30, 41, 59)
+    } else {
+        Color32::from_rgb(241, 245, 249)
+    };
+    let border = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 140)
+    } else if active {
+        accent
+    } else if dark {
+        Color32::from_rgb(226, 232, 240)
+    } else {
+        Color32::from_rgb(51, 65, 85)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(10), bg);
+    if border != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(10),
+            Stroke::new(1.2_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    draw_icon(painter, rect.center(), fg);
+    resp.on_hover_text(tooltip)
+}
+
+fn paint_grid_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let s = 5.2;
+    let g = 1.6;
+    for (dx, dy) in [(-g - s, -g - s), (g, -g - s), (-g - s, g), (g, g)] {
+        let r = egui::Rect::from_min_size(egui::pos2(c.x + dx, c.y + dy), Vec2::new(s, s));
+        painter.rect_stroke(r, egui::CornerRadius::same(1), Stroke::new(1.5_f32, color), egui::StrokeKind::Inside);
+    }
+}
+
+fn paint_list_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    for dy in [-4.8_f32, 0.0, 4.8] {
+        painter.circle_filled(egui::pos2(c.x - 6.0, c.y + dy), 1.3, color);
+        painter.line_segment(
+            [egui::pos2(c.x - 2.5, c.y + dy), egui::pos2(c.x + 7.2, c.y + dy)],
+            Stroke::new(1.8_f32, color),
+        );
+    }
+}
+
+fn paint_upload_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.8_f32, color);
+    // Upward shaft + arrowhead
+    painter.line_segment([egui::pos2(c.x, c.y + 2.5), egui::pos2(c.x, c.y - 6.2)], st);
+    painter.line_segment([egui::pos2(c.x - 4.0, c.y - 2.2), egui::pos2(c.x, c.y - 6.2)], st);
+    painter.line_segment([egui::pos2(c.x + 4.0, c.y - 2.2), egui::pos2(c.x, c.y - 6.2)], st);
+    // Bottom tray
+    painter.line_segment([egui::pos2(c.x - 6.8, c.y + 3.0), egui::pos2(c.x - 6.8, c.y + 6.4)], st);
+    painter.line_segment([egui::pos2(c.x - 6.8, c.y + 6.4), egui::pos2(c.x + 6.8, c.y + 6.4)], st);
+    painter.line_segment([egui::pos2(c.x + 6.8, c.y + 6.4), egui::pos2(c.x + 6.8, c.y + 3.0)], st);
+}
+
+fn paint_refresh_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.8_f32, color);
+    let r = 6.2;
+    let steps = 18;
+    let start_ang = -0.35_f32;
+    let sweep = 4.9_f32;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start_ang + sweep * (i as f32 / steps as f32);
+            egui::pos2(c.x + a.cos() * r, c.y + a.sin() * r)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, st));
+    // Arrowhead at end of arc
+    let end_ang = start_ang + sweep;
+    let tip = egui::pos2(c.x + end_ang.cos() * r, c.y + end_ang.sin() * r);
+    let dir = Vec2::new(-end_ang.sin(), end_ang.cos());
+    let perp = Vec2::new(-dir.y, dir.x);
+    painter.line_segment([tip, tip - dir * 3.8 + perp * 2.8], st);
+    painter.line_segment([tip, tip - dir * 3.6 - perp * 2.6], st);
 }
 
 const XSHARE_ICON_PNG: &[u8] = include_bytes!("../assets/xshare_icon_256.png");
@@ -1357,6 +1497,8 @@ struct XShareApp {
     show_tips: bool,
     error_banner: Option<String>,
     status_note: Option<String>,
+    status_note_last: Option<String>,
+    status_note_set_at: Option<std::time::Instant>,
 
     // Context / action modals
     action_entry: Option<FileEntry>,
@@ -1455,6 +1597,8 @@ impl XShareApp {
             show_tips: false,
             error_banner: None,
             status_note: None,
+            status_note_last: None,
+            status_note_set_at: None,
             action_entry: None,
             pending_delete: None,
             move_system_choice: None,
@@ -1640,6 +1784,12 @@ impl XShareApp {
         }
     }
 
+    fn is_explorer_connected(&self) -> bool {
+        self.view == ActiveView::Browse
+            && self.client.is_some()
+            && ((!self.connected_name.is_empty() && !self.entries.is_empty()) || !self.busy)
+    }
+
     fn force_disconnected(&mut self, reason: &str) {
         self.cancel_active_transfer();
         self.client = None;
@@ -1657,6 +1807,9 @@ impl XShareApp {
         self.move_system_choice = None;
         self.folder_picker = None;
         self.local_picker = None;
+        self.image_viewer = None;
+        self.show_tips = false;
+        self.view = ActiveView::Browse;
         self.busy = false;
         self.error_banner = Some(reason.to_string());
     }
@@ -2208,6 +2361,8 @@ impl XShareApp {
         self.folder_picker = None;
         self.local_picker = None;
         self.image_viewer = None;
+        self.show_tips = false;
+        self.view = ActiveView::Browse;
         self.error_banner = None;
         self.status_note = Some("Disconnected.".to_string());
     }
@@ -3525,60 +3680,151 @@ impl XShareApp {
             self.start_upload_paths(dropped);
         }
 
-        // Connected header — NO address or PIN shown!
-        let dev_icon = device_icon_emoji(&self.connected_platform);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{dev_icon}  {}", self.connected_name)).strong().size(16.0));
-            ui.add_space(4.0);
-            paint_status_dot(ui, Color32::from_rgb(16, 185, 129), true);
-            ui.label(RichText::new("Connected").color(Color32::from_rgb(16, 185, 129)).strong());
-            if let Some(ref c) = self.client {
-                let badge = c.security_badge();
-                let sec_col = if c.is_tls() {
-                    Color32::from_rgb(5, 150, 105)
-                } else {
-                    Color32::from_rgb(202, 138, 4)
-                };
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("•  {badge}")).small().color(sec_col));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Disconnect").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(225, 29, 72))
-                            .stroke(Stroke::NONE)
-                            .corner_radius(egui::CornerRadius::same(99)),
-                    )
-                    .clicked()
-                {
-                    self.disconnect();
-                }
-                if ui.button("Refresh").clicked() {
-                    self.refresh_dir(self.current_path.clone());
-                }
-                if ui
-                    .add_enabled(self.active_cancel.is_none(), egui::Button::new("Upload"))
-                    .clicked()
-                {
-                    if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        self.start_upload_paths(files);
-                    }
-                }
-                if ui.selectable_label(!self.view_grid, "List").on_hover_text("List view").clicked() {
-                    self.view_grid = false;
-                }
-                if ui.selectable_label(self.view_grid, "Grid").on_hover_text("Grid preview").clicked() {
-                    self.view_grid = true;
-                }
-            });
-        });
+        let dark = ui.visuals().dark_mode;
+        let connected_tooltip = self
+            .client
+            .as_ref()
+            .map(|c| format!("Connected · {}", c.security_badge()))
+            .unwrap_or_else(|| "Connected".to_string());
+        let mut do_disconnect = false;
+        let mut do_refresh = false;
+        let mut do_upload = false;
+        let dev_name = if self.connected_name.is_empty() {
+            "Device".to_string()
+        } else {
+            self.connected_name.clone()
+        };
+        let dev_platform = self.connected_platform.clone();
 
-        ui.separator();
+        let rail_w = 108.0_f32;
+        let total_h = ui.available_height().max(260.0);
 
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+
+            // Left vertical control rail (NO address or PIN shown!)
+            egui::Frame::new()
+                .fill(surface_bg(dark))
+                .stroke(Stroke::new(1.0_f32, card_border(dark)))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(8, 12))
+                .show(ui, |ui| {
+                    ui.set_width(rail_w - 16.0);
+                    ui.set_min_height((total_h - 24.0).max(240.0));
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        // Red Disconnect button at top of vertical column
+                        let disc_btn = egui::Button::new(
+                            RichText::new("Disconnect")
+                                .color(Color32::WHITE)
+                                .size(11.5)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(225, 29, 72))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(99))
+                        .min_size(Vec2::new(rail_w - 18.0, 30.0));
+                        if ui
+                            .add(disc_btn)
+                            .on_hover_text("Disconnect and return to Stream Device")
+                            .clicked()
+                        {
+                            do_disconnect = true;
+                        }
+
+                        ui.add_space(2.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        // Shared device icon + name
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(34.0, 34.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            icon_rect.center(),
+                            16.0,
+                            Color32::from_rgba_unmultiplied(16, 185, 129, if dark { 42 } else { 26 }),
+                        );
+                        paint_device_glyph_vector(
+                            ui.painter(),
+                            icon_rect.center(),
+                            &dev_platform,
+                            Color32::from_rgb(5, 150, 105),
+                            0.95,
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(&dev_name).strong().size(12.0)).wrap(),
+                        )
+                        .on_hover_text(&dev_name);
+
+                        // Connected status: ONLY a green dot that blinks every 3 seconds
+                        paint_blink_dot_3s(
+                            ui,
+                            Color32::from_rgb(16, 185, 129),
+                            &connected_tooltip,
+                        );
+
+                        ui.add_space(2.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        // Grid view, List view, Upload (symbol only), Refresh (symbol only)
+                        if rail_icon_button(
+                            ui,
+                            self.view_grid,
+                            true,
+                            dark,
+                            "Grid view",
+                            paint_grid_icon,
+                        )
+                        .clicked()
+                        {
+                            self.view_grid = true;
+                        }
+                        if rail_icon_button(
+                            ui,
+                            !self.view_grid,
+                            true,
+                            dark,
+                            "List view",
+                            paint_list_icon,
+                        )
+                        .clicked()
+                        {
+                            self.view_grid = false;
+                        }
+                        if rail_icon_button(
+                            ui,
+                            false,
+                            self.active_cancel.is_none(),
+                            dark,
+                            "Upload",
+                            paint_upload_icon,
+                        )
+                        .clicked()
+                        {
+                            do_upload = true;
+                        }
+                        if rail_icon_button(
+                            ui,
+                            false,
+                            true,
+                            dark,
+                            "Refresh",
+                            paint_refresh_icon,
+                        )
+                        .clicked()
+                        {
+                            do_refresh = true;
+                        }
+                    });
+                });
+
+            // Right full-height explorer pane
+            ui.vertical(|ui| {
         // Breadcrumbs + filter
         ui.horizontal(|ui| {
-            if !self.current_path.is_empty() && ui.button("⬆ Up").clicked() {
+            if !self.current_path.is_empty() && ui.button("Up").clicked() {
                 let parent = parent_posix(&self.current_path);
                 self.refresh_dir(parent);
             }
@@ -4049,6 +4295,18 @@ impl XShareApp {
                         ui.add_space(6.0);
                     }
                 });
+        }
+            });
+        });
+
+        if do_disconnect {
+            self.disconnect();
+        } else if do_refresh {
+            self.refresh_dir(self.current_path.clone());
+        } else if do_upload {
+            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                self.start_upload_paths(files);
+            }
         }
     }
 
@@ -5223,6 +5481,26 @@ impl eframe::App for XShareApp {
 
         self.poll_background();
         self.drain_messages();
+        // Auto-hide the green status banner (e.g. "Playing ...", "Downloaded ...") after 3 seconds.
+        if self.status_note != self.status_note_last {
+            self.status_note_last = self.status_note.clone();
+            self.status_note_set_at = self
+                .status_note
+                .as_ref()
+                .map(|_| std::time::Instant::now());
+        }
+        if let Some(t) = self.status_note_set_at {
+            let elapsed = t.elapsed();
+            if elapsed >= std::time::Duration::from_secs(3) {
+                self.status_note = None;
+                self.status_note_last = None;
+                self.status_note_set_at = None;
+            } else {
+                let rem = std::time::Duration::from_secs(3).saturating_sub(elapsed);
+                ctx.request_repaint_after(rem.min(std::time::Duration::from_millis(200)));
+            }
+        }
+        let connected_explorer = self.is_explorer_connected();
         let animating = matches!(self.view, ActiveView::Home | ActiveView::Browse | ActiveView::Share)
             || self.active_cancel.is_some();
         ctx.request_repaint_after(std::time::Duration::from_millis(if animating { 20 } else { 150 }));
@@ -5237,7 +5515,7 @@ impl eframe::App for XShareApp {
             self.render_top_bar(ui);
             ui.add_space(6.0);
             ui.separator();
-            if self.view != ActiveView::Home {
+            if self.view != ActiveView::Home && !connected_explorer {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let back_btn = egui::Button::new(
@@ -5300,7 +5578,9 @@ impl eframe::App for XShareApp {
                 });
             }
             ui.add_space(4.0);
-            self.render_section_tips(ui);
+            if !connected_explorer {
+                self.render_section_tips(ui);
+            }
 
             let is_dark = ui.visuals().dark_mode;
             if let Some(err) = self.error_banner.clone() {
@@ -5337,15 +5617,15 @@ impl eframe::App for XShareApp {
                 };
                 if render_status_banner(ui, "note_banner_x", &note, fg, bg, border) {
                     self.status_note = None;
+                    self.status_note_last = None;
+                    self.status_note_set_at = None;
                 }
             }
 
             match self.view {
                 ActiveView::Home => self.render_home(ui),
                 ActiveView::Browse => {
-                    if self.client.is_some() && !self.connected_name.is_empty() && !self.entries.is_empty() {
-                        self.render_explorer(ctx, ui);
-                    } else if self.client.is_some() && !self.busy {
+                    if connected_explorer {
                         self.render_explorer(ctx, ui);
                     } else {
                         self.render_browse_login(ui);
