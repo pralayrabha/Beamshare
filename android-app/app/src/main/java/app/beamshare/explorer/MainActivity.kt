@@ -11,9 +11,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
-import android.widget.MediaController
 import android.widget.Toast
-import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -2419,13 +2417,7 @@ private fun BrowseAndStreamScreen(
             }
             val url = PhoneStreamClient.buildStreamUrl(host, portNum, entry.path, tok)
             recordAndReport("live", entry.name, entry.size, "Live stream • ${entry.path}")
-            val ext = fileExt(entry.name)
-            val kind = when (ext) {
-                "mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp" -> "video"
-                "mp3", "wav", "ogg", "flac", "m4a", "aac", "opus" -> "audio"
-                "jpg", "jpeg", "png", "gif", "webp", "bmp" -> "image"
-                else -> "external"
-            }
+            val kind = classifyMediaKind(entry.name)
             if (kind == "external") {
                 PhoneStreamClient.openStreamUrl(context, url, entry.name)
             } else {
@@ -3818,147 +3810,14 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    // Direct zero-copy Live stream dialog (VideoView / Audio / in-memory Image) — upper-right X only
+    // Built-in X-Share Media3 ExoPlayer (video/audio) & zoomable image viewer (docs stay external)
     streamPreview?.let { (entry, url, kind) ->
-        var buffering by remember(url) { mutableStateOf(true) }
-        var streamError by remember(url) { mutableStateOf<String?>(null) }
-        var imageBmp by remember(url) { mutableStateOf<Bitmap?>(null) }
-
-        LaunchedEffect(url, kind) {
-            if (kind == "image") {
-                buffering = true
-                val loaded = withContext(Dispatchers.IO) {
-                    PhoneStreamClient.loadImageThumbnail(url, 1600)
-                }
-                if (loaded != null) {
-                    imageBmp = loaded
-                } else {
-                    streamError = "Could not load image inline. Use External Player below."
-                }
-                buffering = false
-            }
-        }
-
-        Dialog(
-            onDismissRequest = { streamPreview = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color(0xFF0F172A),
-                modifier = Modifier
-                    .fillMaxWidth(0.95f)
-                    .wrapContentHeight()
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                entry.name,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "Live stream · No download or cache copy",
-                                color = Color(0xFFF87171),
-                                fontSize = 11.sp
-                            )
-                        }
-                        IconButton(onClick = { streamPreview = null }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
-                        }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(if (kind == "audio") 180.dp else 300.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (streamError != null) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Text(streamError ?: "", color = Color(0xFFE2E8F0), fontSize = 13.sp)
-                                Button(onClick = { PhoneStreamClient.openStreamUrl(context, url, entry.name) }) {
-                                    Icon(Icons.Rounded.OpenInNew, contentDescription = null)
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Open in External Player")
-                                }
-                            }
-                        } else if (kind == "image") {
-                            val bmp = imageBmp
-                            if (bmp != null) {
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = entry.name,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else if (buffering) {
-                                CircularProgressIndicator(color = Color.White)
-                            }
-                        } else {
-                            var videoRef by remember(url) { mutableStateOf<VideoView?>(null) }
-                            DisposableEffect(url) {
-                                onDispose {
-                                    try {
-                                        videoRef?.stopPlayback()
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            }
-                            AndroidView(
-                                factory = { ctx ->
-                                    VideoView(ctx).apply {
-                                        val mc = MediaController(ctx)
-                                        mc.setAnchorView(this)
-                                        setMediaController(mc)
-                                        setOnPreparedListener { mp ->
-                                            buffering = false
-                                            mp.isLooping = false
-                                            start()
-                                        }
-                                        setOnErrorListener { _, _, _ ->
-                                            buffering = false
-                                            streamError = "This format cannot play inline. Use External Player below (streams directly without downloading)."
-                                            true
-                                        }
-                                        setVideoURI(Uri.parse(url))
-                                        videoRef = this
-                                    }
-                                },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            if (buffering) {
-                                CircularProgressIndicator(color = Color.White)
-                            }
-                        }
-                    }
-
-                    Button(
-                        onClick = { PhoneStreamClient.openStreamUrl(context, url, entry.name) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Icon(Icons.Rounded.OpenInNew, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("External Player")
-                    }
-                }
-            }
-        }
+        BuiltInMediaPlayerDialog(
+            entry = entry,
+            url = url,
+            kind = kind,
+            onDismiss = { streamPreview = null }
+        )
     }
 }
 

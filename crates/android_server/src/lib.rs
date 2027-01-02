@@ -748,7 +748,7 @@ pub fn direct_status_json_internal() -> String {
         .and_then(|g| g.as_ref().map(|s| s.state.snapshot(true)));
     match status {
         Some(st) => serde_json::to_string(&st).unwrap_or_else(|_| r#"{"running":false}"#.into()),
-        None => r#"{"running":false,"share_kind":"files","root_label":"","ftp_port":0,"expired":false,"cancelled":false,"completed":false,"active_streams":0,"current_file_bytes":0,"current_file_size":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":16}"#.into(),
+        None => r#"{"running":false,"share_kind":"files","root_label":"","ftp_port":0,"expired":false,"cancelled":false,"completed":false,"active_streams":0,"current_file_bytes":0,"current_file_size":0,"bytes_transferred":0,"total_bytes":0,"speed_bps":0.0,"avg_speed_bps":0.0,"elapsed_secs":0,"completed_files":0,"total_files":0,"remaining_ttl_secs":0,"buffer_size_mb":4}"#.into(),
     }
 }
 

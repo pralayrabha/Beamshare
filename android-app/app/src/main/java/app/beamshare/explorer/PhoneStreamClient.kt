@@ -355,16 +355,20 @@ object PhoneStreamClient {
         return "${baseUrl(host, port, false)}/api/download?path=${encode(remotePath)}&token=${encode(token)}"
     }
 
-    fun loadImageThumbnail(urlStr: String, maxDimPx: Int = 280): Bitmap? {
+    fun loadImageThumbnail(
+        urlStr: String,
+        maxDimPx: Int = 280,
+        maxBytes: Long = 18L * 1024L * 1024L
+    ): Bitmap? {
         if (urlStr.isBlank()) return null
         return try {
             val url = URL(urlStr)
             val bytes = (url.openConnection() as HttpURLConnection).let { conn ->
-                conn.connectTimeout = 4000
-                conn.readTimeout = 8000
+                conn.connectTimeout = 5000
+                conn.readTimeout = 15000
                 try {
                     if (conn.responseCode !in 200..299) return null
-                    if (conn.contentLengthLong > 18L * 1024L * 1024L) return null
+                    if (conn.contentLengthLong > maxBytes) return null
                     conn.inputStream.use { it.readBytes() }
                 } finally {
                     conn.disconnect()
@@ -923,9 +927,25 @@ object PhoneStreamClient {
             "mov" -> "video/quicktime"
             "avi" -> "video/x-msvideo"
             "3gp" -> "video/3gpp"
+            "ts", "m2ts", "mts" -> "video/mp2t"
+            "flv" -> "video/x-flv"
+            "wmv" -> "video/x-ms-wmv"
+            "mpg", "mpeg" -> "video/mpeg"
+            "ogv" -> "video/ogg"
             "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg", "oga" -> "audio/ogg"
             "flac" -> "audio/flac"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
             "opus" -> "audio/opus"
+            "wma" -> "audio/x-ms-wma"
+            "amr" -> "audio/amr"
+            "mid", "midi" -> "audio/midi"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            "bmp" -> "image/bmp"
             "pdf" -> "application/pdf"
             else -> "*/*"
         }

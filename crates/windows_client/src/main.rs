@@ -15,9 +15,11 @@ use tokio::runtime::Runtime;
 
 mod api;
 mod discovery;
+mod media_player;
 mod platform_adapters;
 
 use android_server::security::{generate_session_id, open_credentials, EphemeralKeyExchange};
+use media_player::{classify_media_kind, spawn_player_window, MediaKind};
 use api::{ApiClient, TransferProgress};
 use discovery::{DiscoveredPhone, DiscoveryHandle};
 use platform_adapters::{
@@ -1191,6 +1193,20 @@ struct LocalMovePickerState {
     subfolders: Vec<(String, PathBuf)>,
 }
 
+struct ImageViewerState {
+    name: String,
+    url: String,
+    size: u64,
+    loading: bool,
+    error: Option<String>,
+    pending_image: Option<egui::ColorImage>,
+    texture: Option<egui::TextureHandle>,
+    dims: Option<[u32; 2]>,
+    zoom: f32,
+    pan: Vec2,
+    fullscreen: bool,
+}
+
 enum AppMsg {
     ConnectedSecure {
         gen: u64,
@@ -1212,6 +1228,7 @@ enum AppMsg {
     DirectoryLoaded { path: String, entries: Vec<FileEntry> },
     StreamTokenReady(String),
     StreamUrlReady { name: String, size: u64, rel_path: String, url: String },
+    ImageLoaded { url: String, result: Result<(egui::ColorImage, [u32; 2]), String> },
     PingOk(String),
     PingFailed(bool), // true = unauthorized/rotated PIN, false = unreachable
     ConnectFailed { gen: u64, err: String },
@@ -1272,6 +1289,7 @@ struct XShareApp {
     move_system_choice: Option<FileEntry>,
     folder_picker: Option<FolderPickerState>,
     local_picker: Option<LocalMovePickerState>,
+    image_viewer: Option<ImageViewerState>,
 
     // Active upload / download / move progress modal
     progress: Arc<Mutex<Option<TransferProgress>>>,
@@ -1367,6 +1385,7 @@ impl XShareApp {
             move_system_choice: None,
             folder_picker: None,
             local_picker: None,
+            image_viewer: None,
             progress: Arc::new(Mutex::new(None)),
             progress_gen: Arc::new(AtomicU64::new(0)),
             active_cancel: None,
@@ -1689,11 +1708,24 @@ impl XShareApp {
                     }
                 }
                 AppMsg::StreamUrlReady { name, size, rel_path, url } => {
-                    self.record_history("live", name.clone(), size, rel_path);
-                    self.status_note = Some(format!("Live stream opened: {name}"));
-                    std::thread::spawn(move || {
-                        let _ = open::that(&url);
-                    });
+                    self.open_stream_media(name, size, rel_path, url);
+                }
+                AppMsg::ImageLoaded { url, result } => {
+                    if let Some(ref mut iv) = self.image_viewer {
+                        if iv.url == url {
+                            iv.loading = false;
+                            match result {
+                                Ok((img, dims)) => {
+                                    iv.pending_image = Some(img);
+                                    iv.dims = Some(dims);
+                                    iv.error = None;
+                                }
+                                Err(e) => {
+                                    iv.error = Some(e);
+                                }
+                            }
+                        }
+                    }
                 }
                 AppMsg::PingOk(sid) => {
                     if self.client.is_some() {
@@ -2100,6 +2132,7 @@ impl XShareApp {
         self.move_system_choice = None;
         self.folder_picker = None;
         self.local_picker = None;
+        self.image_viewer = None;
         self.error_banner = None;
         self.status_note = Some("Disconnected.".to_string());
     }
@@ -2131,6 +2164,93 @@ impl XShareApp {
         });
     }
 
+    fn open_stream_media(&mut self, name: String, size: u64, rel_path: String, url: String) {
+        self.record_history("live", name.clone(), size, rel_path);
+        match classify_media_kind(&name) {
+            MediaKind::Image => {
+                self.status_note = Some(format!("Viewing in X-Share: {name}"));
+                self.image_viewer = Some(ImageViewerState {
+                    name,
+                    url: url.clone(),
+                    size,
+                    loading: true,
+                    error: None,
+                    pending_image: None,
+                    texture: None,
+                    dims: None,
+                    zoom: 1.0,
+                    pan: Vec2::ZERO,
+                    fullscreen: false,
+                });
+                let tx = self.tx.clone();
+                self.rt.spawn(async move {
+                    let fetch_res: Result<Vec<u8>, String> = async {
+                        let http = reqwest::Client::builder()
+                            .connect_timeout(std::time::Duration::from_secs(6))
+                            .timeout(std::time::Duration::from_secs(20))
+                            .build()
+                            .map_err(|e| format!("HTTP init failed: {e}"))?;
+                        let resp = http
+                            .get(&url)
+                            .send()
+                            .await
+                            .map_err(|e| format!("Could not fetch image: {e}"))?;
+                        if !resp.status().is_success() {
+                            return Err(format!("Server returned HTTP {}", resp.status().as_u16()));
+                        }
+                        if let Some(len) = resp.content_length() {
+                            if len > 40 * 1024 * 1024 {
+                                return Err("Image is larger than 40 MB inline limit. Use Open Externally.".to_string());
+                            }
+                        }
+                        let bytes = resp
+                            .bytes()
+                            .await
+                            .map_err(|e| format!("Failed reading image bytes: {e}"))?;
+                        if bytes.len() > 40 * 1024 * 1024 {
+                            return Err("Image is larger than 40 MB inline limit. Use Open Externally.".to_string());
+                        }
+                        Ok(bytes.to_vec())
+                    }
+                    .await;
+                    let decoded = match fetch_res {
+                        Ok(bytes) => tokio::task::spawn_blocking(move || {
+                            let img = image::load_from_memory(&bytes)
+                                .map_err(|e| format!("Unsupported or invalid image: {e}"))?;
+                            let orig = [img.width(), img.height()];
+                            let display_img = if img.width().max(img.height()) > 3072 {
+                                img.thumbnail(3072, 3072)
+                            } else {
+                                img
+                            };
+                            let rgba = display_img.to_rgba8();
+                            let w = rgba.width() as usize;
+                            let h = rgba.height() as usize;
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                            Ok((color_img, orig))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Image decode task failed: {e}"))),
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.send(AppMsg::ImageLoaded { url, result: decoded });
+                });
+            }
+            kind @ (MediaKind::Video | MediaKind::Audio) => {
+                self.status_note = Some(format!("Playing in X-Share Player: {name}"));
+                std::thread::spawn(move || {
+                    spawn_player_window(kind, &name, &url);
+                });
+            }
+            MediaKind::External => {
+                self.status_note = Some(format!("Opened in default app: {name}"));
+                std::thread::spawn(move || {
+                    let _ = open::that(&url);
+                });
+            }
+        }
+    }
+
     fn start_direct_stream(&mut self, entry: FileEntry) {
         let Some(client) = self.client.clone() else {
             return;
@@ -2139,11 +2259,7 @@ impl XShareApp {
         if !self.stream_token.is_empty() {
             match client.build_stream_url(&entry.path, &self.stream_token) {
                 Ok(url) => {
-                    self.record_history("live", entry.name.clone(), entry.size, entry.path);
-                    self.status_note = Some(format!("Live stream opened: {}", entry.name));
-                    std::thread::spawn(move || {
-                        let _ = open::that(&url);
-                    });
+                    self.open_stream_media(entry.name, entry.size, entry.path, url);
                 }
                 Err(e) => self.error_banner = Some(e),
             }
@@ -4680,6 +4796,220 @@ impl XShareApp {
                 self.cancel_active_transfer();
             }
         }
+
+        // 7. Built-in X-Share Image Viewer (zoom, pan, fullscreen, upper-right X; docs open externally)
+        let mut close_img = false;
+        let mut toggle_fs_cmd: Option<bool> = None;
+        let mut open_ext_url: Option<String> = None;
+        if let Some(ref mut iv) = self.image_viewer {
+            if let Some(color_img) = iv.pending_image.take() {
+                iv.texture = Some(ctx.load_texture(
+                    "xshare_img_viewer",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if iv.fullscreen {
+                    iv.fullscreen = false;
+                    toggle_fs_cmd = Some(false);
+                } else {
+                    close_img = true;
+                }
+            }
+
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("xshare_image_viewer_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let bg_rect = screen;
+                    ui.painter().rect_filled(bg_rect, 0.0, Color32::from_rgba_unmultiplied(6, 11, 22, 244));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bg_rect), |ui| {
+                        // Top bar
+                        let header_h = 48.0;
+                        let footer_h = if iv.fullscreen { 0.0 } else { 44.0 };
+                        let pad = if iv.fullscreen { 0.0 } else { 14.0 };
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(11, 17, 32, 225))
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(screen.width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((screen.width() - 280.0).max(160.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&iv.name).color(Color32::WHITE).strong().size(14.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                        let meta = if let Some([w, h]) = iv.dims {
+                                            format!("{w}×{h} • {} • X-Share Viewer", format_size(iv.size))
+                                        } else {
+                                            format!("{} • X-Share Viewer", format_size(iv.size))
+                                        };
+                                        ui.label(
+                                            RichText::new(meta)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if close_x_button(ui, "img_viewer_close", "Close (Esc)").clicked() {
+                                            close_img = true;
+                                        }
+                                        let fs_lbl = if iv.fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
+                                        if ui
+                                            .button(RichText::new(fs_lbl).color(Color32::WHITE).size(12.0))
+                                            .clicked()
+                                        {
+                                            iv.fullscreen = !iv.fullscreen;
+                                            toggle_fs_cmd = Some(iv.fullscreen);
+                                        }
+                                        if iv.texture.is_some() {
+                                            if ui.button(RichText::new("Reset").color(Color32::WHITE).size(12.0)).clicked() {
+                                                iv.zoom = 1.0;
+                                                iv.pan = Vec2::ZERO;
+                                            }
+                                            if ui.button(RichText::new("+").color(Color32::WHITE).strong()).clicked() {
+                                                iv.zoom = (iv.zoom * 1.25).clamp(0.25, 8.0);
+                                            }
+                                            ui.label(
+                                                RichText::new(format!("{}%", (iv.zoom * 100.0).round() as i32))
+                                                    .color(Color32::from_rgb(203, 213, 225))
+                                                    .monospace()
+                                                    .size(11.5),
+                                            );
+                                            if ui.button(RichText::new("−").color(Color32::WHITE).strong()).clicked() {
+                                                iv.zoom = (iv.zoom / 1.25).clamp(0.25, 8.0);
+                                                if iv.zoom <= 1.01 {
+                                                    iv.pan = Vec2::ZERO;
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+
+                        // Main canvas
+                        let canvas_h = (screen.height() - header_h - footer_h - pad).max(120.0);
+                        let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
+                            Vec2::new(screen.width(), canvas_h),
+                            egui::Sense::click_and_drag(),
+                        );
+
+                        if iv.texture.is_some() {
+                            if canvas_resp.hovered() {
+                                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                                if scroll_y.abs() > 0.5 {
+                                    let factor = (1.0 + scroll_y * 0.0025).clamp(0.8, 1.25);
+                                    iv.zoom = (iv.zoom * factor).clamp(0.25, 8.0);
+                                    if iv.zoom <= 1.01 {
+                                        iv.pan = Vec2::ZERO;
+                                    }
+                                }
+                            }
+                            if canvas_resp.dragged() && iv.zoom > 1.01 {
+                                iv.pan += canvas_resp.drag_delta();
+                            }
+                            if canvas_resp.double_clicked() {
+                                if iv.zoom > 1.2 {
+                                    iv.zoom = 1.0;
+                                    iv.pan = Vec2::ZERO;
+                                } else {
+                                    iv.zoom = 2.0;
+                                }
+                            }
+                        }
+
+                        if let Some(ref tex) = iv.texture {
+                            let tex_size = tex.size_vec2();
+                            let pad_in = if iv.fullscreen { 0.0 } else { 24.0 };
+                            let avail_w = (canvas_rect.width() - pad_in).max(32.0);
+                            let avail_h = (canvas_rect.height() - pad_in).max(32.0);
+                            let fit_scale = (avail_w / tex_size.x.max(1.0))
+                                .min(avail_h / tex_size.y.max(1.0))
+                                .min(1.0);
+                            let draw_size = tex_size * (fit_scale * iv.zoom);
+                            let center = canvas_rect.center() + iv.pan;
+                            let img_rect = egui::Rect::from_center_size(center, draw_size);
+                            ui.painter().with_clip_rect(canvas_rect).image(
+                                tex.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else if iv.loading {
+                            ui.painter().text(
+                                canvas_rect.center() + egui::vec2(0.0, 26.0),
+                                egui::Align2::CENTER_CENTER,
+                                "Loading image…",
+                                egui::FontId::proportional(14.0),
+                                Color32::from_rgb(203, 213, 225),
+                            );
+                            let spinner_rect = egui::Rect::from_center_size(
+                                canvas_rect.center() - egui::vec2(0.0, 10.0),
+                                Vec2::splat(32.0),
+                            );
+                            ui.put(spinner_rect, egui::Spinner::new().size(28.0).color(Color32::WHITE));
+                        } else if let Some(ref err) = iv.error {
+                            let box_rect = egui::Rect::from_center_size(canvas_rect.center(), Vec2::new(420.0, 120.0));
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect), |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(err)
+                                            .color(Color32::from_rgb(252, 165, 165))
+                                            .size(13.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("Open Externally").color(Color32::WHITE))
+                                                .fill(Color32::from_rgb(37, 99, 235)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_ext_url = Some(iv.url.clone());
+                                    }
+                                });
+                            });
+                        }
+
+                        if !iv.fullscreen {
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(
+                                    egui::pos2(screen.left(), screen.bottom() - footer_h),
+                                    screen.max,
+                                )),
+                                |ui| {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            RichText::new("Scroll to zoom • Double-click 1×/2× • Drag to pan • Esc to close")
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    });
+                                },
+                            );
+                        }
+                    });
+                });
+        }
+        if let Some(fs) = toggle_fs_cmd {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
+        }
+        if let Some(url) = open_ext_url {
+            std::thread::spawn(move || {
+                let _ = open::that(&url);
+            });
+        }
+        if close_img {
+            if self.image_viewer.as_ref().is_some_and(|v| v.fullscreen) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            self.image_viewer = None;
+        }
     }
 }
 
@@ -4891,6 +5221,12 @@ fn format_ts(ts: u64) -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 5 && args[1] == "--xshare-player" {
+        let icon = decode_rgba_png(XSHARE_ICON_PNG).map(|(w, h, rgba)| (rgba, w, h));
+        media_player::run_player_window(&args[2], &args[3], &args[4], icon);
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("X-Share")
         .with_inner_size([1040.0, 700.0])

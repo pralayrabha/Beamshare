@@ -125,7 +125,7 @@ internal fun PcDirectTransferScreen(
     var selectedFolderPath by remember { mutableStateOf("") }
     var selectedFolderLabel by remember { mutableStateOf("") }
 
-    val bufferMb = 16
+    val bufferMb = 4
     var chosenMode by remember { mutableStateOf(st.mode.ifBlank { "hotspot" }) }
     var step by remember { mutableStateOf(PcDirectStep.SELECT_SOURCE) }
     var starting by remember { mutableStateOf(false) }

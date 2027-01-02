@@ -43,7 +43,6 @@ fn is_ap_iface(name_lower: &str) -> bool {
         || name_lower.starts_with("p2p")
         || name_lower.starts_with("swlan")
         || name_lower.starts_with("softap")
-        || name_lower.starts_with("local area connection*")
 }
 
 fn is_direct_ap_ipv4(ip: Ipv4Addr) -> bool {
