@@ -881,6 +881,124 @@ fn build_radar_peers(lan: &[DiscoveredPhone], ble: &[BleDiscoveredPeer]) -> Vec<
     out
 }
 
+/// Paints a smooth diagonal linear-gradient filled circle using vertex-colored triangles (egui Mesh).
+fn paint_gradient_disc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    c_start: Color32,
+    c_end: Color32,
+    alpha: u8,
+) {
+    if radius <= 0.5 || alpha == 0 {
+        return;
+    }
+    let lerp = |a: u8, b: u8, t: f32| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+    };
+    let sample_color = |offset: egui::Vec2| -> Color32 {
+        // Diagonal gradient from top-left (-r, -r) to bottom-right (+r, +r)
+        let u = ((offset.x + offset.y) / (radius * 2.0) * 0.5 + 0.5).clamp(0.0, 1.0);
+        Color32::from_rgba_unmultiplied(
+            lerp(c_start.r(), c_end.r(), u),
+            lerp(c_start.g(), c_end.g(), u),
+            lerp(c_start.b(), c_end.b(), u),
+            alpha,
+        )
+    };
+    let segments = 56usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, sample_color(egui::vec2(0.0, 0.0)));
+    for i in 0..=segments {
+        let a = (i as f32 / segments as f32) * std::f32::consts::TAU;
+        let off = egui::vec2(a.cos() * radius, a.sin() * radius);
+        mesh.colored_vertex(center + off, sample_color(off));
+    }
+    for i in 1..=segments as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Modern concentric pastel-gradient glowing radar (sky blue -> lavender -> pink) inspired by user reference GIF.
+fn paint_pastel_radar_core(painter: &egui::Painter, center: egui::Pos2, max_r: f32, t: f32, dark: bool) {
+    let outer_a = if dark { 205 } else { 235 };
+    let mid_a = if dark { 225 } else { 245 };
+    let inner_a = if dark { 240 } else { 255 };
+
+    // Soft expanding ripple ring behind the 3 main pulsing circles
+    for i in 0..2 {
+        let phase = ((t * 0.34) + i as f32 * 0.5).fract();
+        let rip_r = max_r * (0.48 + phase * 0.62);
+        let rip_alpha = ((1.0 - phase).powf(1.5) * if dark { 95.0 } else { 120.0 })
+            .clamp(0.0, 255.0) as u8;
+        paint_gradient_disc(
+            painter,
+            center,
+            rip_r,
+            Color32::from_rgb(142, 184, 255),
+            Color32::from_rgb(166, 227, 255),
+            rip_alpha,
+        );
+    }
+
+    // Smooth breathing offsets for outer, middle, and inner pastel circles
+    let b1 = 1.0 + (t * 2.0).sin() * 0.045;
+    let b2 = 1.0 + (t * 2.0 - 0.8).sin() * 0.055;
+    let b3 = 1.0 + (t * 2.0 - 1.6).sin() * 0.065;
+
+    // Outer circle: periwinkle blue -> sky cyan
+    paint_gradient_disc(
+        painter,
+        center,
+        max_r * 0.86 * b1,
+        Color32::from_rgb(142, 184, 255),
+        Color32::from_rgb(168, 228, 255),
+        outer_a,
+    );
+    // Middle circle: soft lavender -> lilac
+    paint_gradient_disc(
+        painter,
+        center,
+        max_r * 0.58 * b2,
+        Color32::from_rgb(184, 158, 255),
+        Color32::from_rgb(212, 174, 255),
+        mid_a,
+    );
+    // Inner circle: pastel orchid -> soft rose pink
+    paint_gradient_disc(
+        painter,
+        center,
+        max_r * 0.31 * b3,
+        Color32::from_rgb(245, 162, 238),
+        Color32::from_rgb(248, 178, 240),
+        inner_a,
+    );
+
+    // Subtle crisp white center sheen ring so it feels tactile and anchored
+    painter.circle_stroke(
+        center,
+        max_r * 0.14 * b3,
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+    );
+}
+
+/// Decorative ambient radar shown on the Windows Home screen (no fake named devices).
+fn paint_ambient_home_radar(ui: &mut egui::Ui, dark: bool) {
+    let t = ui.input(|i| i.time) as f32;
+    let side = ui.available_width().clamp(220.0, 320.0);
+    let height = 278.0_f32;
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(side, height), egui::Sense::hover());
+        let center = rect.center();
+        let max_r = (side.min(height) * 0.44).clamp(80.0, 126.0);
+        let painter = ui.painter();
+        paint_pastel_radar_core(painter, center, max_r, t, dark);
+        // Subtle center dot beacon
+        painter.circle_filled(center, 5.5, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
+    });
+}
+
 /// Full AirDrop-inspired radar stage with floating, pulsing device orbs (LAN + BLE) orbiting the beacon.
 /// Returns the index of a clicked RadarPeer orb, if any.
 fn paint_radar_orbit_stage(
@@ -893,72 +1011,27 @@ fn paint_radar_orbit_stage(
     let stage_h = if peers.is_empty() { 290.0 } else { 336.0 };
     let mut clicked_idx = None;
     let t = ui.input(|i| i.time) as f32;
-    let accent = Color32::from_rgb(37, 99, 235);
+    let accent = Color32::from_rgb(99, 102, 241);
     let cyan = Color32::from_rgb(6, 182, 212);
     let ble_blue = Color32::from_rgb(2, 132, 199);
 
     ui.vertical_centered(|ui| {
         let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(stage_w, stage_h), egui::Sense::hover());
         let center = stage_rect.center();
-        let max_r = if peers.is_empty() { 130.0 } else { 150.0 };
+        let max_r = if peers.is_empty() { 126.0 } else { 142.0 };
         let painter = ui.painter();
 
-        // Concentric guide rings
-        for f in [0.28_f32, 0.52_f32, 0.76_f32, 0.99_f32] {
-            painter.circle_stroke(
-                center,
-                max_r * f,
-                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 54 } else { 38 })),
-            );
-        }
-
-        // 3 staggered expanding circular waves
-        for i in 0..3 {
-            let phase = ((t * 0.36) + i as f32 / 3.0).fract();
-            let r = max_r * (0.20 + phase * 0.82);
-            let alpha = ((1.0 - phase).powf(1.4) * 145.0).clamp(0.0, 145.0) as u8;
-            painter.circle_stroke(
-                center,
-                r,
-                Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), alpha)),
-            );
-        }
-
-        // Rotating scanning sweep wedge
-        let sweep_angle = t * 1.65;
-        let sweep_span = 0.85_f32;
-        let steps = 20usize;
-        let mut pts = Vec::with_capacity(steps + 2);
-        pts.push(center);
-        for s in 0..=steps {
-            let a = sweep_angle - sweep_span * (s as f32 / steps as f32);
-            pts.push(egui::pos2(center.x + a.cos() * max_r, center.y + a.sin() * max_r));
-        }
-        painter.add(egui::Shape::convex_polygon(
-            pts,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 42 } else { 28 }),
-            Stroke::NONE,
-        ));
-        painter.line_segment(
-            [center, egui::pos2(center.x + sweep_angle.cos() * max_r, center.y + sweep_angle.sin() * max_r)],
-            Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), 195)),
-        );
-
-        // Central glowing beacon core
-        painter.circle_filled(center, 42.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42));
-        painter.circle_filled(center, 29.0, accent);
-        painter.circle_stroke(center, 16.0, Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(186, 230, 253, 220)));
-        painter.circle_stroke(center, 8.5, Stroke::new(2.0_f32, Color32::WHITE));
-        painter.circle_filled(center, 3.4, Color32::WHITE);
+        paint_pastel_radar_core(painter, center, max_r, t, dark);
+        painter.circle_filled(center, 5.5, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
 
         // Orbiting discovered devices (up to 6 evenly spaced around the radar ring)
         let slots: [(f32, f32); 6] = [
-            (0.0, -116.0),
-            (156.0, -44.0),
-            (-156.0, -44.0),
-            (124.0, 86.0),
-            (-124.0, 86.0),
-            (0.0, 114.0),
+            (0.0, -112.0),
+            (152.0, -42.0),
+            (-152.0, -42.0),
+            (120.0, 84.0),
+            (-120.0, 84.0),
+            (0.0, 112.0),
         ];
         for (idx, p) in peers.iter().take(6).enumerate() {
             let (ox, oy) = slots[idx];
@@ -2707,7 +2780,7 @@ impl XShareApp {
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("ⓘ Tips").size(12.5).strong().color(tips_fg))
+                            egui::Button::new(RichText::new("Tips").size(12.5).strong().color(tips_fg))
                                 .fill(tips_bg)
                                 .stroke(Stroke::NONE)
                                 .corner_radius(egui::CornerRadius::same(99))
@@ -2998,24 +3071,89 @@ impl XShareApp {
         ui.add_space(6.0);
 
         ui.columns(2, |cols| {
-            // Stream Device Card
-            let stream_status = if self.client.is_some() {
-                Some(format!("Connected to {}", self.connected_name))
-            } else {
-                None
-            };
-            modern_card(dark, Some(Color32::from_rgba_unmultiplied(37, 99, 235, 130)))
-                .show(&mut cols[0], |ui| {
+            // Left: ambient decorative pastel radar animation (no fake devices)
+            modern_card(dark, None).show(&mut cols[0], |ui| {
+                ui.set_min_height(292.0);
+                paint_ambient_home_radar(ui, dark);
+            });
+
+            // Right: existing Home screen options / buttons stacked cleanly
+            cols[1].vertical(|ui| {
+                // Stream Device Card
+                let stream_status = if self.client.is_some() {
+                    Some(format!("Connected to {}", self.connected_name))
+                } else {
+                    None
+                };
+                modern_card(dark, Some(Color32::from_rgba_unmultiplied(37, 99, 235, 130)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(r, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(37, 99, 235, if dark { 55 } else { 28 }));
+                            p.circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, blue));
+                            p.circle_filled(r.center(), 3.2, blue);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Stream Device").size(19.0).strong());
+                                if let Some(status) = stream_status {
+                                    ui.label(RichText::new(status).size(12.5).color(muted));
+                                }
+                            });
+                        });
+                        ui.add_space(16.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if self.client.is_some() {
+                                        "Open Connected Browser  >"
+                                    } else {
+                                        "Stream Device  >"
+                                    })
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                                )
+                                .fill(blue)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .min_size(Vec2::new(ui.available_width().max(186.0), 38.0)),
+                            )
+                            .clicked()
+                        {
+                            self.navigate_to(ActiveView::Browse);
+                        }
+                    });
+
+                ui.add_space(14.0);
+
+                // Share Device Card
+                let share_connected = self.share_running && android_server::is_client_connected();
+                modern_card(
+                    dark,
+                    Some(if self.share_running {
+                        emerald
+                    } else {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 95)
+                    }),
+                )
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), egui::Sense::hover());
                         let p = ui.painter();
-                        p.rect_filled(r, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(37, 99, 235, if dark { 55 } else { 28 }));
-                        p.circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, blue));
-                        p.circle_filled(r.center(), 3.2, blue);
+                        p.rect_filled(r, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(16, 185, 129, if dark { 52 } else { 28 }));
+                        p.circle_stroke(r.center(), 10.5, Stroke::new(1.8_f32, emerald));
+                        p.circle_stroke(r.center(), 5.8, Stroke::new(1.8_f32, emerald));
+                        p.circle_filled(r.center(), 2.2, emerald);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Stream Device").size(19.0).strong());
-                            if let Some(status) = stream_status {
-                                ui.label(RichText::new(status).size(12.5).color(muted));
+                            ui.label(RichText::new("Share Device").size(19.0).strong());
+                            if self.share_running {
+                                ui.horizontal(|ui| {
+                                    paint_status_dot(ui, emerald, true);
+                                    ui.label(
+                                        RichText::new(if share_connected { "Connected" } else { "Running" })
+                                            .size(12.5)
+                                            .color(emerald),
+                                    );
+                                });
                             }
                         });
                     });
@@ -3023,78 +3161,24 @@ impl XShareApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(if self.client.is_some() {
-                                    "Open Connected Browser  ›"
+                                RichText::new(if self.share_running {
+                                    "Manage Sharing  >"
                                 } else {
-                                    "Stream Device  ›"
+                                    "Share Device  >"
                                 })
                                 .color(Color32::WHITE)
                                 .strong(),
                             )
-                            .fill(blue)
+                            .fill(Color32::from_rgb(5, 150, 105))
                             .stroke(Stroke::NONE)
                             .corner_radius(egui::CornerRadius::same(99))
-                            .min_size(Vec2::new(196.0, 38.0)),
+                            .min_size(Vec2::new(ui.available_width().max(186.0), 38.0)),
                         )
                         .clicked()
                     {
-                        self.navigate_to(ActiveView::Browse);
+                        self.navigate_to(ActiveView::Share);
                     }
                 });
-
-            // Share Device Card
-            let share_connected = self.share_running && android_server::is_client_connected();
-            modern_card(
-                dark,
-                Some(if self.share_running {
-                    emerald
-                } else {
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 95)
-                }),
-            )
-            .show(&mut cols[1], |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), egui::Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(r, egui::CornerRadius::same(12), Color32::from_rgba_unmultiplied(16, 185, 129, if dark { 52 } else { 28 }));
-                    p.circle_stroke(r.center(), 10.5, Stroke::new(1.8_f32, emerald));
-                    p.circle_stroke(r.center(), 5.8, Stroke::new(1.8_f32, emerald));
-                    p.circle_filled(r.center(), 2.2, emerald);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Share Device").size(19.0).strong());
-                        if self.share_running {
-                            ui.horizontal(|ui| {
-                                paint_status_dot(ui, emerald, true);
-                                ui.label(
-                                    RichText::new(if share_connected { "Connected" } else { "Running" })
-                                        .size(12.5)
-                                        .color(emerald),
-                                );
-                            });
-                        }
-                    });
-                });
-                ui.add_space(16.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(if self.share_running {
-                                "Manage Sharing  ›"
-                            } else {
-                                "Share Device  ›"
-                            })
-                            .color(Color32::WHITE)
-                            .strong(),
-                        )
-                        .fill(Color32::from_rgb(5, 150, 105))
-                        .stroke(Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(99))
-                        .min_size(Vec2::new(186.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    self.navigate_to(ActiveView::Share);
-                }
             });
         });
 
@@ -3493,21 +3577,21 @@ impl XShareApp {
                 {
                     self.disconnect();
                 }
-                if ui.button("↻ Refresh").clicked() {
+                if ui.button("Refresh").clicked() {
                     self.refresh_dir(self.current_path.clone());
                 }
                 if ui
-                    .add_enabled(self.active_cancel.is_none(), egui::Button::new("⬆ Upload"))
+                    .add_enabled(self.active_cancel.is_none(), egui::Button::new("Upload"))
                     .clicked()
                 {
                     if let Some(files) = rfd::FileDialog::new().pick_files() {
                         self.start_upload_paths(files);
                     }
                 }
-                if ui.selectable_label(!self.view_grid, "☰").on_hover_text("List view").clicked() {
+                if ui.selectable_label(!self.view_grid, "List").on_hover_text("List view").clicked() {
                     self.view_grid = false;
                 }
-                if ui.selectable_label(self.view_grid, "▦").on_hover_text("Grid preview").clicked() {
+                if ui.selectable_label(self.view_grid, "Grid").on_hover_text("Grid preview").clicked() {
                     self.view_grid = true;
                 }
             });
@@ -3612,19 +3696,19 @@ impl XShareApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let gap = 12.0_f32;
+                    let gap = 8.0_f32;
                     let avail_w = (ui.available_width() - 10.0).max(300.0);
-                    let target_w = 176.0_f32;
+                    let target_w = 148.0_f32;
                     let cols = ((avail_w + gap) / (target_w + gap))
                         .floor()
-                        .clamp(2.0, 6.0) as usize;
+                        .clamp(2.0, 7.0) as usize;
                     let card_w = ((avail_w - (cols as f32 - 1.0) * gap) / cols as f32)
                         .floor()
-                        .max(132.0);
-                    let card_pad = 8.0_f32;
-                    let preview_h = 98.0_f32;
-                    let bottom_h = 36.0_f32;
-                    let card_h = card_pad + preview_h + 8.0 + bottom_h + card_pad;
+                        .max(122.0);
+                    let card_pad = 6.0_f32;
+                    let preview_h = 54.0_f32;
+                    let bottom_h = 32.0_f32;
+                    let card_h = card_pad + preview_h + 6.0 + bottom_h + card_pad;
 
                     for row in filtered.chunks(cols) {
                         ui.horizontal(|ui| {
@@ -3637,10 +3721,10 @@ impl XShareApp {
                                 );
                                 let more_rect = egui::Rect::from_min_size(
                                     egui::pos2(
-                                        card_rect.right() - card_pad - 26.0,
-                                        card_rect.top() + card_pad + preview_h + 8.0 + 5.0,
+                                        card_rect.right() - card_pad - 22.0,
+                                        card_rect.top() + card_pad + preview_h + 6.0 + 4.0,
                                     ),
-                                    Vec2::new(26.0, 26.0),
+                                    Vec2::new(22.0, 24.0),
                                 );
                                 let card_resp = ui
                                     .interact(
@@ -3663,7 +3747,7 @@ impl XShareApp {
                                 let is_hovered = card_resp.hovered() || more_resp.hovered();
                                 painter.rect(
                                     card_rect,
-                                    egui::CornerRadius::same(16),
+                                    egui::CornerRadius::same(12),
                                     if is_hovered { card_hover } else { card_fill },
                                     Stroke::new(
                                         1.0_f32,
@@ -3676,41 +3760,40 @@ impl XShareApp {
                                     egui::StrokeKind::Inside,
                                 );
 
-                                // Full-width rounded preview box (matching Android EntryPreviewBox)
+                                // Compact rounded preview box
                                 let preview_rect = egui::Rect::from_min_size(
                                     card_rect.min + egui::vec2(card_pad, card_pad),
                                     Vec2::new(card_w - card_pad * 2.0, preview_h),
                                 );
                                 painter.rect_filled(
                                     preview_rect,
-                                    egui::CornerRadius::same(12),
+                                    egui::CornerRadius::same(8),
                                     vis.bg,
                                 );
 
                                 if entry.is_dir {
-                                    // Folders show a large centered amber folder icon with no badge pill (matches Android)
                                     draw_entry_icon(
                                         painter,
                                         preview_rect.center(),
-                                        40.0,
+                                        28.0,
                                         vis.kind,
                                         vis.fg,
                                     );
                                 } else {
                                     let icon_center =
-                                        egui::pos2(preview_rect.center().x, preview_rect.center().y - 10.0);
-                                    draw_entry_icon(painter, icon_center, 34.0, vis.kind, vis.fg);
+                                        egui::pos2(preview_rect.center().x, preview_rect.center().y - 7.0);
+                                    draw_entry_icon(painter, icon_center, 22.0, vis.kind, vis.fg);
 
                                     let badge_galley = painter.layout_no_wrap(
                                         vis.badge.clone(),
-                                        egui::FontId::proportional(10.0),
+                                        egui::FontId::proportional(9.0),
                                         vis.fg,
                                     );
-                                    let pill_size = badge_galley.size() + egui::vec2(12.0, 4.0);
+                                    let pill_size = badge_galley.size() + egui::vec2(10.0, 2.5);
                                     let pill_rect = egui::Rect::from_center_size(
                                         egui::pos2(
                                             preview_rect.center().x,
-                                            preview_rect.center().y + 22.0,
+                                            preview_rect.center().y + 15.0,
                                         ),
                                         pill_size,
                                     );
@@ -3722,7 +3805,7 @@ impl XShareApp {
                                     );
                                     painter.rect_filled(
                                         pill_rect,
-                                        egui::CornerRadius::same(6),
+                                        egui::CornerRadius::same(5),
                                         pill_bg,
                                     );
                                     painter.galley(
@@ -3734,15 +3817,15 @@ impl XShareApp {
 
                                 // Bottom row: truncated name + subtitle on left, painted 3-dot button on right
                                 let text_left = card_rect.left() + card_pad + 2.0;
-                                let text_top = preview_rect.bottom() + 8.0;
-                                let text_w = (more_rect.left() - text_left - 4.0).max(24.0);
+                                let text_top = preview_rect.bottom() + 6.0;
+                                let text_w = (more_rect.left() - text_left - 3.0).max(24.0);
                                 let name_rect = egui::Rect::from_min_size(
                                     egui::pos2(text_left, text_top),
-                                    Vec2::new(text_w, 18.0),
+                                    Vec2::new(text_w, 16.0),
                                 );
                                 let sub_rect = egui::Rect::from_min_size(
-                                    egui::pos2(text_left, text_top + 18.0),
-                                    Vec2::new(text_w, 16.0),
+                                    egui::pos2(text_left, text_top + 16.0),
+                                    Vec2::new(text_w, 14.0),
                                 );
 
                                 let mut name_job = egui::text::LayoutJob::single_section(
@@ -4707,7 +4790,7 @@ impl XShareApp {
             self.local_picker = None;
         }
 
-        // 6. Classic Windows File Explorer-style Progress Popup (NO spinner, %, MB/s, ETA, upper-right X only)
+        // 6. Sleek dark circular progress ring for Download, Move & Upload (instant dismiss on Cancel)
         let active_prog = self.progress.lock().ok().and_then(|g| g.clone());
         if let Some(prog) = active_prog {
             let mut cancel_clicked = false;
@@ -4718,12 +4801,17 @@ impl XShareApp {
             } else {
                 "Downloading"
             };
-            let title = if prog.total_files > 1 {
-                format!("{verb} ({} of {})", prog.file_index, prog.total_files)
-            } else if !prog.dest_label.is_empty() {
-                format!("{verb} to {}", prog.dest_label)
+            let cancel_lbl = if prog.is_upload {
+                "Cancel Upload"
+            } else if prog.is_move {
+                "Cancel Move"
             } else {
-                format!("{verb}…")
+                "Cancel Download"
+            };
+            let title_line = if prog.total_files > 1 {
+                format!("{} ({} of {})", prog.file_name, prog.file_index, prog.total_files)
+            } else {
+                prog.file_name.clone()
             };
             let frac = if prog.total_bytes > 0 {
                 (prog.bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
@@ -4731,73 +4819,175 @@ impl XShareApp {
                 0.0
             };
             let pct = (frac * 100.0).round() as u32;
+            let speed_str = if prog.speed_bps > 0.0 {
+                format_speed_mbps(prog.speed_bps)
+            } else {
+                "Calculating…".to_string()
+            };
+            let eta_str = match prog.eta_secs {
+                Some(0) => "Almost done".to_string(),
+                Some(s) if s < 60 => format!("{s}s left"),
+                Some(s) => format!("{}m {}s left", s / 60, s % 60),
+                None => String::new(),
+            };
+            let prog_frame = egui::Frame::new()
+                .fill(Color32::from_rgb(22, 22, 25))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 45, 52)))
+                .corner_radius(egui::CornerRadius::same(22))
+                .inner_margin(egui::Margin::symmetric(24, 18));
 
             egui::Window::new("transfer_progress_classic")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size([420.0, 0.0])
+                .frame(prog_frame)
+                .fixed_size([304.0, 0.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.vertical_centered(|ui| {
+                        // Compact header: filename + subtitle
                         ui.add(
-                            egui::Label::new(RichText::new(&title).size(14.5).strong()).truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if close_x_button(ui, "prog_cancel_x", "Cancel").clicked() {
-                                cancel_clicked = true;
-                            }
-                        });
-                    });
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("{pct}% complete"))
-                            .size(20.0)
-                            .strong()
-                            .color(Color32::from_rgb(5, 150, 105)),
-                    );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .fill(Color32::from_rgb(16, 185, 129))
-                            .desired_height(18.0),
-                    );
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(format!("Name: {}", prog.file_name)).small())
+                            egui::Label::new(
+                                RichText::new(&title_line)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(241, 245, 249)),
+                            )
                             .truncate(),
-                    );
-                    let speed_str = if prog.speed_bps > 0.0 {
-                        format_speed_mbps(prog.speed_bps)
-                    } else {
-                        "Calculating…".to_string()
-                    };
-                    let eta_str = match prog.eta_secs {
-                        Some(0) => "Less than 1 second".to_string(),
-                        Some(s) if s < 60 => format!("About {s} seconds"),
-                        Some(s) => format!("About {}m {}s", s / 60, s % 60),
-                        None => "Calculating…".to_string(),
-                    };
-                    ui.label(RichText::new(format!("Speed: {speed_str}")).small().monospace());
-                    ui.label(RichText::new(format!("Time remaining: {eta_str}")).small().monospace());
-                    ui.label(
-                        RichText::new(format!(
-                            "Transferred: {} / {}",
-                            format_size(prog.bytes),
-                            format_size(prog.total_bytes)
-                        ))
-                        .small()
-                        .monospace()
-                        .color(Color32::GRAY),
-                    );
+                        );
+                        let sub = if !prog.dest_label.is_empty() {
+                            format!("{verb} to {}", prog.dest_label)
+                        } else {
+                            verb.to_string()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sub)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(12.0);
+
+                        // Circular coral-gradient progress ring matching user reference screenshot
+                        let ring_size = 204.0_f32;
+                        let (ring_rect, _) = ui.allocate_exact_size(
+                            Vec2::splat(ring_size),
+                            egui::Sense::hover(),
+                        );
+                        let center = ring_rect.center();
+                        let r = ring_size * 0.43;
+                        let stroke_w = 12.5_f32;
+                        let painter = ui.painter();
+
+                        // Dark subtle background track
+                        painter.circle_stroke(
+                            center,
+                            r,
+                            Stroke::new(stroke_w, Color32::from_rgb(42, 42, 47)),
+                        );
+
+                        // Rounded gradient progress arc starting at 12 o'clock (-90°)
+                        if frac > 0.002 {
+                            let steps = ((frac * 96.0).ceil() as usize).max(2);
+                            let start_a = -std::f32::consts::FRAC_PI_2;
+                            let span = frac * std::f32::consts::TAU;
+                            let c_top = Color32::from_rgb(246, 164, 142); // warm coral peach
+                            let c_mid = Color32::from_rgb(227, 124, 104); // salmon coral
+                            let c_end = Color32::from_rgb(168, 82, 82);   // muted rose
+                            let lerp = |a: u8, b: u8, u: f32| -> u8 {
+                                (a as f32 + (b as f32 - a as f32) * u).round().clamp(0.0, 255.0) as u8
+                            };
+                            let arc_col = |u: f32| -> Color32 {
+                                if u < 0.5 {
+                                    let k = u * 2.0;
+                                    Color32::from_rgb(
+                                        lerp(c_top.r(), c_mid.r(), k),
+                                        lerp(c_top.g(), c_mid.g(), k),
+                                        lerp(c_top.b(), c_mid.b(), k),
+                                    )
+                                } else {
+                                    let k = (u - 0.5) * 2.0;
+                                    Color32::from_rgb(
+                                        lerp(c_mid.r(), c_end.r(), k),
+                                        lerp(c_mid.g(), c_end.g(), k),
+                                        lerp(c_mid.b(), c_end.b(), k),
+                                    )
+                                }
+                            };
+                            // Round cap at start
+                            let p_start = egui::pos2(center.x + start_a.cos() * r, center.y + start_a.sin() * r);
+                            painter.circle_filled(p_start, stroke_w * 0.5, c_top);
+                            for s in 0..steps {
+                                let u0 = s as f32 / steps as f32;
+                                let u1 = (s + 1) as f32 / steps as f32;
+                                let a0 = start_a + u0 * span;
+                                let a1 = start_a + u1 * span;
+                                let p0 = egui::pos2(center.x + a0.cos() * r, center.y + a0.sin() * r);
+                                let p1 = egui::pos2(center.x + a1.cos() * r, center.y + a1.sin() * r);
+                                painter.line_segment([p0, p1], Stroke::new(stroke_w, arc_col(u1)));
+                            }
+                            // Round cap at end
+                            let end_a = start_a + span;
+                            let p_end = egui::pos2(center.x + end_a.cos() * r, center.y + end_a.sin() * r);
+                            painter.circle_filled(p_end, stroke_w * 0.5, arc_col(1.0));
+                        }
+
+                        // Centered metrics inside the circle
+                        painter.text(
+                            center - egui::vec2(0.0, 18.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{pct}%"),
+                            egui::FontId::proportional(34.0),
+                            Color32::from_rgb(245, 245, 247),
+                        );
+                        painter.text(
+                            center + egui::vec2(0.0, 14.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{} / {}", format_size(prog.bytes), format_size(prog.total_bytes)),
+                            egui::FontId::proportional(12.5),
+                            Color32::from_rgb(161, 161, 170),
+                        );
+                        let speed_line = if eta_str.is_empty() {
+                            speed_str
+                        } else {
+                            format!("{speed_str}  •  {eta_str}")
+                        };
+                        painter.text(
+                            center + egui::vec2(0.0, 34.0),
+                            egui::Align2::CENTER_CENTER,
+                            speed_line,
+                            egui::FontId::proportional(11.5),
+                            Color32::from_rgb(142, 142, 152),
+                        );
+
+                        ui.add_space(12.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(cancel_lbl)
+                                        .size(13.5)
+                                        .color(Color32::from_rgb(161, 161, 170)),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .min_size(Vec2::new(148.0, 30.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                    });
                 });
             if cancel_clicked {
                 self.cancel_active_transfer();
             }
         }
 
-        // 7. Built-in X-Share Image Viewer (zoom, pan, fullscreen, upper-right X; docs open externally)
+        // 7. Built-in X-Share Image Viewer (zoom, pan, fullscreen, visible dark-styled controls; docs open externally)
         let mut close_img = false;
         let mut toggle_fs_cmd: Option<bool> = None;
         let mut open_ext_url: Option<String> = None;
@@ -4819,69 +5009,121 @@ impl XShareApp {
             }
 
             let screen = ctx.screen_rect();
+            let iv_btn = |label: &str| {
+                egui::Button::new(RichText::new(label).color(Color32::WHITE).size(12.0).strong())
+                    .fill(Color32::from_rgb(30, 41, 59))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(71, 85, 105)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .min_size(Vec2::new(28.0, 28.0))
+            };
             egui::Area::new(egui::Id::new("xshare_image_viewer_overlay"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let bg_rect = screen;
-                    ui.painter().rect_filled(bg_rect, 0.0, Color32::from_rgba_unmultiplied(6, 11, 22, 244));
+                    ui.painter().rect_filled(bg_rect, 0.0, Color32::from_rgba_unmultiplied(6, 11, 22, 248));
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bg_rect), |ui| {
-                        // Top bar
-                        let header_h = 48.0;
-                        let footer_h = if iv.fullscreen { 0.0 } else { 44.0 };
-                        let pad = if iv.fullscreen { 0.0 } else { 14.0 };
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(11, 17, 32, 225))
-                            .inner_margin(egui::Margin::symmetric(14, 8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(screen.width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_max_width((screen.width() - 280.0).max(160.0));
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&iv.name).color(Color32::WHITE).strong().size(14.0),
-                                            )
-                                            .truncate(),
-                                        );
-                                        let meta = if let Some([w, h]) = iv.dims {
-                                            format!("{w}×{h} • {} • X-Share Viewer", format_size(iv.size))
-                                        } else {
-                                            format!("{} • X-Share Viewer", format_size(iv.size))
-                                        };
-                                        ui.label(
-                                            RichText::new(meta)
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(148, 163, 184)),
-                                        );
-                                    });
+                        // Top bar with guaranteed contrast in BOTH Light and Dark app themes
+                        let header_h = 52.0;
+                        let footer_h = if iv.fullscreen { 0.0 } else { 40.0 };
+                        let pad = if iv.fullscreen { 0.0 } else { 10.0 };
+                        let header_rect = egui::Rect::from_min_size(
+                            screen.min,
+                            Vec2::new(screen.width(), header_h),
+                        );
+                        ui.painter().rect_filled(
+                            header_rect,
+                            0.0,
+                            Color32::from_rgb(13, 19, 34),
+                        );
+                        ui.painter().line_segment(
+                            [header_rect.left_bottom(), header_rect.right_bottom()],
+                            Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 72)),
+                        );
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new().max_rect(header_rect.shrink2(egui::vec2(14.0, 6.0))),
+                            |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    // Right-aligned controls first so they never get pushed off-screen
+                                    let right_w = 340.0_f32.min(screen.width() * 0.58);
+                                    let left_w = (header_rect.width() - 28.0 - right_w - 8.0).max(80.0);
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                                            ui.cursor().min,
+                                            Vec2::new(left_w, 38.0),
+                                        )),
+                                        |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&iv.name)
+                                                            .color(Color32::from_rgb(248, 250, 252))
+                                                            .strong()
+                                                            .size(13.5),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let meta = if let Some([w, h]) = iv.dims {
+                                                    format!("{w}x{h} • {} • X-Share Viewer", format_size(iv.size))
+                                                } else {
+                                                    format!("{} • X-Share Viewer", format_size(iv.size))
+                                                };
+                                                ui.label(
+                                                    RichText::new(meta)
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                );
+                                            });
+                                        },
+                                    );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if close_x_button(ui, "img_viewer_close", "Close (Esc)").clicked() {
+                                        // Explicit crisp white X button (always visible regardless of Light/Dark app theme)
+                                        let (x_rect, x_resp) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), egui::Sense::click());
+                                        let x_resp = x_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Close (Esc)");
+                                        let x_bg = if x_resp.hovered() {
+                                            Color32::from_rgb(220, 38, 38)
+                                        } else {
+                                            Color32::from_rgb(30, 41, 59)
+                                        };
+                                        ui.painter().rect_filled(x_rect, egui::CornerRadius::same(8), x_bg);
+                                        ui.painter().rect_stroke(
+                                            x_rect,
+                                            egui::CornerRadius::same(8),
+                                            Stroke::new(1.0_f32, if x_resp.hovered() { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(71, 85, 105) }),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let xc = x_rect.center();
+                                        let d = 5.5_f32;
+                                        let xs = Stroke::new(2.0_f32, Color32::WHITE);
+                                        ui.painter().line_segment([egui::pos2(xc.x - d, xc.y - d), egui::pos2(xc.x + d, xc.y + d)], xs);
+                                        ui.painter().line_segment([egui::pos2(xc.x + d, xc.y - d), egui::pos2(xc.x - d, xc.y + d)], xs);
+                                        if x_resp.clicked() {
                                             close_img = true;
                                         }
-                                        let fs_lbl = if iv.fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
-                                        if ui
-                                            .button(RichText::new(fs_lbl).color(Color32::WHITE).size(12.0))
-                                            .clicked()
-                                        {
+
+                                        ui.add_space(4.0);
+                                        let fs_lbl = if iv.fullscreen { "Exit Full" } else { "Fullscreen" };
+                                        if ui.add(iv_btn(fs_lbl)).clicked() {
                                             iv.fullscreen = !iv.fullscreen;
                                             toggle_fs_cmd = Some(iv.fullscreen);
                                         }
                                         if iv.texture.is_some() {
-                                            if ui.button(RichText::new("Reset").color(Color32::WHITE).size(12.0)).clicked() {
+                                            if ui.add(iv_btn("Reset")).clicked() {
                                                 iv.zoom = 1.0;
                                                 iv.pan = Vec2::ZERO;
                                             }
-                                            if ui.button(RichText::new("+").color(Color32::WHITE).strong()).clicked() {
+                                            if ui.add(iv_btn("+")).on_hover_text("Zoom in").clicked() {
                                                 iv.zoom = (iv.zoom * 1.25).clamp(0.25, 8.0);
                                             }
                                             ui.label(
                                                 RichText::new(format!("{}%", (iv.zoom * 100.0).round() as i32))
-                                                    .color(Color32::from_rgb(203, 213, 225))
+                                                    .color(Color32::from_rgb(226, 232, 240))
                                                     .monospace()
                                                     .size(11.5),
                                             );
-                                            if ui.button(RichText::new("−").color(Color32::WHITE).strong()).clicked() {
+                                            if ui.add(iv_btn("-")).on_hover_text("Zoom out").clicked() {
                                                 iv.zoom = (iv.zoom / 1.25).clamp(0.25, 8.0);
                                                 if iv.zoom <= 1.01 {
                                                     iv.pan = Vec2::ZERO;
@@ -4890,7 +5132,8 @@ impl XShareApp {
                                         }
                                     });
                                 });
-                            });
+                            },
+                        );
 
                         // Main canvas
                         let canvas_h = (screen.height() - header_h - footer_h - pad).max(120.0);
@@ -5023,7 +5266,9 @@ impl eframe::App for XShareApp {
 
         self.poll_background();
         self.drain_messages();
-        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        let animating = matches!(self.view, ActiveView::Home | ActiveView::Browse | ActiveView::Share)
+            || self.active_cancel.is_some();
+        ctx.request_repaint_after(std::time::Duration::from_millis(if animating { 20 } else { 150 }));
 
         self.render_menu_drawer(ctx);
 
@@ -5039,7 +5284,7 @@ impl eframe::App for XShareApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let back_btn = egui::Button::new(
-                        RichText::new("← Back")
+                        RichText::new("< Back")
                             .size(13.5)
                             .strong()
                             .color(Color32::from_rgb(37, 99, 235)),
@@ -5064,7 +5309,7 @@ impl eframe::App for XShareApp {
                         };
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("ⓘ Tips").size(12.5).strong().color(tips_fg))
+                                egui::Button::new(RichText::new("Tips").size(12.5).strong().color(tips_fg))
                                     .fill(tips_bg)
                                     .stroke(Stroke::NONE)
                                     .corner_radius(egui::CornerRadius::same(99))

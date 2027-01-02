@@ -1094,10 +1094,45 @@ mod windows_impl {
 
         init_winrt_mta();
         let mut last_unreachable = false;
+        let find_service_in = |dev: &BluetoothLEDevice, mode: BluetoothCacheMode| -> Option<windows::Devices::Bluetooth::GenericAttributeProfile::GattDeviceService> {
+            // 1. Try UUID-filtered query first
+            if let Ok(op) = dev.GetGattServicesForUuidWithCacheModeAsync(XSHARE_SERVICE_GUID, mode) {
+                if let Ok(res) = op.get() {
+                    if res.Status().ok() == Some(GattCommunicationStatus::Success) {
+                        if let Ok(svcs) = res.Services() {
+                            if svcs.Size().unwrap_or(0) >= 1 {
+                                if let Ok(s) = svcs.GetAt(0) {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Fallback: full GATT table enumeration (fixes RealmeUI/ColorOS/OneUI returning empty for UUID filter)
+            if let Ok(op) = dev.GetGattServicesWithCacheModeAsync(mode) {
+                if let Ok(res) = op.get() {
+                    if res.Status().ok() == Some(GattCommunicationStatus::Success) {
+                        if let Ok(svcs) = res.Services() {
+                            let count = svcs.Size().unwrap_or(0);
+                            for idx in 0..count {
+                                if let Ok(s) = svcs.GetAt(idx) {
+                                    if s.Uuid().ok() == Some(XSHARE_SERVICE_GUID) {
+                                        return Some(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
         let (dev, svc) = {
             let mut found = None;
             let mut last_err = String::new();
-            for attempt in 0..3 {
+            for attempt in 0..4 {
                 let Ok(dev_op) = BluetoothLEDevice::FromBluetoothAddressAsync(addr) else {
                     last_err = "BLE device lookup failed.".into();
                     break;
@@ -1106,67 +1141,35 @@ mod windows_impl {
                     Ok(d) => d,
                     Err(e) => {
                         last_err = format!("Could not open BLE device: {e}");
-                        if attempt < 2 {
-                            std::thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 900 }));
+                        if attempt < 3 {
+                            std::thread::sleep(Duration::from_millis(450 + attempt * 300));
                             continue;
                         }
                         break;
                     }
                 };
-                let svcs_res = dev
-                    .GetGattServicesForUuidWithCacheModeAsync(
-                        XSHARE_SERVICE_GUID,
-                        BluetoothCacheMode::Uncached,
-                    )
-                    .map_err(|e| format!("BLE service discovery start failed: {e}"))?
-                    .get()
-                    .map_err(|e| format!("BLE service discovery failed: {e}"))?;
-                let mut status = svcs_res.Status().map_err(|e| e.to_string())?;
-                let mut svcs_opt = if status == GattCommunicationStatus::Success {
-                    svcs_res.Services().ok()
-                } else {
-                    None
-                };
-                if status == GattCommunicationStatus::Unreachable && attempt == 2 {
-                    if let Ok(cached_op) = dev.GetGattServicesForUuidWithCacheModeAsync(
-                        XSHARE_SERVICE_GUID,
-                        BluetoothCacheMode::Cached,
-                    ) {
-                        if let Ok(cached_res) = cached_op.get() {
-                            if let Ok(st) = cached_res.Status() {
-                                if st == GattCommunicationStatus::Success {
-                                    status = st;
-                                    svcs_opt = cached_res.Services().ok();
-                                }
-                            }
-                        }
+                if let Some(svc) = find_service_in(&dev, BluetoothCacheMode::Uncached) {
+                    found = Some((dev, svc));
+                    break;
+                }
+                if attempt >= 2 {
+                    if let Some(svc) = find_service_in(&dev, BluetoothCacheMode::Cached) {
+                        found = Some((dev, svc));
+                        break;
                     }
                 }
-                if status == GattCommunicationStatus::Success {
-                    if let Some(svcs) = svcs_opt {
-                        if svcs.Size().unwrap_or(0) >= 1 {
-                            let svc = svcs.GetAt(0).map_err(|e| e.to_string())?;
-                            found = Some((dev, svc));
-                            break;
-                        }
-                    }
-                    let _ = dev.Close();
-                    return Err("X-Share BLE GATT service not found on peer.".into());
-                }
-                last_unreachable = status == GattCommunicationStatus::Unreachable;
-                last_err = format!("BLE service unreachable (status {:?}).", Some(status));
+                last_unreachable = true;
+                last_err = "X-Share BLE GATT service not found on peer (keep Share Device open with Bluetooth ON).".into();
                 let _ = dev.Close();
-                if last_unreachable && attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 900 }));
-                    continue;
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(500 + attempt * 300));
                 }
-                break;
             }
             match found {
                 Some(pair) => pair,
                 None => {
                     return Err(if last_unreachable {
-                        "UNREACHABLE: Could not reach X-Share over Bluetooth. Keep Share Device open (Server started) with Bluetooth ON and devices close, then tap again.".into()
+                        "UNREACHABLE: Could not find or reach X-Share GATT service on peer. Keep Share Device open on the phone (Bluetooth ON, not already connected to another device), then tap again.".into()
                     } else {
                         last_err
                     });
@@ -1174,21 +1177,40 @@ mod windows_impl {
             }
         };
 
+        let find_char_in = |target_uuid: windows::core::GUID| -> Result<windows::Devices::Bluetooth::GenericAttributeProfile::GattCharacteristic, String> {
+            for mode in [BluetoothCacheMode::Uncached, BluetoothCacheMode::Cached] {
+                if let Ok(op) = svc.GetCharacteristicsForUuidWithCacheModeAsync(target_uuid, mode) {
+                    if let Ok(res) = op.get() {
+                        if let Ok(chars) = res.Characteristics() {
+                            if chars.Size().unwrap_or(0) >= 1 {
+                                if let Ok(c) = chars.GetAt(0) {
+                                    return Ok(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(op) = svc.GetCharacteristicsWithCacheModeAsync(mode) {
+                    if let Ok(res) = op.get() {
+                        if let Ok(chars) = res.Characteristics() {
+                            let count = chars.Size().unwrap_or(0);
+                            for idx in 0..count {
+                                if let Ok(c) = chars.GetAt(idx) {
+                                    if c.Uuid().ok() == Some(target_uuid) {
+                                        return Ok(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err("Required X-Share BLE characteristic missing on peer.".into())
+        };
+
         let result = (|| -> Result<String, String> {
             let gatt_res = (|| -> Result<String, String> {
-                let hs_res = svc
-                    .GetCharacteristicsForUuidWithCacheModeAsync(
-                        XSHARE_CHAR_HANDSHAKE_GUID,
-                        BluetoothCacheMode::Uncached,
-                    )
-                    .map_err(|e| format!("BLE handshake characteristic lookup failed: {e}"))?
-                    .get()
-                    .map_err(|e| format!("BLE handshake characteristic failed: {e}"))?;
-                let hs_chars = hs_res.Characteristics().map_err(|e| e.to_string())?;
-                if hs_chars.Size().map_err(|e| e.to_string())? < 1 {
-                    return Err("BLE handshake characteristic missing.".into());
-                }
-                let hs_char = hs_chars.GetAt(0).map_err(|e| e.to_string())?;
+                let hs_char = find_char_in(XSHARE_CHAR_HANDSHAKE_GUID)?;
 
                 let write_bytes = |data: &[u8]| -> Result<(), String> {
                     let writer = DataWriter::new().map_err(|e| e.to_string())?;
@@ -1207,19 +1229,7 @@ mod windows_impl {
 
                 write_bytes(init_json.as_bytes())?;
 
-                let cred_res = svc
-                    .GetCharacteristicsForUuidWithCacheModeAsync(
-                        XSHARE_CHAR_CREDENTIAL_GUID,
-                        BluetoothCacheMode::Uncached,
-                    )
-                    .map_err(|e| format!("BLE credential characteristic lookup failed: {e}"))?
-                    .get()
-                    .map_err(|e| format!("BLE credential characteristic failed: {e}"))?;
-                let cred_chars = cred_res.Characteristics().map_err(|e| e.to_string())?;
-                if cred_chars.Size().map_err(|e| e.to_string())? < 1 {
-                    return Err("BLE credential characteristic missing.".into());
-                }
-                let cred_char = cred_chars.GetAt(0).map_err(|e| e.to_string())?;
+                let cred_char = find_char_in(XSHARE_CHAR_CREDENTIAL_GUID)?;
 
                 let read_chunk = || -> Result<String, String> {
                     let r_res = cred_char

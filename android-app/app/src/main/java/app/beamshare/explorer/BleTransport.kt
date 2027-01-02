@@ -292,7 +292,48 @@ object BleTransport {
         _advertiseError.value = null
 
         return try {
+            val adv = adapter.bluetoothLeAdvertiser ?: run {
+                _advertisingActive.value = false
+                _advertiseError.value = "This phone does not support BLE advertising."
+                stopHostAdvertising()
+                return false
+            }
+            // Strictly non-secret metadata only — NO Wi-Fi password or pairing token in advertisements!
+            val safeMeta = try {
+                RustServerBridge.createBleAdvertisementJson(hosting, hotspotCapable)
+            } catch (_: Throwable) {
+                "{}"
+            }
+            val tagBytes = try {
+                JSONObject(safeMeta).optString("session_tag", "xshare").take(8).toByteArray(Charsets.UTF_8)
+            } catch (_: Throwable) {
+                "xshare".toByteArray(Charsets.UTF_8)
+            }
+
+            val advStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+            lateinit var serverRef: BluetoothGattServer
             val server = mgr.openGattServer(context.applicationContext, object : BluetoothGattServerCallback() {
+                override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+                    if (service?.uuid != SERVICE_UUID) return
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        if (advStarted.compareAndSet(false, true)) {
+                            mainHandler.post {
+                                if (gattServer === serverRef) {
+                                    try {
+                                        launchAdvertising(adv, includeNameInScanResp = true, tagBytes = tagBytes)
+                                    } catch (e: Throwable) {
+                                        _advertisingActive.value = false
+                                        _advertiseError.value = "BLE advertise failed: ${e.message}"
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        _advertisingActive.value = false
+                        _advertiseError.value = "BLE GATT service failed to register (status $status)."
+                    }
+                }
+
                 override fun onCharacteristicWriteRequest(
                     device: BluetoothDevice?,
                     requestId: Int,
@@ -348,6 +389,7 @@ object BleTransport {
                     }
                 }
             }) ?: return false
+            serverRef = server
 
             val svc = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
             val handshakeChar = BluetoothGattCharacteristic(
@@ -362,27 +404,24 @@ object BleTransport {
             )
             svc.addCharacteristic(handshakeChar)
             svc.addCharacteristic(credChar)
-            server.addService(svc)
             gattServer = server
-
-            val adv = adapter.bluetoothLeAdvertiser ?: run {
-                _advertisingActive.value = false
-                _advertiseError.value = "This phone does not support BLE advertising."
+            val added = server.addService(svc)
+            if (!added) {
                 stopHostAdvertising()
+                _advertiseError.value = "Could not add X-Share BLE GATT service."
                 return false
             }
-            // Strictly non-secret metadata only — NO Wi-Fi password or pairing token in advertisements!
-            val safeMeta = try {
-                RustServerBridge.createBleAdvertisementJson(hosting, hotspotCapable)
-            } catch (_: Throwable) {
-                "{}"
-            }
-            val tagBytes = try {
-                JSONObject(safeMeta).optString("session_tag", "xshare").take(8).toByteArray(Charsets.UTF_8)
-            } catch (_: Throwable) {
-                "xshare".toByteArray(Charsets.UTF_8)
-            }
-            launchAdvertising(adv, includeNameInScanResp = true, tagBytes = tagBytes)
+            // Safety fallback for OEM ROMs that occasionally skip onServiceAdded callback
+            mainHandler.postDelayed({
+                if (gattServer === serverRef && advStarted.compareAndSet(false, true)) {
+                    try {
+                        launchAdvertising(adv, includeNameInScanResp = true, tagBytes = tagBytes)
+                    } catch (e: Throwable) {
+                        _advertisingActive.value = false
+                        _advertiseError.value = "BLE advertise failed: ${e.message}"
+                    }
+                }
+            }, 900L)
             true
         } catch (e: Throwable) {
             stopHostAdvertising()
@@ -582,6 +621,7 @@ object BleTransport {
         }
         val assembledAck = StringBuilder()
         var pendingPageWrite = false
+        var retriedDiscovery = false
         val gattCallback = object : BluetoothGattCallback() {
             private fun finishWithAck(gatt: BluetoothGatt, fullAck: String) {
                 try {
@@ -675,6 +715,22 @@ object BleTransport {
                 val svc = gatt.getService(SERVICE_UUID)
                 val hs = svc?.getCharacteristic(CHAR_HANDSHAKE_UUID)
                 if (svc == null || hs == null) {
+                    if (!retriedDiscovery) {
+                        retriedDiscovery = true
+                        try {
+                            gatt.javaClass.getMethod("refresh").invoke(gatt)
+                        } catch (_: Throwable) {
+                        }
+                        mainHandler.postDelayed({
+                            try {
+                                gatt.discoverServices()
+                            } catch (_: Throwable) {
+                                try { gatt.close() } catch (_: Throwable) {}
+                                onError("Peer does not expose X-Share BLE handshake service.")
+                            }
+                        }, 350L)
+                        return
+                    }
                     gatt.close()
                     onError("Peer does not expose X-Share BLE handshake service.")
                     return

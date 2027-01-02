@@ -857,70 +857,71 @@ internal fun RadarField(
     Box(modifier = Modifier.size(size), contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val center = Offset(this.size.width / 2f, this.size.height / 2f)
-            val maxR = this.size.minDimension * 0.48f
+            val maxR = this.size.minDimension * 0.46f
 
-            // Subtle guide rings
-            for (f in listOf(0.42f, 0.70f, 0.96f)) {
-                drawCircle(
-                    color = accent.copy(alpha = 0.14f),
-                    radius = maxR * f,
-                    center = center,
-                    style = Stroke(width = 1.2.dp.toPx())
-                )
-            }
-
-            if (active) {
-                // Pulsing ambient center glow
-                val gScale = if (reduce) 1f else glowPulse
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.08f), Color.Transparent),
-                        center = center,
-                        radius = maxR * 0.72f * gScale
-                    ),
-                    radius = maxR * 0.72f * gScale,
-                    center = center
-                )
-
-                // 3 staggered expanding circular waves
-                if (!reduce) {
-                    for (i in 0 until 3) {
-                        val p = (waveClock + i / 3f) % 1f
-                        val r = maxR * (0.24f + p * 0.74f)
-                        val alpha = ((1f - p).pow(1.4f) * 0.62f).coerceIn(0f, 1f)
-                        drawCircle(
-                            color = accent.copy(alpha = alpha),
-                            radius = r,
-                            center = center,
-                            style = Stroke(width = 2.dp.toPx())
-                        )
-                    }
-
-                    // Rotating scanning light wedge + bright leading line
-                    val sweepR = maxR * 0.92f
-                    val topLeft = Offset(center.x - sweepR, center.y - sweepR)
-                    val arcSize = Size(sweepR * 2f, sweepR * 2f)
-                    drawArc(
-                        color = accent.copy(alpha = 0.16f),
-                        startAngle = sweepDeg - 52f,
-                        sweepAngle = 52f,
-                        useCenter = true,
-                        topLeft = topLeft,
-                        size = arcSize
-                    )
-                    val rad = sweepDeg * (PI / 180.0)
-                    val tip = Offset(
-                        center.x + (cos(rad) * sweepR).toFloat(),
-                        center.y + (sin(rad) * sweepR).toFloat()
-                    )
-                    drawLine(
-                        color = accent.copy(alpha = 0.75f),
-                        start = center,
-                        end = tip,
-                        strokeWidth = 2.dp.toPx(),
-                        cap = StrokeCap.Round
+            // Subtle soft expanding ripple waves behind the 3 main pastel circles
+            if (active && !reduce) {
+                for (i in 0 until 2) {
+                    val p = (waveClock + i * 0.5f) % 1f
+                    val ripR = maxR * (0.50f + p * 0.56f)
+                    val ripA = ((1f - p).pow(1.5f) * 0.42f).coerceIn(0f, 1f)
+                    drawCircle(
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color(0xFF8EB8FF).copy(alpha = ripA), Color(0xFFA6E3FF).copy(alpha = ripA)),
+                            start = Offset(center.x - ripR, center.y - ripR),
+                            end = Offset(center.x + ripR, center.y + ripR)
+                        ),
+                        radius = ripR,
+                        center = center
                     )
                 }
+            }
+
+            val b1 = if (active && !reduce) 0.96f + 0.08f * glowPulse else 1f
+            val b2 = if (active && !reduce) 1.04f - 0.07f * glowPulse else 1f
+            val b3 = if (active && !reduce) 0.94f + 0.11f * glowPulse else 1f
+
+            // Outer circle: periwinkle blue -> sky cyan
+            val r1 = (maxR * 0.86f * b1).coerceAtMost(maxR * 1.02f)
+            drawCircle(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF8EB8FF), Color(0xFFA8E4FF)),
+                    start = Offset(center.x - r1, center.y - r1),
+                    end = Offset(center.x + r1, center.y + r1)
+                ),
+                radius = r1,
+                center = center,
+                alpha = 0.88f
+            )
+
+            // Middle circle: soft lavender -> lilac
+            val r2 = maxR * 0.58f * b2
+            drawCircle(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFB89EFF), Color(0xFFD4AEFF)),
+                    start = Offset(center.x - r2, center.y - r2),
+                    end = Offset(center.x + r2, center.y + r2)
+                ),
+                radius = r2,
+                center = center,
+                alpha = 0.92f
+            )
+
+            // Inner circle: pastel orchid -> soft rose pink
+            val r3 = maxR * 0.32f * b3
+            drawCircle(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFF5A2EE), Color(0xFFF8B2F0)),
+                    start = Offset(center.x - r3, center.y - r3),
+                    end = Offset(center.x + r3, center.y + r3)
+                ),
+                radius = r3,
+                center = center,
+                alpha = 0.96f
+            )
+            // Keep sweepDeg read harmlessly so transition stays smooth
+            if (sweepDeg < -1f) {
+                drawCircle(color = accent.copy(alpha = 0f), radius = 1f, center = center)
             }
         }
         centerContent()
@@ -2141,8 +2142,8 @@ private fun EntryPreviewBox(
     }
 
     Box(
-        modifier = (if (large) Modifier.fillMaxWidth().height(104.dp) else Modifier.size(44.dp))
-            .clip(RoundedCornerShape(12.dp))
+        modifier = (if (large) Modifier.fillMaxWidth().height(60.dp) else Modifier.size(40.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(vis.bg),
         contentAlignment = Alignment.Center
     ) {
@@ -2158,28 +2159,28 @@ private fun EntryPreviewBox(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(6.dp)
-                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .padding(4.dp)
+                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
                 ) {
-                    Text(vis.badge, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(vis.badge, fontSize = 8.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 }
             }
         } else {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Icon(
                     imageVector = vis.icon,
                     contentDescription = null,
                     tint = vis.fg,
-                    modifier = Modifier.size(if (large) 36.dp else 24.dp)
+                    modifier = Modifier.size(if (large) 26.dp else 22.dp)
                 )
                 if (large && !entry.isDir) {
                     Box(
                         modifier = Modifier
-                            .background(vis.fg.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .background(vis.fg.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
                     ) {
-                        Text(vis.badge, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = vis.fg)
+                        Text(vis.badge, fontSize = 8.sp, fontWeight = FontWeight.Bold, color = vis.fg)
                     }
                 }
             }
@@ -3232,15 +3233,15 @@ private fun BrowseAndStreamScreen(
                 }
             } else if (viewGrid) {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    columns = GridCells.Fixed(3),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(entries, key = { it.path }) { entry ->
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                            shape = RoundedCornerShape(16.dp),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth().clickable {
                                 if (entry.isDir) {
                                     loadDir(host, portNum, pin, entry.path)
@@ -3249,23 +3250,23 @@ private fun BrowseAndStreamScreen(
                                 }
                             }
                         ) {
-                            Column(modifier = Modifier.padding(8.dp)) {
+                            Column(modifier = Modifier.padding(6.dp)) {
                                 EntryPreviewBox(entry, host, portNum, streamToken, large = true)
-                                Spacer(Modifier.height(6.dp))
+                                Spacer(Modifier.height(4.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(entry.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(entry.name, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
                                             if (entry.isDir) "Folder" else formatSize(entry.size),
-                                            fontSize = 10.sp,
+                                            fontSize = 9.5.sp,
                                             color = Color(0xFF64748B)
                                         )
                                     }
-                                    IconButton(onClick = { actionEntry = entry }, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    IconButton(onClick = { actionEntry = entry }, modifier = Modifier.size(24.dp)) {
+                                        Icon(Icons.Rounded.MoreVert, contentDescription = "Options", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
@@ -3700,15 +3701,21 @@ private fun BrowseAndStreamScreen(
         }
     }
 
-    // Classic Windows File Explorer-style Progress Popup (NO circular spinner, NO bottom Cancel — upper-right X only)
+    // Sleek dark circular progress ring for Download, Move & Upload (instant dismiss on Cancel)
     progress?.let { p ->
         val frac = if (p.totalBytes > 0L) (p.bytes.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f) else null
         val pct = frac?.let { (it * 100f).toInt().coerceIn(0, 100) }
-        val titleText = when {
-            p.isUpload -> "Uploading (${p.fileIndex}/${p.totalFiles})"
-            p.isMove -> "Moving (${p.fileIndex}/${p.totalFiles})"
+        val verb = when {
+            p.isUpload -> "Uploading"
+            p.isMove -> "Moving"
             else -> "Downloading"
         }
+        val cancelLabel = when {
+            p.isUpload -> "Cancel Upload"
+            p.isMove -> "Cancel Move"
+            else -> "Cancel Download"
+        }
+        val fileTitle = if (p.totalFiles > 1) "${p.fileName} (${p.fileIndex}/${p.totalFiles})" else p.fileName
         val speedStr = if (p.speedBps > 0.0) {
             String.format(Locale.US, "%.1f MB/s", p.speedBps / (1024.0 * 1024.0))
         } else {
@@ -3717,95 +3724,133 @@ private fun BrowseAndStreamScreen(
         val etaStr = p.etaSecs?.let { s ->
             when {
                 s <= 0L -> "Almost done"
-                s < 60L -> "About $s seconds"
-                else -> "About ${s / 60}m ${s % 60}s"
+                s < 60L -> "${s}s left"
+                else -> "${s / 60}m ${s % 60}s left"
             }
-        } ?: "Calculating…"
+        } ?: ""
+
+        val spinTrans = rememberInfiniteTransition(label = "ring_spin")
+        val spinAngle by spinTrans.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "indet_angle"
+        )
 
         Dialog(
             onDismissRequest = { dismissActiveTransfer() },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 12.dp,
-                modifier = Modifier.fillMaxWidth(0.92f)
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xFF161619),
+                shadowElevation = 16.dp,
+                modifier = Modifier
+                    .widthIn(min = 272.dp, max = 320.dp)
+                    .border(1.dp, Color(0xFF2D2D34), RoundedCornerShape(24.dp))
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(titleText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                        IconButton(onClick = { dismissActiveTransfer() }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Cancel", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    HorizontalDivider(color = Color(0xFFE2E8F0))
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            if (pct != null) "$pct% complete" else "Working…",
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            p.fileName,
+                            fileTitle,
                             fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFF1F5F9),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (p.destLabel.isNotBlank()) {
-                            Text(
-                                "To: ${p.destLabel}",
-                                fontSize = 11.sp,
-                                color = Color(0xFF64748B),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        Text(
+                            if (p.destLabel.isNotBlank()) "$verb to ${p.destLabel}" else verb,
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier.size(204.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val strokePx = 13.dp.toPx()
+                            val padPx = strokePx / 2f + 4.dp.toPx()
+                            val arcSize = Size(size.width - padPx * 2f, size.height - padPx * 2f)
+                            val topLeft = Offset(padPx, padPx)
+                            drawArc(
+                                color = Color(0xFF2A2A2F),
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = Stroke(width = strokePx, cap = StrokeCap.Round)
                             )
-                        }
-                        if (frac != null) {
-                            LinearProgressIndicator(
-                                progress = { frac },
-                                color = Color(0xFF06B025),
-                                trackColor = Color(0xFFE5E7EB),
-                                modifier = Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(2.dp))
+                            val coralBrush = Brush.sweepGradient(
+                                colors = listOf(
+                                    Color(0xFFF6A48E),
+                                    Color(0xFFE37C68),
+                                    Color(0xFFA85252),
+                                    Color(0xFFF6A48E)
+                                ),
+                                center = Offset(size.width / 2f, size.height / 2f)
                             )
-                        } else {
-                            LinearProgressIndicator(
-                                color = Color(0xFF06B025),
-                                trackColor = Color(0xFFE5E7EB),
-                                modifier = Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(2.dp))
-                            )
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Speed:", fontSize = 12.sp, color = Color(0xFF64748B))
-                                Text(speedStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Time remaining:", fontSize = 12.sp, color = Color(0xFF64748B))
-                                Text(etaStr, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurface)
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Transferred:", fontSize = 12.sp, color = Color(0xFF64748B))
-                                Text(
-                                    "${formatSize(p.bytes)}${if (p.totalBytes > 0L) " of ${formatSize(p.totalBytes)}" else ""}",
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                            if (frac != null) {
+                                drawArc(
+                                    brush = coralBrush,
+                                    startAngle = -90f,
+                                    sweepAngle = (frac * 360f).coerceAtLeast(if (frac > 0f) 4f else 0f),
+                                    useCenter = false,
+                                    topLeft = topLeft,
+                                    size = arcSize,
+                                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                                )
+                            } else {
+                                drawArc(
+                                    brush = coralBrush,
+                                    startAngle = spinAngle,
+                                    sweepAngle = 110f,
+                                    useCenter = false,
+                                    topLeft = topLeft,
+                                    size = arcSize,
+                                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
                                 )
                             }
                         }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                if (pct != null) "$pct%" else "…",
+                                fontSize = 36.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFFF5F5F7)
+                            )
+                            Text(
+                                "${formatSize(p.bytes)}${if (p.totalBytes > 0L) " / ${formatSize(p.totalBytes)}" else ""}",
+                                fontSize = 12.sp,
+                                color = Color(0xFFA1A1AA)
+                            )
+                            Text(
+                                if (etaStr.isNotEmpty()) "$speedStr • $etaStr" else speedStr,
+                                fontSize = 11.sp,
+                                color = Color(0xFF8E8E98)
+                            )
+                        }
+                    }
+
+                    TextButton(onClick = { dismissActiveTransfer() }) {
+                        Text(
+                            cancelLabel,
+                            color = Color(0xFFA1A1AA),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
             }
