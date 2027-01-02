@@ -22,7 +22,7 @@ use api::{ApiClient, TransferProgress};
 use discovery::{DiscoveredPhone, DiscoveryHandle};
 use platform_adapters::{
     ble_exchange_encrypted_credentials, connect_to_hotspot_wifi, probe_capabilities,
-    remove_temp_hotspot_profile, scan_ble_peers, start_ble_host_advertising,
+    remove_temp_hotspot_profile, scan_ble_peers, set_ble_scan_paused, start_ble_host_advertising,
     stop_ble_host_advertising, BleDiscoveredPeer, PlatformWirelessCaps,
 };
 use shared::{HandshakeAck, HandshakeInit, PROTOCOL_VERSION};
@@ -1207,6 +1207,7 @@ enum AppMsg {
     },
     CapabilitiesReady(PlatformWirelessCaps),
     BlePeersReady(Vec<BleDiscoveredPeer>),
+    BleHostStatus { gen: u64, result: Result<(), String> },
     TempHotspotSsid(String),
     DirectoryLoaded { path: String, entries: Vec<FileEntry> },
     StreamTokenReady(String),
@@ -1258,6 +1259,9 @@ struct XShareApp {
     connect_gen: u64,
     connect_status: String,
     share_ble_gen: Arc<AtomicU64>,
+    ble_host_active: bool,
+    ble_host_error: Option<String>,
+    ble_connecting_addr: Option<String>,
     show_tips: bool,
     error_banner: Option<String>,
     status_note: Option<String>,
@@ -1352,6 +1356,9 @@ impl XShareApp {
             connect_gen: 0,
             connect_status: String::new(),
             share_ble_gen: Arc::new(AtomicU64::new(0)),
+            ble_host_active: false,
+            ble_host_error: None,
+            ble_connecting_addr: None,
             show_tips: false,
             error_banner: None,
             status_note: None,
@@ -1605,6 +1612,7 @@ impl XShareApp {
                 AppMsg::CapabilitiesReady(caps) => {
                     let should_scan = caps.ble_available
                         && !self.ble_scanning
+                        && !self.busy
                         && ((self.view == ActiveView::Browse && self.client.is_none() && !self.manual_mode)
                             || (self.view == ActiveView::Share && !(self.share_running && android_server::is_client_connected())));
                     self.platform_caps = caps;
@@ -1625,7 +1633,7 @@ impl XShareApp {
                         self.ble_peer_seen_at.insert(p.address.clone(), now);
                         by_addr.insert(p.address.clone(), p);
                     }
-                    let ttl = std::time::Duration::from_secs(20);
+                    let ttl = std::time::Duration::from_secs(12);
                     self.ble_peer_seen_at
                         .retain(|_, seen| now.duration_since(*seen) <= ttl);
                     let mut merged: Vec<BleDiscoveredPeer> = by_addr
@@ -1646,6 +1654,20 @@ impl XShareApp {
                         .is_some_and(|s| s.contains("BLE"))
                     {
                         self.status_note = None;
+                    }
+                }
+                AppMsg::BleHostStatus { gen, result } => {
+                    if gen == self.share_ble_gen.load(Ordering::Acquire) && self.share_running {
+                        match result {
+                            Ok(()) => {
+                                self.ble_host_active = true;
+                                self.ble_host_error = None;
+                            }
+                            Err(e) => {
+                                self.ble_host_active = false;
+                                self.ble_host_error = Some(e);
+                            }
+                        }
                     }
                 }
                 AppMsg::TempHotspotSsid(ssid) => {
@@ -1708,7 +1730,16 @@ impl XShareApp {
                     self.ping_fail_count = 0;
                     self.connected_name.clear();
                     self.connected_platform.clear();
-                    self.error_banner = Some(err);
+                    let failed_addr = self.ble_connecting_addr.take();
+                    if let Some(clean_err) = err.strip_prefix("UNREACHABLE: ") {
+                        if let Some(addr) = failed_addr {
+                            self.ble_peers.retain(|p| p.address != addr);
+                            self.ble_peer_seen_at.remove(&addr);
+                        }
+                        self.error_banner = Some(clean_err.to_string());
+                    } else {
+                        self.error_banner = Some(err);
+                    }
                 }
                 AppMsg::OpError(err) => {
                     self.busy = false;
@@ -1808,6 +1839,8 @@ impl XShareApp {
         self.connect_gen = self.connect_gen.wrapping_add(1);
         self.busy = false;
         self.connect_status.clear();
+        self.ble_connecting_addr = None;
+        set_ble_scan_paused(false);
         self.status_note = Some("Connection cancelled.".to_string());
     }
 
@@ -1841,6 +1874,7 @@ impl XShareApp {
         self.connect_status = "Connecting securely…".to_string();
         self.status_note = Some("Negotiating secure X25519 + TLS 1.3 session…".to_string());
         self.busy = true;
+        self.ble_connecting_addr = None;
         self.client = None;
         self.session_id = None;
         self.stream_token.clear();
@@ -1880,7 +1914,7 @@ impl XShareApp {
     }
 
     fn start_ble_scan(&mut self, manual: bool) {
-        if self.ble_scanning {
+        if self.ble_scanning || self.busy {
             return;
         }
         self.ble_scanning = true;
@@ -1898,6 +1932,7 @@ impl XShareApp {
     }
 
     fn connect_via_ble(&mut self, peer: BleDiscoveredPeer) {
+        set_ble_scan_paused(true);
         self.connect_gen = self.connect_gen.wrapping_add(1);
         let my_gen = self.connect_gen;
         self.error_banner = None;
@@ -1907,6 +1942,7 @@ impl XShareApp {
             peer.name
         ));
         self.busy = true;
+        self.ble_connecting_addr = Some(peer.address.clone());
         self.client = None;
         self.session_id = None;
         self.stream_token.clear();
@@ -2492,14 +2528,18 @@ impl XShareApp {
                 let ble_gen = self.share_ble_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 let gen_ref = Arc::clone(&self.share_ble_gen);
                 let host_ip = self.share_ip.clone();
+                let tx = self.tx.clone();
+                self.ble_host_active = false;
+                self.ble_host_error = None;
                 std::thread::Builder::new()
                     .name("xshare-win-ble-host-start".into())
                     .spawn(move || {
-                        if start_ble_host_advertising(host_ip, port).is_ok()
-                            && gen_ref.load(Ordering::Acquire) != ble_gen
-                        {
+                        let res = start_ble_host_advertising(host_ip, port);
+                        if res.is_ok() && gen_ref.load(Ordering::Acquire) != ble_gen {
                             stop_ble_host_advertising();
+                            return;
                         }
+                        let _ = tx.send(AppMsg::BleHostStatus { gen: ble_gen, result: res });
                     })
                     .ok();
                 self.status_note = Some("X-Share server started.".to_string());
@@ -2512,6 +2552,8 @@ impl XShareApp {
 
     fn stop_share_server(&mut self) {
         self.share_ble_gen.fetch_add(1, Ordering::AcqRel);
+        self.ble_host_active = false;
+        self.ble_host_error = None;
         stop_ble_host_advertising();
         android_server::stop_server();
         self.share_running = false;
@@ -3935,7 +3977,7 @@ impl XShareApp {
                         && !p.name.eq_ignore_ascii_case(&self.own_name)
                 })
                 .collect();
-            if self.platform_caps.ble_available {
+            if self.platform_caps.ble_available && !self.busy {
                 let due = match self.ble_last_scan_finished {
                     None => true,
                     Some(t) => t.elapsed() >= std::time::Duration::from_secs(2),
@@ -3960,6 +4002,26 @@ impl XShareApp {
                     paint_status_dot(ui, emerald, true);
                     ui.label(RichText::new(caption).color(emerald).strong());
                 });
+                if self.share_running {
+                    if let Some(ref ble_err) = self.ble_host_error {
+                        ui.label(
+                            RichText::new(format!("BLE: {ble_err}"))
+                                .small()
+                                .color(Color32::from_rgb(180, 83, 9)),
+                        );
+                    } else if self.ble_host_active {
+                        ui.horizontal(|ui| {
+                            let spacer = ((ui.available_width() - 88.0) * 0.5).max(0.0);
+                            ui.add_space(spacer);
+                            paint_status_dot(ui, Color32::from_rgb(2, 132, 199), true);
+                            ui.label(
+                                RichText::new("BLE active")
+                                    .small()
+                                    .color(Color32::from_rgb(2, 132, 199)),
+                            );
+                        });
+                    }
+                }
             });
             ui.add_space(4.0);
             if let Some(idx) = paint_radar_orbit_stage(ui, &share_radar_peers, "", dark) {
@@ -4032,7 +4094,7 @@ impl XShareApp {
                     });
                 } else {
                     ui.label(
-                        RichText::new("Not connected to Wi-Fi / hotspot yet")
+                        RichText::new("Offline — Wi-Fi Direct auto-starts when a device connects")
                             .color(Color32::from_rgb(217, 119, 6)),
                     );
                 }

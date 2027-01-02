@@ -154,6 +154,19 @@ pub fn stop_ble_host_advertising() {
     }
 }
 
+/// Pauses or resumes active BLE scanning so Windows BT drivers do not return
+/// `GattCommunicationStatus::Unreachable` while initiating a GATT connection.
+pub fn set_ble_scan_paused(paused: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::set_ble_scan_paused(paused);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = paused;
+    }
+}
+
 /// Minimal standard Base64 encoder used to safely pass JSON payloads to WinRT without shell escaping issues.
 pub fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -453,8 +466,18 @@ mod windows_impl {
         adapter.IsLowEnergySupported().unwrap_or(false)
     }
 
+    fn ble_scan_abort_flag() -> &'static std::sync::atomic::AtomicBool {
+        static FLAG: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+        FLAG.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub fn set_ble_scan_paused(paused: bool) {
+        ble_scan_abort_flag().store(paused, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn scan_ble(timeout_secs: u64) -> Vec<BleDiscoveredPeer> {
         use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
         use windows::Devices::Bluetooth::Advertisement::{
@@ -463,6 +486,9 @@ mod windows_impl {
         };
         use windows::Foundation::TypedEventHandler;
 
+        if ble_scan_abort_flag().load(Ordering::Acquire) {
+            return Vec::new();
+        }
         init_winrt_mta();
         let secs = timeout_secs.clamp(2, 10);
         let Ok(watcher) = BluetoothLEAdvertisementWatcher::new() else {
@@ -524,7 +550,13 @@ mod windows_impl {
             let _ = watcher.RemoveReceived(token);
             return Vec::new();
         }
-        std::thread::sleep(Duration::from_secs(secs));
+        let ticks = secs * 10;
+        for _ in 0..ticks {
+            if ble_scan_abort_flag().load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let _ = watcher.Stop();
         let _ = watcher.RemoveReceived(token);
 
@@ -572,7 +604,107 @@ mod windows_impl {
         }
     }
 
+    fn generate_ap_credentials() -> (String, String) {
+        use rand::Rng;
+        const TAG_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut rng = rand::thread_rng();
+        let c1 = TAG_CHARS[rng.gen_range(0..TAG_CHARS.len())] as char;
+        let c2 = TAG_CHARS[rng.gen_range(0..TAG_CHARS.len())] as char;
+        let ssid = format!("DIRECT-{c1}{c2}-XShare");
+        let pass: String = (0..8)
+            .map(|_| char::from(b'0' + rng.gen_range(0..10)))
+            .collect();
+        (ssid, pass)
+    }
+
+    fn start_windows_wifi_direct_ap() -> Result<
+        (
+            windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher,
+            String,
+            String,
+            String,
+        ),
+        String,
+    > {
+        use std::time::{Duration, Instant};
+        use windows::core::HSTRING;
+        use windows::Devices::WiFiDirect::{
+            WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
+            WiFiDirectAdvertisementPublisherStatus,
+        };
+        use windows::Security::Credentials::PasswordCredential;
+
+        let pre_ips = android_server::mdns::detect_local_ipv4_addrs();
+        let (ssid, pass) = generate_ap_credentials();
+
+        let publisher = WiFiDirectAdvertisementPublisher::new()
+            .map_err(|e| format!("Wi-Fi Direct publisher init failed: {e}"))?;
+        let adv = publisher
+            .Advertisement()
+            .map_err(|e| format!("Wi-Fi Direct advertisement failed: {e}"))?;
+        let _ = adv.SetListenStateDiscoverability(
+            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+        );
+        let _ = adv.SetIsAutonomousGroupOwnerEnabled(true);
+        let legacy = adv
+            .LegacySettings()
+            .map_err(|e| format!("Wi-Fi Direct legacy settings unavailable: {e}"))?;
+        legacy
+            .SetIsEnabled(true)
+            .map_err(|e| format!("Wi-Fi Direct legacy enable failed: {e}"))?;
+        legacy
+            .SetSsid(&HSTRING::from(ssid.as_str()))
+            .map_err(|e| format!("Wi-Fi Direct SSID failed: {e}"))?;
+        let cred = PasswordCredential::new()
+            .map_err(|e| format!("Wi-Fi Direct credential init failed: {e}"))?;
+        cred.SetPassword(&HSTRING::from(pass.as_str()))
+            .map_err(|e| format!("Wi-Fi Direct passphrase failed: {e}"))?;
+        legacy
+            .SetPassphrase(&cred)
+            .map_err(|e| format!("Wi-Fi Direct set passphrase failed: {e}"))?;
+        publisher
+            .Start()
+            .map_err(|e| format!("Wi-Fi Direct start failed: {e}"))?;
+
+        let status_deadline = Instant::now() + Duration::from_millis(2500);
+        loop {
+            match publisher.Status() {
+                Ok(WiFiDirectAdvertisementPublisherStatus::Started) => break,
+                Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => {
+                    let _ = publisher.Stop();
+                    return Err("Windows Wi-Fi Direct Legacy AP was aborted by the adapter (check Mobile Hotspot is off).".into());
+                }
+                _ => {
+                    if Instant::now() >= status_deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+
+        let ip_deadline = Instant::now() + Duration::from_millis(3500);
+        let mut ap_ip = String::new();
+        while Instant::now() < ip_deadline {
+            if let Some(ip) = android_server::mdns::detect_ap_ipv4() {
+                ap_ip = ip.to_string();
+                break;
+            }
+            let now_ips = android_server::mdns::detect_local_ipv4_addrs();
+            if let Some(new_ip) = now_ips.into_iter().find(|ip| !pre_ips.contains(ip)) {
+                ap_ip = new_ip.to_string();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if ap_ip.is_empty() {
+            ap_ip = "192.168.137.1".to_string();
+        }
+        Ok((publisher, ssid, pass, ap_ip))
+    }
+
     pub fn start_ble_host(host_ip: String, port: u16) -> Result<(), String> {
+        use std::sync::mpsc::RecvTimeoutError;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
         use windows::Devices::Bluetooth::GenericAttributeProfile::{
@@ -581,12 +713,19 @@ mod windows_impl {
             GattServiceProviderAdvertisingParameters, GattWriteRequestedEventArgs,
         };
         use windows::Devices::Bluetooth::BluetoothError;
+        use windows::Devices::WiFiDirect::{
+            WiFiDirectAdvertisementPublisher, WiFiDirectAdvertisementPublisherStatus,
+        };
         use windows::Foundation::TypedEventHandler;
         use windows::Storage::Streams::{DataReader, DataWriter};
 
         stop_ble_host();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        type ApReply = Option<(String, String, String)>;
+        let (ap_req_tx, ap_req_rx) =
+            std::sync::mpsc::channel::<std::sync::mpsc::Sender<ApReply>>();
+        let ap_req_tx = Arc::new(Mutex::new(ap_req_tx));
 
         std::thread::Builder::new()
             .name("xshare-win-ble-host".into())
@@ -639,6 +778,7 @@ mod windows_impl {
                     let ack_w = Arc::clone(&ack_buf);
                     let page_w = Arc::clone(&page_idx);
                     let ip_for_w = host_ip.clone();
+                    let ap_tx_w = Arc::clone(&ap_req_tx);
                     let hs_handler = TypedEventHandler::<
                         windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalCharacteristic,
                         GattWriteRequestedEventArgs,
@@ -658,6 +798,10 @@ mod windows_impl {
                                                     *p = rest.parse::<usize>().unwrap_or(0);
                                                 }
                                             } else if let Ok(init) = serde_json::from_str::<shared::HandshakeInit>(&text) {
+                                                let prefer_ap = serde_json::from_str::<serde_json::Value>(&text)
+                                                    .ok()
+                                                    .and_then(|v| v.get("prefer_ap").and_then(|b| b.as_bool()))
+                                                    .unwrap_or(false);
                                                 if let Ok(kx) = android_server::security::EphemeralKeyExchange::generate() {
                                                     let server_pub = kx.public_hex.clone();
                                                     if let Ok((aead_key, pairing_token)) =
@@ -680,17 +824,47 @@ mod windows_impl {
                                                                     String::new()
                                                                 }
                                                             });
+                                                        let need_ap = live_ip.is_empty()
+                                                            || (prefer_ap && init.platform.eq_ignore_ascii_case("android"));
+                                                        let ap_creds = if need_ap {
+                                                            let (r_tx, r_rx) = std::sync::mpsc::channel::<ApReply>();
+                                                            let sent = ap_tx_w
+                                                                .lock()
+                                                                .ok()
+                                                                .and_then(|tx| tx.send(r_tx).ok())
+                                                                .is_some();
+                                                            if sent {
+                                                                r_rx.recv_timeout(Duration::from_secs(7))
+                                                                    .ok()
+                                                                    .flatten()
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let (ssid, password, host_ip_out, network_choice) =
+                                                            if let Some((s, pw, ap_ip)) = ap_creds {
+                                                                (s, pw, ap_ip, shared::NetworkChoice::WifiDirect)
+                                                            } else {
+                                                                (
+                                                                    String::new(),
+                                                                    String::new(),
+                                                                    live_ip,
+                                                                    shared::NetworkChoice::ExistingWifi,
+                                                                )
+                                                            };
                                                         let creds = shared::WifiCredentialsPayload {
                                                             session_id: init.session_id.clone(),
                                                             pairing_token: pairing_token.to_string(),
                                                             stream_token: String::new(),
-                                                            ssid: String::new(),
-                                                            password: String::new(),
-                                                            host_ip: live_ip,
+                                                            ssid,
+                                                            password,
+                                                            host_ip: host_ip_out,
                                                             port,
                                                             tls_fp: tls_fp.clone(),
                                                             expires_unix,
-                                                            network_choice: shared::NetworkChoice::ExistingWifi,
+                                                            network_choice,
                                                         };
                                                         if let Ok(encrypted_session) =
                                                             android_server::security::seal_credentials(
@@ -787,7 +961,59 @@ mod windows_impl {
                 match setup {
                     Ok((provider, _svc, _hs_char, _cred_char)) => {
                         let _ = ready_tx.send(Ok(()));
-                        let _ = stop_rx.recv();
+                        let mut active_ap: Option<(
+                            WiFiDirectAdvertisementPublisher,
+                            String,
+                            String,
+                            String,
+                        )> = None;
+                        loop {
+                            match stop_rx.try_recv() {
+                                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            }
+                            match ap_req_rx.recv_timeout(Duration::from_millis(120)) {
+                                Ok(reply_tx) => {
+                                    let reuse = active_ap.as_ref().and_then(|(pub_ref, s, pw, ip)| {
+                                        if pub_ref.Status().ok()
+                                            == Some(WiFiDirectAdvertisementPublisherStatus::Started)
+                                        {
+                                            let live_ap_ip = android_server::mdns::detect_ap_ipv4()
+                                                .map(|i| i.to_string())
+                                                .unwrap_or_else(|| ip.clone());
+                                            Some((s.clone(), pw.clone(), live_ap_ip))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some(creds) = reuse {
+                                        let _ = reply_tx.send(Some(creds));
+                                    } else {
+                                        if let Some((old_pub, _, _, _)) = active_ap.take() {
+                                            let _ = old_pub.Stop();
+                                        }
+                                        match start_windows_wifi_direct_ap() {
+                                            Ok((new_pub, s, pw, ap_ip)) => {
+                                                let _ = reply_tx.send(Some((
+                                                    s.clone(),
+                                                    pw.clone(),
+                                                    ap_ip.clone(),
+                                                )));
+                                                active_ap = Some((new_pub, s, pw, ap_ip));
+                                            }
+                                            Err(_) => {
+                                                let _ = reply_tx.send(None);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        if let Some((pub_ref, _, _, _)) = active_ap.take() {
+                            let _ = pub_ref.Stop();
+                        }
                         let _ = provider.StopAdvertising();
                     }
                     Err(e) => {
@@ -819,26 +1045,47 @@ mod windows_impl {
             .map_err(|_| "Invalid BLE device address.".to_string())?;
         let init_owned = init_json.to_string();
 
+        // Pause active BLE scans so Windows BT drivers don't fail GATT connect with Unreachable(1).
+        set_ble_scan_paused(true);
+
         // Hard 25s timeout prevents WinRT .get() from ever leaving Windows stuck on "Connecting…".
         let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
         std::thread::Builder::new()
             .name("xshare-ble-gatt-io".into())
             .spawn(move || {
+                struct PauseGuard;
+                impl Drop for PauseGuard {
+                    fn drop(&mut self) {
+                        set_ble_scan_paused(false);
+                    }
+                }
+                let _guard = PauseGuard;
+                std::thread::sleep(std::time::Duration::from_millis(250));
                 let res = ble_exchange_credentials_inner(addr, &init_owned);
                 let _ = tx.send(res);
             })
-            .map_err(|e| format!("Failed spawning BLE handshake worker: {e}"))?;
+            .map_err(|e| {
+                set_ble_scan_paused(false);
+                format!("Failed spawning BLE handshake worker: {e}")
+            })?;
 
         match rx.recv_timeout(std::time::Duration::from_secs(25)) {
-            Ok(res) => res,
-            Err(_) => Err(
-                "BLE handshake timed out (25s). Keep both devices close with Bluetooth & Location ON and try again."
-                    .into(),
-            ),
+            Ok(res) => {
+                set_ble_scan_paused(false);
+                res
+            }
+            Err(_) => {
+                set_ble_scan_paused(false);
+                Err(
+                    "BLE handshake timed out (25s). Keep both devices close with Bluetooth & Location ON and try again."
+                        .into(),
+                )
+            }
         }
     }
 
     fn ble_exchange_credentials_inner(addr: u64, init_json: &str) -> Result<String, String> {
+        use std::time::Duration;
         use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
         use windows::Devices::Bluetooth::GenericAttributeProfile::{
             GattCommunicationStatus, GattWriteOption,
@@ -846,32 +1093,88 @@ mod windows_impl {
         use windows::Storage::Streams::{DataReader, DataWriter};
 
         init_winrt_mta();
-        let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
-            .map_err(|e| format!("BLE device lookup failed: {e}"))?
-            .get()
-            .map_err(|e| format!("Could not open BLE device: {e}"))?;
+        let mut last_unreachable = false;
+        let (dev, svc) = {
+            let mut found = None;
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                let Ok(dev_op) = BluetoothLEDevice::FromBluetoothAddressAsync(addr) else {
+                    last_err = "BLE device lookup failed.".into();
+                    break;
+                };
+                let dev = match dev_op.get() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        last_err = format!("Could not open BLE device: {e}");
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 900 }));
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                let svcs_res = dev
+                    .GetGattServicesForUuidWithCacheModeAsync(
+                        XSHARE_SERVICE_GUID,
+                        BluetoothCacheMode::Uncached,
+                    )
+                    .map_err(|e| format!("BLE service discovery start failed: {e}"))?
+                    .get()
+                    .map_err(|e| format!("BLE service discovery failed: {e}"))?;
+                let mut status = svcs_res.Status().map_err(|e| e.to_string())?;
+                let mut svcs_opt = if status == GattCommunicationStatus::Success {
+                    svcs_res.Services().ok()
+                } else {
+                    None
+                };
+                if status == GattCommunicationStatus::Unreachable && attempt == 2 {
+                    if let Ok(cached_op) = dev.GetGattServicesForUuidWithCacheModeAsync(
+                        XSHARE_SERVICE_GUID,
+                        BluetoothCacheMode::Cached,
+                    ) {
+                        if let Ok(cached_res) = cached_op.get() {
+                            if let Ok(st) = cached_res.Status() {
+                                if st == GattCommunicationStatus::Success {
+                                    status = st;
+                                    svcs_opt = cached_res.Services().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if status == GattCommunicationStatus::Success {
+                    if let Some(svcs) = svcs_opt {
+                        if svcs.Size().unwrap_or(0) >= 1 {
+                            let svc = svcs.GetAt(0).map_err(|e| e.to_string())?;
+                            found = Some((dev, svc));
+                            break;
+                        }
+                    }
+                    let _ = dev.Close();
+                    return Err("X-Share BLE GATT service not found on peer.".into());
+                }
+                last_unreachable = status == GattCommunicationStatus::Unreachable;
+                last_err = format!("BLE service unreachable (status {:?}).", Some(status));
+                let _ = dev.Close();
+                if last_unreachable && attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 900 }));
+                    continue;
+                }
+                break;
+            }
+            match found {
+                Some(pair) => pair,
+                None => {
+                    return Err(if last_unreachable {
+                        "UNREACHABLE: Could not reach X-Share over Bluetooth. Keep Share Device open (Server started) with Bluetooth ON and devices close, then tap again.".into()
+                    } else {
+                        last_err
+                    });
+                }
+            }
+        };
 
         let result = (|| -> Result<String, String> {
-            let svcs_res = dev
-                .GetGattServicesForUuidWithCacheModeAsync(
-                    XSHARE_SERVICE_GUID,
-                    BluetoothCacheMode::Uncached,
-                )
-                .map_err(|e| format!("BLE service discovery start failed: {e}"))?
-                .get()
-                .map_err(|e| format!("BLE service discovery failed: {e}"))?;
-            if svcs_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
-                return Err(format!(
-                    "BLE service unreachable (status {:?}). Ensure Bluetooth is ON and peer is nearby.",
-                    svcs_res.Status().ok()
-                ));
-            }
-            let svcs = svcs_res.Services().map_err(|e| e.to_string())?;
-            if svcs.Size().map_err(|e| e.to_string())? < 1 {
-                return Err("X-Share BLE GATT service not found on peer.".into());
-            }
-            let svc = svcs.GetAt(0).map_err(|e| e.to_string())?;
-
             let gatt_res = (|| -> Result<String, String> {
                 let hs_res = svc
                     .GetCharacteristicsForUuidWithCacheModeAsync(

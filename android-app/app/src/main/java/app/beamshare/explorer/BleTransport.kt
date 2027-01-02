@@ -24,6 +24,8 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,6 +68,7 @@ object BleTransport {
         val networkChoice: String
     )
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val bleExecutor = Executors.newSingleThreadExecutor()
     private val preparedWrites = ConcurrentHashMap<String, ByteArrayOutputStream>()
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -81,6 +84,10 @@ object BleTransport {
     val advertiseError: StateFlow<String?> = _advertiseError.asStateFlow()
     private val _advertisingActive = MutableStateFlow(false)
     val advertisingActive: StateFlow<Boolean> = _advertisingActive.asStateFlow()
+    private val _scanError = MutableStateFlow<String?>(null)
+    val scanError: StateFlow<String?> = _scanError.asStateFlow()
+    private val _scanningActive = MutableStateFlow(false)
+    val scanningActive: StateFlow<Boolean> = _scanningActive.asStateFlow()
     val lastAdvertiseError: String?
         get() = _advertiseError.value
 
@@ -409,48 +416,124 @@ object BleTransport {
         context: Context,
         onPeersUpdated: (List<BlePeer>) -> Unit
     ): () -> Unit {
-        if (!hasPermissions(context)) return {}
+        if (!hasPermissions(context)) {
+            _scanningActive.value = false
+            _scanError.value = "Bluetooth permissions not granted."
+            return {}
+        }
         val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return {}
         val adapter = mgr.adapter ?: return {}
-        if (!adapter.isEnabled) return {}
-        val leScanner = adapter.bluetoothLeScanner ?: return {}
+        if (!adapter.isEnabled) {
+            _scanningActive.value = false
+            _scanError.value = "Bluetooth is turned OFF."
+            return {}
+        }
+        val leScanner = adapter.bluetoothLeScanner ?: run {
+            _scanningActive.value = false
+            _scanError.value = "BLE scanner unavailable."
+            return {}
+        }
 
         val peers = LinkedHashMap<String, BlePeer>()
+        val lastSeenMs = HashMap<String, Long>()
+        var stopped = false
+
+        fun publishLocked(nowMs: Long) {
+            val staleIter = lastSeenMs.entries.iterator()
+            while (staleIter.hasNext()) {
+                val e = staleIter.next()
+                if (nowMs - e.value > 18_000L) {
+                    staleIter.remove()
+                    peers.remove(e.key)
+                }
+            }
+            val snap = peers.values.toList()
+            mainHandler.post {
+                if (!stopped) {
+                    onPeersUpdated(snap)
+                }
+            }
+        }
+
+        fun recordResult(result: ScanResult) {
+            val dev = result.device ?: return
+            val addr = dev.address ?: return
+            val rawName = try {
+                dev.name?.takeIf { it.isNotBlank() } ?: result.scanRecord?.deviceName?.takeIf { it.isNotBlank() }
+            } catch (_: SecurityException) {
+                null
+            }
+            val nowMs = System.currentTimeMillis()
+            synchronized(peers) {
+                val prev = peers[addr]
+                val resolvedName = rawName ?: prev?.name?.takeIf { it != "X-Share Device" } ?: "X-Share Device"
+                peers[addr] = BlePeer(
+                    address = addr,
+                    name = resolvedName,
+                    platform = "unknown",
+                    rssi = result.rssi,
+                    hosting = true
+                )
+                lastSeenMs[addr] = nowMs
+                publishLocked(nowMs)
+            }
+        }
+
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val dev = result.device ?: return
-                val addr = dev.address ?: return
-                val name = try {
-                    dev.name?.takeIf { it.isNotBlank() } ?: result.scanRecord?.deviceName?.takeIf { it.isNotBlank() }
-                } catch (_: SecurityException) {
-                    null
-                } ?: "X-Share Device"
-                synchronized(peers) {
-                    peers[addr] = BlePeer(
-                        address = addr,
-                        name = name,
-                        platform = "unknown",
-                        rssi = result.rssi,
-                        hosting = true
-                    )
-                    onPeersUpdated(peers.values.toList())
+                recordResult(result)
+            }
+
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                results.forEach { recordResult(it) }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                if (errorCode == SCAN_FAILED_ALREADY_STARTED) {
+                    _scanError.value = null
+                    _scanningActive.value = true
+                    return
+                }
+                _scanningActive.value = false
+                _scanError.value = when (errorCode) {
+                    SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> "BLE scan registration failed — toggle Bluetooth."
+                    SCAN_FAILED_FEATURE_UNSUPPORTED -> "BLE scanning unsupported on this device."
+                    SCAN_FAILED_INTERNAL_ERROR -> "BLE scanner internal error."
+                    else -> "BLE scan failed (code $errorCode)."
                 }
             }
         }
         val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build())
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        val settingsBuilder = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            settingsBuilder
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+                .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
+        }
+        val settings = settingsBuilder.build()
         return try {
+            _scanError.value = null
+            _scanningActive.value = true
             scanCallback = cb
             scanner = leScanner
             leScanner.startScan(filters, settings, cb)
             val stopFn: () -> Unit = {
+                stopped = true
                 try {
                     leScanner.stopScan(cb)
                 } catch (_: Throwable) {
                 }
+                if (scanCallback === cb) {
+                    scanCallback = null
+                    _scanningActive.value = false
+                }
             }
             stopFn
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            _scanningActive.value = false
+            _scanError.value = "BLE scan start failed: ${e.message}"
             {}
         }
     }
@@ -464,6 +547,7 @@ object BleTransport {
         context: Context,
         deviceAddress: String,
         clientName: String,
+        preferAp: Boolean = false,
         onCredentials: (JSONObject) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -483,15 +567,24 @@ object BleTransport {
             onError("Invalid BLE device address: ${e.message}")
             return
         }
-        val initJson = try {
+        val baseInitJson = try {
             RustServerBridge.createHandshakeInitJson(clientName, "android")
         } catch (e: Throwable) {
             onError("Crypto handshake init failed: ${e.message}")
             return
         }
-        if (initJson.isBlank()) {
+        if (baseInitJson.isBlank()) {
             onError("Could not create ephemeral X25519 handshake.")
             return
+        }
+        val initJson = if (preferAp) {
+            try {
+                JSONObject(baseInitJson).apply { put("prefer_ap", true) }.toString()
+            } catch (_: Throwable) {
+                baseInitJson
+            }
+        } else {
+            baseInitJson
         }
         val assembledAck = StringBuilder()
         var pendingPageWrite = false

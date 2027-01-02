@@ -38,22 +38,67 @@ fn is_ignored_iface(name_lower: &str) -> bool {
     IGNORED_IFACE_SUBSTRS.iter().any(|p| name_lower.contains(p))
 }
 
-fn is_preferred_iface(name_lower: &str) -> bool {
-    name_lower.starts_with("wlan")
-        || name_lower.starts_with("ap")
+fn is_ap_iface(name_lower: &str) -> bool {
+    name_lower.starts_with("ap")
+        || name_lower.starts_with("p2p")
         || name_lower.starts_with("swlan")
         || name_lower.starts_with("softap")
+        || name_lower.starts_with("local area connection*")
+}
+
+fn is_direct_ap_ipv4(ip: Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        [192, 168, 137, 1] | [192, 168, 49, 1] | [192, 168, 43, 1]
+    )
+}
+
+fn is_preferred_iface(name_lower: &str) -> bool {
+    name_lower.starts_with("wlan")
         || name_lower.starts_with("wi-fi")
         || name_lower.starts_with("wifi")
         || name_lower.starts_with("wireless")
         || name_lower.starts_with("eth")
 }
 
-/// Returns all usable non-loopback IPv4 addresses (Wi-Fi / hotspot interfaces sorted first).
+/// Returns true if an IPv4 address belongs to a local Wi-Fi Direct / mobile hotspot AP gateway.
+pub fn detect_ap_ipv4() -> Option<Ipv4Addr> {
+    let Ok(addrs) = get_if_addrs() else {
+        return None;
+    };
+    let mut iface_match = None;
+    for iface in addrs {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let IfAddr::V4(v4) = iface.addr {
+            let ip = v4.ip;
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            let name = iface.name.to_ascii_lowercase();
+            if is_ignored_iface(&name) {
+                continue;
+            }
+            if is_direct_ap_ipv4(ip) {
+                return Some(ip);
+            }
+            if iface_match.is_none()
+                && (is_ap_iface(&name) && matches!(ip.octets(), [192, 168, 137, _] | [192, 168, 49, _] | [192, 168, 43, _]))
+            {
+                iface_match = Some(ip);
+            }
+        }
+    }
+    iface_match
+}
+
+/// Returns all usable non-loopback IPv4 addresses (AP/Wi-Fi Direct first, then Wi-Fi/LAN).
 pub fn detect_local_ipv4_addrs() -> Vec<Ipv4Addr> {
     let Ok(addrs) = get_if_addrs() else {
         return Vec::new();
     };
+    let mut ap_tier = Vec::new();
     let mut preferred = Vec::new();
     let mut fallback = Vec::new();
     for iface in addrs {
@@ -69,7 +114,11 @@ pub fn detect_local_ipv4_addrs() -> Vec<Ipv4Addr> {
             if is_ignored_iface(&name) {
                 continue;
             }
-            if is_preferred_iface(&name) {
+            if is_direct_ap_ipv4(ip) || is_ap_iface(&name) {
+                if !ap_tier.contains(&ip) {
+                    ap_tier.push(ip);
+                }
+            } else if is_preferred_iface(&name) {
                 if !preferred.contains(&ip) {
                     preferred.push(ip);
                 }
@@ -78,8 +127,9 @@ pub fn detect_local_ipv4_addrs() -> Vec<Ipv4Addr> {
             }
         }
     }
-    preferred.extend(fallback);
-    preferred
+    ap_tier.extend(preferred);
+    ap_tier.extend(fallback);
+    ap_tier
 }
 
 /// Returns directed broadcast IPv4 addresses for active LAN / hotspot interfaces plus `255.255.255.255`.
@@ -114,7 +164,7 @@ pub fn detect_broadcast_addrs() -> Vec<Ipv4Addr> {
     out
 }
 
-/// Picks the preferred non-loopback IPv4 address (prioritizing Wi-Fi / hotspot interfaces).
+/// Picks the preferred non-loopback IPv4 address (prioritizing Wi-Fi Direct / hotspot AP, then Wi-Fi / LAN).
 pub fn detect_local_ipv4() -> Option<Ipv4Addr> {
     detect_local_ipv4_addrs().into_iter().next()
 }

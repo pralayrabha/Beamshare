@@ -1540,18 +1540,21 @@ private fun SharePhoneScreen(
     var bleAutoRequested by remember { mutableStateOf(false) }
     val bleAdvertiseError by BleTransport.advertiseError.collectAsState()
     val bleAdvertising by BleTransport.advertisingActive.collectAsState()
+    val bleScanError by BleTransport.scanError.collectAsState()
+    val latestDisplayIp by rememberUpdatedState(displayIp)
     val blePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
         bleGranted = BleTransport.hasPermissions(context)
     }
 
-    DisposableEffect(running, clientConnected, bleGranted, displayIp) {
+    DisposableEffect(running, clientConnected, bleGranted) {
         if (running && !clientConnected) {
             val selfName = ownDeviceName()
             val stopLan = PhoneStreamClient.startDiscovery(context) { list ->
+                val curIp = latestDisplayIp
                 nearbyLanPeers = list.filter { peer ->
-                    !(peer.host == displayIp && peer.port == port) &&
+                    !(peer.host == curIp && peer.port == port) &&
                         !peer.name.equals(selfName, ignoreCase = true)
                 }
             }
@@ -1944,6 +1947,13 @@ private fun SharePhoneScreen(
                                         )
                                     }
                                 }
+                                if (bleGranted && bleScanError != null) {
+                                    Text(
+                                        "BLE scan: $bleScanError",
+                                        fontSize = 11.sp,
+                                        color = Color(0xFFB45309)
+                                    )
+                                }
                             }
                         }
                     }
@@ -2233,6 +2243,7 @@ private fun BrowseAndStreamScreen(
     var discovered by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
     var blePeers by remember { mutableStateOf<List<BleTransport.BlePeer>>(emptyList()) }
     var browseBleGranted by remember { mutableStateOf(BleTransport.hasPermissions(context)) }
+    val browseBleScanError by BleTransport.scanError.collectAsState()
     var browseBleAutoRequested by remember { mutableStateOf(false) }
     val browseBlePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -2273,6 +2284,7 @@ private fun BrowseAndStreamScreen(
     var entries by remember { mutableStateOf<List<RemoteEntry>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var connectGen by remember { mutableStateOf(0L) }
+    var connectStatusLabel by remember { mutableStateOf("Connecting…") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     var actionEntry by remember { mutableStateOf<RemoteEntry?>(null) }
@@ -2473,7 +2485,9 @@ private fun BrowseAndStreamScreen(
         targetPort: Int,
         targetName: String,
         targetPlatform: String,
-        expectedTlsFp: String
+        expectedTlsFp: String,
+        maxAttempts: Int = 1,
+        onConnectError: ((Exception) -> Unit)? = null
     ) {
         val myGen = ++connectGen
         host = targetHost
@@ -2481,45 +2495,57 @@ private fun BrowseAndStreamScreen(
         pin = ""
         connectedLabel = targetName
         connectedPlatform = targetPlatform
+        connectStatusLabel = "Connecting securely…"
         busy = true
         errorMsg = null
         scope.launch {
-            try {
-                val sess = withContext(Dispatchers.IO) {
-                    PhoneStreamClient.connectSecure(targetHost, targetPort, ownDeviceName(), expectedTlsFp)
-                }
-                val list = withContext(Dispatchers.IO) {
-                    PhoneStreamClient.listFiles(targetHost, targetPort, "", "")
-                }
-                val tok = if (sess.streamToken.isNotBlank()) sess.streamToken else withContext(Dispatchers.IO) {
-                    PhoneStreamClient.getStreamToken(targetHost, targetPort, "")
-                }
-                val pingRes = withContext(Dispatchers.IO) {
-                    PhoneStreamClient.ping(targetHost, targetPort, "")
-                }
+            var lastErr: Exception? = null
+            for (attempt in 1..maxAttempts.coerceAtLeast(1)) {
                 if (myGen != connectGen) return@launch
-                if (sess.serverName.isNotBlank() && targetName.isBlank()) {
-                    connectedLabel = sess.serverName
-                }
-                if (sess.platform.isNotBlank() && targetPlatform.isBlank()) {
-                    connectedPlatform = sess.platform
-                }
-                securityBadge = PhoneStreamClient.securityLabel(targetHost, targetPort)
-                streamToken = tok
-                sessionId = if (pingRes is PingResult.Ok) pingRes.sessionId else sess.sessionId
-                entries = list
-                currentPath = ""
-                connected = true
-            } catch (e: Exception) {
-                if (myGen != connectGen) return@launch
-                connected = false
-                securityBadge = ""
-                errorMsg = e.message ?: "Could not establish secure connection."
-            } finally {
-                if (myGen == connectGen) {
+                try {
+                    val sess = withContext(Dispatchers.IO) {
+                        PhoneStreamClient.connectSecure(targetHost, targetPort, ownDeviceName(), expectedTlsFp)
+                    }
+                    val list = withContext(Dispatchers.IO) {
+                        PhoneStreamClient.listFiles(targetHost, targetPort, "", "")
+                    }
+                    val tok = if (sess.streamToken.isNotBlank()) sess.streamToken else withContext(Dispatchers.IO) {
+                        PhoneStreamClient.getStreamToken(targetHost, targetPort, "")
+                    }
+                    val pingRes = withContext(Dispatchers.IO) {
+                        PhoneStreamClient.ping(targetHost, targetPort, "")
+                    }
+                    if (myGen != connectGen) return@launch
+                    if (sess.serverName.isNotBlank() && targetName.isBlank()) {
+                        connectedLabel = sess.serverName
+                    }
+                    if (sess.platform.isNotBlank() && targetPlatform.isBlank()) {
+                        connectedPlatform = sess.platform
+                    }
+                    securityBadge = PhoneStreamClient.securityLabel(targetHost, targetPort)
+                    streamToken = tok
+                    sessionId = if (pingRes is PingResult.Ok) pingRes.sessionId else sess.sessionId
+                    entries = list
+                    currentPath = ""
+                    connected = true
                     busy = false
+                    return@launch
+                } catch (e: Exception) {
+                    lastErr = e
+                    if (attempt < maxAttempts && myGen == connectGen) {
+                        delay(1200L)
+                    }
                 }
             }
+            if (myGen != connectGen) return@launch
+            if (onConnectError != null && lastErr != null) {
+                onConnectError(lastErr)
+                return@launch
+            }
+            connected = false
+            securityBadge = ""
+            errorMsg = lastErr?.message ?: "Could not establish secure connection."
+            busy = false
         }
     }
 
@@ -2935,55 +2961,93 @@ private fun BrowseAndStreamScreen(
                             platform = plat,
                             isBle = true,
                             onClick = {
-                                val myGen = ++connectGen
-                                connectedLabel = bp.name
-                                connectedPlatform = plat
-                                busy = true
-                                errorMsg = null
-                                BleTransport.requestEncryptedWifiCredentials(
-                                    context = context,
-                                    deviceAddress = bp.address,
-                                    clientName = ownDeviceName(),
-                                    onCredentials = { creds ->
-                                        if (myGen != connectGen) return@requestEncryptedWifiCredentials
-                                        val ssid = creds.optString("ssid", "")
-                                        val pass = creds.optString("password", "")
-                                        val rawIp = creds.optString("host_ip", "").trim()
-                                        val ip = if (rawIp == "0.0.0.0" || rawIp == "127.0.0.1") "" else rawIp
-                                        val p = creds.optInt("port", 8080)
-                                        val fp = creds.optString("tls_fp", "")
-                                        if (ssid.isNotBlank()) {
-                                            wifiConnector.connectToHotspot(
-                                                ssid = ssid,
-                                                password = pass,
-                                                onConnected = {
-                                                    if (myGen != connectGen) return@connectToHotspot
-                                                    if (ip.isNotBlank()) {
-                                                        connectSecureAndLoad(ip, p, bp.name, plat, fp)
-                                                    } else {
-                                                        busy = false
-                                                        errorMsg = "Joined '$ssid', but host IP was missing."
-                                                    }
-                                                },
-                                                onError = { err ->
-                                                    if (myGen != connectGen) return@connectToHotspot
+                                val wifiReady = HotspotController.isWifiConnected(context) ||
+                                    HotspotController.isHotspotEnabled(context)
+
+                                fun startBleHandshake(preferAp: Boolean, allowApRetry: Boolean) {
+                                    val myGen = ++connectGen
+                                    connectedLabel = bp.name
+                                    connectedPlatform = plat
+                                    connectStatusLabel = if (preferAp) "Starting Wi-Fi Direct…" else "Handshaking over BLE…"
+                                    busy = true
+                                    errorMsg = null
+                                    BleTransport.requestEncryptedWifiCredentials(
+                                        context = context,
+                                        deviceAddress = bp.address,
+                                        clientName = ownDeviceName(),
+                                        preferAp = preferAp,
+                                        onCredentials = { creds ->
+                                            scope.launch(Dispatchers.Main) {
+                                                if (myGen != connectGen) return@launch
+                                                val ssid = creds.optString("ssid", "")
+                                                val pass = creds.optString("password", "")
+                                                val rawIp = creds.optString("host_ip", "").trim()
+                                                val ip = if (rawIp == "0.0.0.0" || rawIp == "127.0.0.1") "" else rawIp
+                                                val p = creds.optInt("port", 8080)
+                                                val fp = creds.optString("tls_fp", "")
+                                                if (ssid.isNotBlank()) {
+                                                    connectStatusLabel = "Joining Wi-Fi Direct…"
+                                                    wifiConnector.connectToHotspot(
+                                                        ssid = ssid,
+                                                        password = pass,
+                                                        onConnected = {
+                                                            scope.launch(Dispatchers.Main) {
+                                                                if (myGen != connectGen) return@launch
+                                                                if (ip.isNotBlank()) {
+                                                                    connectSecureAndLoad(ip, p, bp.name, plat, fp, maxAttempts = 8)
+                                                                } else {
+                                                                    busy = false
+                                                                    errorMsg = "Joined '$ssid', but host IP was missing."
+                                                                }
+                                                            }
+                                                        },
+                                                        onError = { err ->
+                                                            scope.launch(Dispatchers.Main) {
+                                                                if (myGen != connectGen) return@launch
+                                                                busy = false
+                                                                errorMsg = err
+                                                            }
+                                                        }
+                                                    )
+                                                } else if (!wifiReady) {
                                                     busy = false
-                                                    errorMsg = err
+                                                    errorMsg = "${bp.name} could not start a Wi-Fi Direct network automatically. Turn ON Wi-Fi on this phone and connect both devices to the same Wi-Fi/hotspot (4G cannot connect directly)."
+                                                } else if (ip.isNotBlank()) {
+                                                    connectSecureAndLoad(
+                                                        targetHost = ip,
+                                                        targetPort = p,
+                                                        targetName = bp.name,
+                                                        targetPlatform = plat,
+                                                        expectedTlsFp = fp,
+                                                        maxAttempts = 1,
+                                                        onConnectError = { err ->
+                                                            if (allowApRetry) {
+                                                                startBleHandshake(preferAp = true, allowApRetry = false)
+                                                            } else {
+                                                                connected = false
+                                                                securityBadge = ""
+                                                                busy = false
+                                                                errorMsg = "Could not reach ${bp.name} over Wi-Fi. Make sure both devices are on the same Wi-Fi/hotspot. (${err.message})"
+                                                            }
+                                                        }
+                                                    )
+                                                } else {
+                                                    busy = false
+                                                    errorMsg = "${bp.name} is not connected to a Wi-Fi or hotspot network yet. Connect both devices to the same Wi-Fi/hotspot and tap again."
                                                 }
-                                            )
-                                        } else if (ip.isNotBlank()) {
-                                            connectSecureAndLoad(ip, p, bp.name, plat, fp)
-                                        } else {
-                                            busy = false
-                                            errorMsg = "${bp.name} is not connected to a Wi-Fi or hotspot network yet. Connect both devices to the same Wi-Fi/hotspot and tap again."
+                                            }
+                                        },
+                                        onError = { err ->
+                                            scope.launch(Dispatchers.Main) {
+                                                if (myGen != connectGen) return@launch
+                                                busy = false
+                                                errorMsg = err
+                                            }
                                         }
-                                    },
-                                    onError = { err ->
-                                        if (myGen != connectGen) return@requestEncryptedWifiCredentials
-                                        busy = false
-                                        errorMsg = err
-                                    }
-                                )
+                                    )
+                                }
+
+                                startBleHandshake(preferAp = !wifiReady, allowApRetry = wifiReady)
                             }
                         )
                     )
@@ -3018,9 +3082,10 @@ private fun BrowseAndStreamScreen(
                                 ConnectionWaveBridge(
                                     receiverLabel = connectedLabel.ifBlank { host.ifBlank { "Host" } },
                                     receiverPlatform = connectedPlatform,
-                                    statusLabel = "Connecting…",
+                                    statusLabel = connectStatusLabel,
                                     onCancel = {
                                         connectGen += 1L
+                                        wifiConnector.disconnect()
                                         busy = false
                                         errorMsg = null
                                     }
@@ -3082,6 +3147,12 @@ private fun BrowseAndStreamScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("Enable Bluetooth Discovery", fontSize = 12.sp)
                             }
+                        } else if (browseBleScanError != null) {
+                            Text(
+                                "BLE scan: $browseBleScanError",
+                                fontSize = 11.sp,
+                                color = Color(0xFFB45309)
+                            )
                         }
                     }
                 }
