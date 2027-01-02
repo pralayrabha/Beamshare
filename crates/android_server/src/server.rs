@@ -1,18 +1,20 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, Multipart, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
+use bytes::Bytes;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shared::{
@@ -22,7 +24,7 @@ use shared::{
     SESSION_ID_HEADER, SESSION_TOKEN_HEADER,
 };
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tower_http::services::ServeFile;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::path_guard::{
@@ -33,7 +35,9 @@ use crate::security::{
     EphemeralKeyExchange, SessionTokenStore, DEFAULT_SESSION_TTL_SECS,
 };
 
-const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB streaming buffer
+const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB local copy buffer
+const STREAM_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB pipelined read-ahead chunk
+const STREAM_POOL_SLOTS: usize = 8; // 8 MiB bounded ring per active download/stream
 const UPLOAD_WRITE_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB buffered flash write
 const CLIENT_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const MAX_SERVER_HISTORY: usize = 500;
@@ -505,8 +509,126 @@ async fn list_files(
     Json(entries).into_response()
 }
 
-/// `GET /api/download?path=<rel_path>` — streams files via `tower_http::services::ServeFile`
-/// (with automatic HTTP Range / `206 Partial Content` support for video scrubbing).
+struct RecycledChunk {
+    buf: Option<Vec<u8>>,
+    len: usize,
+    pool: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl AsRef<[u8]> for RecycledChunk {
+    fn as_ref(&self) -> &[u8] {
+        self.buf.as_ref().map(|b| &b[..self.len]).unwrap_or(&[])
+    }
+}
+
+impl Drop for RecycledChunk {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let _ = self.pool.try_send(buf);
+        }
+    }
+}
+
+struct DownloadMpscStream(mpsc::Receiver<Result<Bytes, io::Error>>);
+
+impl futures_core::Stream for DownloadMpscStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+enum ByteRange {
+    Full,
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header_val: Option<&str>, size: u64) -> ByteRange {
+    let Some(raw) = header_val else {
+        return ByteRange::Full;
+    };
+    let s = raw.trim();
+    let Some(spec) = s.strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_s, end_s)) = first.split_once('-') else {
+        return ByteRange::Unsatisfiable;
+    };
+    if size == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ByteRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        ByteRange::Partial(size.saturating_sub(suffix), size - 1)
+    } else {
+        let Ok(start) = start_s.parse::<u64>() else {
+            return ByteRange::Unsatisfiable;
+        };
+        if start >= size {
+            return ByteRange::Unsatisfiable;
+        }
+        let end = if end_s.is_empty() {
+            size - 1
+        } else {
+            match end_s.parse::<u64>() {
+                Ok(e) if e >= start => e.min(size - 1),
+                _ => return ByteRange::Unsatisfiable,
+            }
+        };
+        ByteRange::Partial(start, end)
+    }
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "m4a" | "aac" => "audio/mp4",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" | "csv" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "apk" => "application/vnd.android.package-archive",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `GET /api/download?path=<rel_path>` — pipelined zero-allocation file streamer
+/// using a dedicated `std::fs::File` read-ahead thread + 8x1 MiB recycled buffer ring
+/// so disk/FUSE reads and TCP/TLS sends run 100% in parallel. Supports HTTP Range (`206`).
 async fn download_file(
     State(state): State<ServerState>,
     Query(query): Query<PathQuery>,
@@ -516,17 +638,146 @@ async fn download_file(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
-    if !abs_file.is_file() {
-        return error_response(FileExplorerError::BadRequest(
-            "Requested path is not a regular file".into(),
-        ));
+    let meta = match std::fs::metadata(&abs_file) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            return error_response(FileExplorerError::BadRequest(
+                "Requested path is not a regular file".into(),
+            ));
+        }
+        Err(e) => {
+            return error_response(FileExplorerError::Io(format!("Failed to stat file: {e}")));
+        }
+    };
+
+    let total_size = meta.len();
+    let method = req.method().clone();
+    let range_hdr = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    let (start, end, is_partial) = match parse_byte_range(range_hdr, total_size) {
+        ByteRange::Full => (0u64, total_size.saturating_sub(1), false),
+        ByteRange::Partial(s, e) => (s, e, true),
+        ByteRange::Unsatisfiable => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::empty())
+                .unwrap();
+        }
+    };
+    let len = if total_size == 0 {
+        0u64
+    } else {
+        end - start + 1
+    };
+
+    let content_type = guess_content_type(&abs_file);
+    let last_modified = meta
+        .modified()
+        .ok()
+        .map(httpdate::fmt_http_date);
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{total_size}-{mtime_secs}\"");
+
+    let mut builder = Response::builder()
+        .status(if is_partial {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(lm) = last_modified {
+        builder = builder.header(header::LAST_MODIFIED, lm);
+    }
+    if is_partial {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total_size}"),
+        );
     }
 
-    let mut service = ServeFile::new(&abs_file).with_buf_chunk_size(FAST_COPY_BUF_SIZE);
-    match service.try_call(req).await {
-        Ok(res) => res.into_response(),
-        Err(e) => error_response(FileExplorerError::Io(format!("Failed to stream file: {e}"))),
+    if method == Method::HEAD || len == 0 {
+        return builder.body(Body::empty()).unwrap();
     }
+
+    let mut file = match std::fs::File::open(&abs_file) {
+        Ok(f) => f,
+        Err(e) => {
+            return error_response(FileExplorerError::Io(format!("Failed to open file: {e}")));
+        }
+    };
+    if start > 0 {
+        if let Err(e) = file.seek(SeekFrom::Start(start)) {
+            return error_response(FileExplorerError::Io(format!("Failed to seek file: {e}")));
+        }
+    }
+
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_POOL_SLOTS);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(STREAM_POOL_SLOTS);
+    for _ in 0..STREAM_POOL_SLOTS {
+        let _ = free_tx.send(vec![0u8; STREAM_CHUNK_SIZE]);
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let mut remaining = len;
+        while remaining > 0 {
+            if chunk_tx.is_closed() {
+                return;
+            }
+            let mut buf = loop {
+                if chunk_tx.is_closed() {
+                    return;
+                }
+                match free_rx.recv_timeout(Duration::from_millis(150)) {
+                    Ok(b) => break b,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            let to_read = (buf.len() as u64).min(remaining) as usize;
+            let n = match file.read(&mut buf[..to_read]) {
+                Ok(0) => {
+                    let _ = free_tx.try_send(buf);
+                    return;
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    let _ = free_tx.try_send(buf);
+                    continue;
+                }
+                Err(e) => {
+                    let _ = free_tx.try_send(buf);
+                    let _ = chunk_tx.blocking_send(Err(e));
+                    return;
+                }
+            };
+            remaining -= n as u64;
+            let owner = RecycledChunk {
+                buf: Some(buf),
+                len: n,
+                pool: free_tx.clone(),
+            };
+            if chunk_tx.blocking_send(Ok(Bytes::from_owner(owner))).is_err() {
+                return;
+            }
+        }
+    });
+
+    builder
+        .body(Body::from_stream(DownloadMpscStream(chunk_rx)))
+        .unwrap()
 }
 
 /// `POST /api/upload?path=<rel_path>` — streams multipart file uploads directly to disk

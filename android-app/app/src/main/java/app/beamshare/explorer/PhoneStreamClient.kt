@@ -30,8 +30,11 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
@@ -675,7 +678,9 @@ object PhoneStreamClient {
         cancel: AtomicBoolean,
         onProgress: (TransferProgressState) -> Unit
     ): String {
-        val conn = openApiConnection(host, port, "/api/download?path=${encode(entry.path)}", "GET", pin, 6000, 30000)
+        val conn = openApiConnection(host, port, "/api/download?path=${encode(entry.path)}", "GET", pin, 6000, 30000).apply {
+            setRequestProperty("Accept-Encoding", "identity")
+        }
         val md = MessageDigest.getInstance("SHA-256")
         val checkHash = isTlsActive(host, port)
         try {
@@ -686,7 +691,6 @@ object PhoneStreamClient {
             val started = System.nanoTime()
             var lastEmit = 0L
             var received = 0L
-            val buf = ByteArray(4 * 1024 * 1024)
 
             onProgress(
                 TransferProgressState(
@@ -703,16 +707,72 @@ object PhoneStreamClient {
                 )
             )
 
-            BufferedInputStream(conn.inputStream, 4 * 1024 * 1024).use { input ->
+            // Bounded 8x1 MiB recycled buffer ring so network reads never pause during flash/SAF writes or SHA-256.
+            val chunkSize = 1024 * 1024
+            val slots = 8
+            val freeQueue = ArrayBlockingQueue<ByteArray>(slots)
+            val filledQueue = ArrayBlockingQueue<Pair<ByteArray, Int>>(slots + 1)
+            repeat(slots) { freeQueue.offer(ByteArray(chunkSize)) }
+            val readerErr = AtomicReference<Throwable?>(null)
+            val stopReader = AtomicBoolean(false)
+            val eofBuf = ByteArray(0)
+
+            val readerThread = Thread({
+                try {
+                    BufferedInputStream(conn.inputStream, 2 * 1024 * 1024).use { input ->
+                        while (!stopReader.get() && !cancel.get()) {
+                            val buf = freeQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                            var filled = 0
+                            while (filled < buf.size && !stopReader.get() && !cancel.get()) {
+                                val n = input.read(buf, filled, buf.size - filled)
+                                if (n <= 0) break
+                                filled += n
+                                // Flush partial chunk promptly on first read or once >= 256 KiB is buffered
+                                if (filled >= 256 * 1024) break
+                            }
+                            if (filled <= 0) {
+                                freeQueue.offer(buf)
+                                break
+                            }
+                            var pushed = false
+                            while (!stopReader.get() && !cancel.get()) {
+                                if (filledQueue.offer(buf to filled, 150, TimeUnit.MILLISECONDS)) {
+                                    pushed = true
+                                    break
+                                }
+                            }
+                            if (!pushed) {
+                                freeQueue.offer(buf)
+                                break
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (!stopReader.get() && !cancel.get()) {
+                        readerErr.compareAndSet(null, t)
+                    }
+                } finally {
+                    while (!filledQueue.offer(eofBuf to -1, 150, TimeUnit.MILLISECONDS)) {
+                        if (stopReader.get()) break
+                    }
+                }
+            }, "xshare-dl-reader").apply {
+                isDaemon = true
+                start()
+            }
+
+            try {
                 BufferedOutputStream(target.outputStream, 4 * 1024 * 1024).use { out ->
                     while (true) {
                         if (cancel.get()) {
                             throw InterruptedException("Cancelled")
                         }
-                        val n = input.read(buf)
-                        if (n <= 0) break
+                        val item = filledQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                        val (buf, n) = item
+                        if (n < 0) break
                         md.update(buf, 0, n)
                         out.write(buf, 0, n)
+                        freeQueue.offer(buf)
                         received += n
                         val now = System.nanoTime()
                         if (now - lastEmit >= 90_000_000L || (total > 0 && received >= total)) {
@@ -736,9 +796,21 @@ object PhoneStreamClient {
                             )
                         }
                     }
+                    readerErr.get()?.let { throw it }
                     out.flush()
                 }
+            } finally {
+                stopReader.set(true)
+                try {
+                    conn.disconnect()
+                } catch (_: Throwable) {
+                }
+                try {
+                    readerThread.join(1000)
+                } catch (_: InterruptedException) {
+                }
             }
+
             if (checkHash && !cancel.get()) {
                 val localSha = bytesToHex(md.digest())
                 val remoteSha = getFileSha256(host, port, pin, entry.path)

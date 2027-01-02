@@ -23,7 +23,7 @@ use shared::{
     FileExplorerError, HandshakeAck, HandshakeInit, NetworkChoice, SafeBleMetadata,
     WifiCredentialsPayload, PROTOCOL_VERSION,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, BufWriter, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::server::TlsStream;
@@ -59,7 +59,7 @@ fn pending_kx_slot() -> &'static Mutex<HashMap<String, EphemeralKeyExchange>> {
 
 enum MaybeTlsStream {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<BufWriter<TcpStream>>>),
 }
 
 impl AsyncRead for MaybeTlsStream {
@@ -141,9 +141,11 @@ impl MaybeTlsListener {
                                     );
                                     let wrapped = if is_tls {
                                         let Some(tls_acc) = acc else { return; };
+                                        // Coalesce 16 KiB TLS records into 512 KiB kernel writes for Wi-Fi throughput.
+                                        let buffered = BufWriter::with_capacity(512 * 1024, stream);
                                         match tokio::time::timeout(
                                             Duration::from_secs(6),
-                                            tls_acc.accept(stream),
+                                            tls_acc.accept(buffered),
                                         )
                                         .await
                                         {

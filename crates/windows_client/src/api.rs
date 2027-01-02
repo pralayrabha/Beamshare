@@ -17,7 +17,6 @@ use shared::{
     ApiErrorBody, FileEntry, FileHashResponse, HandshakeAck, HandshakeInit, MoveCopyRequest,
     AUTH_PIN_HEADER, FILE_SHA256_HEADER, PROTOCOL_VERSION, SESSION_ID_HEADER, SESSION_TOKEN_HEADER,
 };
-use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 
 const IO_BUF_SIZE: usize = 8 * 1024 * 1024;
@@ -502,16 +501,36 @@ impl ApiClient {
         }
 
         let total = resp.content_length().unwrap_or(entry.size);
-        let raw_file = tokio::fs::File::create(&dest)
-            .await
+        let raw_std_file = std::fs::File::create(&dest)
             .map_err(|e| format!("Failed to save file: {e}"))?;
-        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, raw_file);
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(24);
+        let writer_cancel = cancel.clone();
+        let writer_task = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::with_capacity(IO_BUF_SIZE, raw_std_file);
+            let mut hasher = Sha256::new();
+            while let Some(chunk) = chunk_rx.blocking_recv() {
+                if writer_cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".to_string());
+                }
+                hasher.update(&chunk);
+                writer
+                    .write_all(&chunk)
+                    .map_err(|e| format!("Disk write error: {e}"))?;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Disk flush error: {e}"))?;
+            Ok(hex::encode(hasher.finalize()))
+        });
+
         let mut stream = resp.bytes_stream();
-        let mut hasher = Sha256::new();
         let started = Instant::now();
         let mut last_update = Instant::now();
         let mut received = 0u64;
         let mut bytes_since_check = 0u64;
+        const BATCH_BYTES: usize = 512 * 1024;
+        let mut batch = Vec::with_capacity(BATCH_BYTES);
 
         update_progress(
             &progress,
@@ -531,27 +550,28 @@ impl ApiClient {
             },
         );
 
+        let mut stream_err: Option<String> = None;
         while let Some(chunk_res) = stream.next().await {
             if cancel.load(Ordering::Relaxed) {
-                drop(writer);
-                let _ = tokio::fs::remove_file(&dest).await;
-                return Err("Cancelled".to_string());
+                stream_err = Some("Cancelled".to_string());
+                break;
             }
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(e) => {
-                    drop(writer);
-                    let _ = tokio::fs::remove_file(&dest).await;
-                    return Err(format!("Download stream error: {e}"));
+                    stream_err = Some(format!("Download stream error: {e}"));
+                    break;
                 }
             };
-            hasher.update(&chunk);
-            if let Err(e) = writer.write_all(&chunk).await {
-                drop(writer);
-                let _ = tokio::fs::remove_file(&dest).await;
-                return Err(format!("Disk write error: {e}"));
-            }
             let n = chunk.len() as u64;
+            batch.extend_from_slice(&chunk);
+            if batch.len() >= BATCH_BYTES {
+                let to_send = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_BYTES));
+                if chunk_tx.send(to_send).await.is_err() {
+                    stream_err = Some("Disk writer stopped unexpectedly.".to_string());
+                    break;
+                }
+            }
             received = received.saturating_add(n);
             bytes_since_check = bytes_since_check.saturating_add(n);
             if bytes_since_check >= PROGRESS_CHECK_BYTES || received >= total {
@@ -579,15 +599,26 @@ impl ApiClient {
                 }
             }
         }
-        if let Err(e) = writer.flush().await {
-            drop(writer);
-            let _ = tokio::fs::remove_file(&dest).await;
-            return Err(format!("Disk flush error: {e}"));
+        if stream_err.is_none() && !batch.is_empty() && chunk_tx.send(batch).await.is_err() {
+            stream_err = Some("Disk writer stopped unexpectedly.".to_string());
         }
-        drop(writer);
+        drop(chunk_tx);
+        let writer_res = writer_task
+            .await
+            .map_err(|e| format!("Disk worker failed: {e}"))?;
+        if let Some(err) = stream_err {
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err(err);
+        }
+        let local_sha = match writer_res {
+            Ok(sha) => sha,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(e);
+            }
+        };
 
         if self.tls_enabled && !cancel.load(Ordering::Relaxed) {
-            let local_sha = hex::encode(hasher.finalize());
             if let Ok(remote) = self.verify_file_hash(&entry.path).await {
                 if !ct_eq_str(&local_sha, &remote.sha256.trim().to_ascii_lowercase()) {
                     let _ = tokio::fs::remove_file(&dest).await;
