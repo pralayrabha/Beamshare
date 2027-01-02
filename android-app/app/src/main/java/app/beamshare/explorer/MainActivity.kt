@@ -384,8 +384,14 @@ private fun PhoneStreamRoot(
     var pcDirectBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
     var browseBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
     var sectionShowTips by remember { mutableStateOf(false) }
+    var browseConnected by remember { mutableStateOf(false) }
+    var activeMediaPreview by remember { mutableStateOf<Triple<RemoteEntry, String, String>?>(null) }
+    val hideBackAndTips = currentPage == AppPage.BROWSE && browseConnected
     LaunchedEffect(currentPage) {
         sectionShowTips = false
+    }
+    LaunchedEffect(hideBackAndTips) {
+        if (hideBackAndTips) sectionShowTips = false
     }
     val navigateTo: (AppPage) -> Unit = { target ->
         if (target != currentPage) {
@@ -414,7 +420,7 @@ private fun PhoneStreamRoot(
             }
         }
     }
-    BackHandler(enabled = drawerState.isOpen || currentPage != AppPage.HOME) {
+    BackHandler(enabled = activeMediaPreview == null && (drawerState.isOpen || currentPage != AppPage.HOME)) {
         if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
         } else {
@@ -467,6 +473,7 @@ private fun PhoneStreamRoot(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -665,7 +672,7 @@ private fun PhoneStreamRoot(
             containerColor = MaterialTheme.colorScheme.background
         ) { innerPadding ->
             Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
-                if (currentPage != AppPage.HOME) {
+                if (currentPage != AppPage.HOME && !hideBackAndTips) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -701,7 +708,7 @@ private fun PhoneStreamRoot(
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                 }
-                if (currentPage != AppPage.PC_DIRECT) {
+                if (currentPage != AppPage.PC_DIRECT && !hideBackAndTips) {
                     AnimatedVisibility(visible = sectionShowTips) {
                         val (tipsTitle, tipsBullets) = sectionTipsFor(currentPage)
                         SectionTipsCard(title = tipsTitle, bullets = tipsBullets)
@@ -732,7 +739,14 @@ private fun PhoneStreamRoot(
                         downloadDirOrUri = downloadDirOrUri,
                         hasAllFilesAccess = hasAllFilesAccess,
                         onRecordHistory = recordHistory,
-                        onRegisterBackHandler = { browseBackAction = it }
+                        onRegisterBackHandler = { browseBackAction = it },
+                        onConnectedChanged = { browseConnected = it },
+                        onOpenMediaPlayer = { entry, url, kind ->
+                            activeMediaPreview = Triple(entry, url, kind)
+                        },
+                        onCloseMediaPlayer = {
+                            activeMediaPreview = null
+                        }
                     )
                     AppPage.PC_DIRECT -> PcDirectTransferScreen(
                         hasAllFilesAccess = hasAllFilesAccess,
@@ -765,6 +779,16 @@ private fun PhoneStreamRoot(
                 }
             }
         }
+    }
+    // Root in-Activity media player overlay (avoids Dialog rotation/resizing glitches).
+    activeMediaPreview?.let { (entry, url, kind) ->
+        BuiltInMediaPlayerDialog(
+            entry = entry,
+            url = url,
+            kind = kind,
+            onDismiss = { activeMediaPreview = null }
+        )
+    }
     }
 }
 
@@ -2191,7 +2215,10 @@ private fun BrowseAndStreamScreen(
     downloadDirOrUri: String,
     hasAllFilesAccess: Boolean,
     onRecordHistory: (String, String, String, Long, String) -> Unit,
-    onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {}
+    onRegisterBackHandler: ((() -> Boolean)?) -> Unit = {},
+    onConnectedChanged: (Boolean) -> Unit = {},
+    onOpenMediaPlayer: (RemoteEntry, String, String) -> Unit = { _, _, _ -> },
+    onCloseMediaPlayer: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2254,13 +2281,18 @@ private fun BrowseAndStreamScreen(
     var progress by remember { mutableStateOf<TransferProgressState?>(null) }
     var transferGen by remember { mutableStateOf(0L) }
     var activeCancel by remember { mutableStateOf<AtomicBoolean?>(null) }
-    var streamPreview by remember { mutableStateOf<Triple<RemoteEntry, String, String>?>(null) }
 
     val portNum = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 8080
     val hostLbl = connectedLabel.ifBlank { "Remote Device" }
 
+    LaunchedEffect(connected) {
+        onConnectedChanged(connected)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            onConnectedChanged(false)
+            onCloseMediaPlayer()
             wifiConnector.disconnect()
         }
     }
@@ -2281,7 +2313,7 @@ private fun BrowseAndStreamScreen(
         sessionId = ""
         streamToken = ""
         securityBadge = ""
-        streamPreview = null
+        onCloseMediaPlayer()
         actionEntry = null
         confirmDelete = null
         moveSystemChoice = null
@@ -2379,7 +2411,7 @@ private fun BrowseAndStreamScreen(
             if (kind == "external") {
                 PhoneStreamClient.openStreamUrl(context, url, entry.name)
             } else {
-                streamPreview = Triple(entry, url, kind)
+                onOpenMediaPlayer(entry, url, kind)
             }
         }
     }
@@ -2501,10 +2533,6 @@ private fun BrowseAndStreamScreen(
 
     val handleBrowseBack by rememberUpdatedState<() -> Boolean>({
         when {
-            streamPreview != null -> {
-                streamPreview = null
-                true
-            }
             confirmDelete != null -> {
                 confirmDelete = null
                 true
@@ -3804,16 +3832,6 @@ private fun BrowseAndStreamScreen(
                 }
             }
         }
-    }
-
-    // Built-in X-Share Media3 ExoPlayer (video/audio) & zoomable image viewer (docs stay external)
-    streamPreview?.let { (entry, url, kind) ->
-        BuiltInMediaPlayerDialog(
-            entry = entry,
-            url = url,
-            kind = kind,
-            onDismiss = { streamPreview = null }
-        )
     }
 }
 

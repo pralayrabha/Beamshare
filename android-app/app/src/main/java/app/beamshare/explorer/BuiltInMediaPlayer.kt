@@ -7,8 +7,11 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
+import android.view.LayoutInflater
 import android.view.OrientationEventListener
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -44,16 +47,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -136,26 +135,50 @@ fun BuiltInMediaPlayerDialog(
 
     var manualFullscreen by remember(url) { mutableStateOf(false) }
     var tempOrientationLock by remember(url) { mutableStateOf<String?>(null) } // "land" | "port" | null
+    var wasLandscape by remember(url) { mutableStateOf(isLandscape) }
+    LaunchedEffect(isLandscape) {
+        if (wasLandscape && !isLandscape && kind == "video") {
+            manualFullscreen = false
+        }
+        wasLandscape = isLandscape
+    }
     val effectiveFullscreen = when (kind) {
         "video" -> manualFullscreen || isLandscape
         "image" -> manualFullscreen
         else -> false
     }
 
-    // Enable auto-rotation for video while player is open; restore orientation when closed.
+    // Enable auto-rotation for video while player is open; restore orientation & bars when closed.
     DisposableEffect(kind, activity) {
         val act = activity
         val prevOrientation = act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val prevCutoutMode = if (act != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            act.window?.attributes?.layoutInDisplayCutoutMode
+                ?: WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        } else {
+            0
+        }
         if (act != null && kind == "video") {
             act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
             act.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         onDispose {
-            if (act != null && kind == "video") {
-                act.requestedOrientation = prevOrientation
-                act.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                val ctrl = WindowCompat.getInsetsController(act.window, act.window.decorView)
-                ctrl.show(WindowInsetsCompat.Type.systemBars())
+            if (act != null) {
+                if (kind == "video") {
+                    act.requestedOrientation = prevOrientation
+                    act.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    act.window?.let { win ->
+                        val lp = win.attributes
+                        lp.layoutInDisplayCutoutMode = prevCutoutMode
+                        win.attributes = lp
+                    }
+                }
+                act.window?.let { win ->
+                    val ctrl = WindowCompat.getInsetsController(win, win.decorView)
+                    ctrl.show(WindowInsetsCompat.Type.systemBars())
+                }
             }
         }
     }
@@ -220,45 +243,33 @@ fun BuiltInMediaPlayerDialog(
         }
     }
 
-    Dialog(
-        onDismissRequest = { handleCloseOrBack() },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false
-        )
-    ) {
-        val view = LocalView.current
-        val dialogWindow = remember(view) { (view.parent as? DialogWindowProvider)?.window }
-
-        LaunchedEffect(effectiveFullscreen, dialogWindow) {
-            val targetWin = dialogWindow ?: activity?.window
-            if (targetWin != null) {
-                if (kind == "video") {
-                    targetWin.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
-                val ctrl = WindowCompat.getInsetsController(targetWin, targetWin.decorView)
-                ctrl.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (effectiveFullscreen) {
-                    ctrl.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    ctrl.show(WindowInsetsCompat.Type.systemBars())
-                }
+    LaunchedEffect(effectiveFullscreen, activity) {
+        val targetWin = activity?.window ?: return@LaunchedEffect
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = targetWin.attributes
+            lp.layoutInDisplayCutoutMode = if (effectiveFullscreen) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
             }
+            targetWin.attributes = lp
         }
-
-        DisposableEffect(dialogWindow) {
-            onDispose {
-                dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                dialogWindow?.let { win ->
-                    WindowCompat.getInsetsController(win, win.decorView)
-                        .show(WindowInsetsCompat.Type.systemBars())
-                }
-            }
+        val ctrl = WindowCompat.getInsetsController(targetWin, targetWin.decorView)
+        ctrl.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (effectiveFullscreen) {
+            ctrl.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            ctrl.show(WindowInsetsCompat.Type.systemBars())
         }
+    }
 
+    // Rendered as an in-Activity root overlay (NOT a separate Dialog window) so Android
+    // orientation/screenSize changes resize the player synchronously across all OEMs.
+    BackHandler(enabled = true) {
+        handleCloseOrBack()
+    }
+    Box(modifier = Modifier.fillMaxSize()) {
         when (kind) {
             "image" -> BuiltInImageViewerContent(
                 entry = entry,
@@ -280,6 +291,7 @@ fun BuiltInMediaPlayerDialog(
                 entry = entry,
                 url = url,
                 fullscreen = effectiveFullscreen,
+                orientation = config.orientation,
                 onToggleFullscreen = { toggleFullscreen() },
                 onToggleAutoRotate = {
                     activity?.let { act ->
@@ -330,6 +342,7 @@ private fun BuiltInVideoPlayerContent(
     entry: RemoteEntry,
     url: String,
     fullscreen: Boolean,
+    orientation: Int,
     onToggleFullscreen: () -> Unit,
     onToggleAutoRotate: () -> Unit,
     onClose: () -> Unit,
@@ -436,6 +449,7 @@ private fun BuiltInVideoPlayerContent(
         modifier = Modifier
             .fillMaxSize()
             .background(if (fullscreen) Color.Black else Color(0xE6060B16))
+            .then(if (fullscreen) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -505,6 +519,7 @@ private fun BuiltInVideoPlayerContent(
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
                 })
+                    .clip(androidx.compose.ui.graphics.RectangleShape)
                     .background(Color.Black)
                     .pointerInput(url) {
                         detectTapGestures(
@@ -526,19 +541,30 @@ private fun BuiltInVideoPlayerContent(
                     },
                 contentAlignment = Alignment.Center
             ) {
+                // Use TextureView-backed PlayerView (via XML) so rotation never punches outside
+                // Compose bounds or freezes at stale SurfaceView coordinates.
                 AndroidView(
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
+                        (LayoutInflater.from(ctx).inflate(R.layout.xshare_player_view, null, false) as PlayerView).apply {
                             useController = false
                             setShutterBackgroundColor(android.graphics.Color.BLACK)
                             keepScreenOn = true
                             this.resizeMode = resizeMode
                             this.player = player
+                            tag = Pair(orientation, fullscreen)
                         }
                     },
                     update = { view ->
                         if (view.player !== player) view.player = player
                         if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
+                        val curState = Pair(orientation, fullscreen)
+                        if (view.tag != curState) {
+                            view.tag = curState
+                            view.post {
+                                view.requestLayout()
+                                view.videoSurfaceView?.requestLayout()
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -609,6 +635,7 @@ private fun BuiltInVideoPlayerContent(
                                     )
                                 )
                             )
+                            .then(if (fullscreen) Modifier.windowInsetsPadding(WindowInsets.displayCutout) else Modifier)
                     ) {
                         // Top bar inside fullscreen overlay
                         if (fullscreen) {
@@ -937,6 +964,7 @@ private fun BuiltInAudioPlayerContent(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xD9060B16))
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -1179,6 +1207,7 @@ private fun BuiltInImageViewerContent(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xF5060B16))
+            .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
         Box(
             modifier = Modifier
