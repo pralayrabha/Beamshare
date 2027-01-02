@@ -47,7 +47,7 @@ data class PcDirectState(
     val ftpPort: Int = 0,
     val username: String = "",
     val sessionPassword: String = "",
-    val bufferSizeMb: Int = 2,
+    val bufferSizeMb: Int = 16,
     val activeClientIp: String = "",
     val activeFile: String = "",
     val activeStreams: Int = 0,
@@ -155,7 +155,7 @@ class PcDirectService : Service() {
         val rootPath = intent?.getStringExtra(EXTRA_ROOT_PATH).orEmpty()
         val treeUri = intent?.getStringExtra(EXTRA_TREE_URI).orEmpty()
         val rootLabel = intent?.getStringExtra(EXTRA_ROOT_LABEL).orEmpty()
-        val bufferMb = (intent?.getIntExtra(EXTRA_BUFFER_MB, 4) ?: 4).coerceIn(1, 16)
+        val bufferMb = (intent?.getIntExtra(EXTRA_BUFFER_MB, 16) ?: 16).coerceIn(1, 16)
         val requestedPort = intent?.getIntExtra(EXTRA_PORT, DEFAULT_PORT) ?: DEFAULT_PORT
         val filesJson = intent?.getStringExtra(EXTRA_FILES_JSON).orEmpty()
         activeMode = mode

@@ -125,7 +125,7 @@ internal fun PcDirectTransferScreen(
     var selectedFolderPath by remember { mutableStateOf("") }
     var selectedFolderLabel by remember { mutableStateOf("") }
 
-    var bufferMb by remember { mutableIntStateOf(st.bufferSizeMb.coerceIn(1, 4)) }
+    val bufferMb = 16
     var chosenMode by remember { mutableStateOf(st.mode.ifBlank { "hotspot" }) }
     var step by remember { mutableStateOf(PcDirectStep.SELECT_SOURCE) }
     var starting by remember { mutableStateOf(false) }
@@ -229,7 +229,7 @@ internal fun PcDirectTransferScreen(
             action = PcDirectService.ACTION_START
             putExtra(PcDirectService.EXTRA_MODE, chosenMode)
             putExtra(PcDirectService.EXTRA_SHARE_KIND, shareKind)
-            putExtra(PcDirectService.EXTRA_BUFFER_MB, bufferMb.coerceIn(1, 4))
+            putExtra(PcDirectService.EXTRA_BUFFER_MB, bufferMb.coerceIn(1, 16))
             when (shareKind) {
                 "storage" -> {
                     putExtra(PcDirectService.EXTRA_ROOT_PATH, storageRootPath)
@@ -448,7 +448,7 @@ internal fun PcDirectTransferScreen(
                     },
                     onRemoveFile = { id -> selectedFiles = selectedFiles.filterNot { it.id == id } },
                     onClearFiles = { selectedFiles = emptyList() },
-                    onChangeBufferMb = { bufferMb = it.coerceIn(1, 4) },
+                    onChangeBufferMb = {},
                     onContinue = {
                         if (!canProceed) {
                             val msg = when (shareKind) {
@@ -769,26 +769,6 @@ private fun SendToPcScreen(
             }
         }
 
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Streaming Buffer Size", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(1, 2, 4).forEach { mb ->
-                        FilterChip(
-                            selected = bufferMb == mb,
-                            onClick = { onChangeBufferMb(mb) },
-                            label = { Text("$mb MiB", fontWeight = if (bufferMb == mb) FontWeight.Bold else FontWeight.Normal) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        }
-
         val buttonLabel = when (shareKind) {
             "folder" -> "Share Folder to Windows"
             "storage" -> "Share Storage to Windows"
@@ -911,7 +891,7 @@ private fun ConnectionModeScreen(
         Column(modifier = Modifier.fillMaxWidth()) {
             Text("Choose Connection Mode", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
-                "$sourceSummary • $bufferMb MiB buffer",
+                sourceSummary,
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -1428,8 +1408,8 @@ private fun ActiveTransferScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        if (isBatch) "${state.completedFiles}/${state.totalFiles} files • ${state.bufferSizeMb} MiB pool"
-                        else "Total served: ${formatSize(state.bytesTransferred)} • ${state.bufferSizeMb} MiB",
+                        if (isBatch) "${state.completedFiles}/${state.totalFiles} files"
+                        else "Total served: ${formatSize(state.bytesTransferred)}",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -887,8 +887,8 @@ fn paint_radar_orbit_stage(
     selected_name: &str,
     dark: bool,
 ) -> Option<usize> {
-    let stage_w = ui.available_width().clamp(280.0, 520.0);
-    let stage_h = if peers.is_empty() { 156.0 } else { 268.0 };
+    let stage_w = ui.available_width().clamp(340.0, 680.0);
+    let stage_h = if peers.is_empty() { 290.0 } else { 336.0 };
     let mut clicked_idx = None;
     let t = ui.input(|i| i.time) as f32;
     let accent = Color32::from_rgb(37, 99, 235);
@@ -898,15 +898,15 @@ fn paint_radar_orbit_stage(
     ui.vertical_centered(|ui| {
         let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(stage_w, stage_h), egui::Sense::hover());
         let center = stage_rect.center();
-        let max_r = if peers.is_empty() { 68.0 } else { 112.0 };
+        let max_r = if peers.is_empty() { 130.0 } else { 150.0 };
         let painter = ui.painter();
 
         // Concentric guide rings
-        for f in [0.40_f32, 0.70_f32, 0.98_f32] {
+        for f in [0.28_f32, 0.52_f32, 0.76_f32, 0.99_f32] {
             painter.circle_stroke(
                 center,
                 max_r * f,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 52 } else { 36 })),
+                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if dark { 54 } else { 38 })),
             );
         }
 
@@ -918,14 +918,14 @@ fn paint_radar_orbit_stage(
             painter.circle_stroke(
                 center,
                 r,
-                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), alpha)),
+                Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), alpha)),
             );
         }
 
         // Rotating scanning sweep wedge
         let sweep_angle = t * 1.65;
         let sweep_span = 0.85_f32;
-        let steps = 16usize;
+        let steps = 20usize;
         let mut pts = Vec::with_capacity(steps + 2);
         pts.push(center);
         for s in 0..=steps {
@@ -939,31 +939,31 @@ fn paint_radar_orbit_stage(
         ));
         painter.line_segment(
             [center, egui::pos2(center.x + sweep_angle.cos() * max_r, center.y + sweep_angle.sin() * max_r)],
-            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), 195)),
+            Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), 195)),
         );
 
         // Central glowing beacon core
-        painter.circle_filled(center, 34.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42));
-        painter.circle_filled(center, 24.0, accent);
-        painter.circle_stroke(center, 13.0, Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(186, 230, 253, 220)));
-        painter.circle_stroke(center, 7.0, Stroke::new(1.8_f32, Color32::WHITE));
-        painter.circle_filled(center, 2.8, Color32::WHITE);
+        painter.circle_filled(center, 42.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42));
+        painter.circle_filled(center, 29.0, accent);
+        painter.circle_stroke(center, 16.0, Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(186, 230, 253, 220)));
+        painter.circle_stroke(center, 8.5, Stroke::new(2.0_f32, Color32::WHITE));
+        painter.circle_filled(center, 3.4, Color32::WHITE);
 
         // Orbiting discovered devices (up to 6 evenly spaced around the radar ring)
         let slots: [(f32, f32); 6] = [
-            (0.0, -86.0),
-            (118.0, -32.0),
-            (-118.0, -32.0),
-            (94.0, 68.0),
-            (-94.0, 68.0),
-            (0.0, 88.0),
+            (0.0, -116.0),
+            (156.0, -44.0),
+            (-156.0, -44.0),
+            (124.0, 86.0),
+            (-124.0, 86.0),
+            (0.0, 114.0),
         ];
         for (idx, p) in peers.iter().take(6).enumerate() {
             let (ox, oy) = slots[idx];
             let bob = ((t * 1.9) + idx as f32 * 1.1).sin() * 3.5;
             let orb_c = egui::pos2(center.x + ox, center.y + oy + bob);
             let selected = !selected_name.is_empty() && selected_name == p.name;
-            let hit_rect = egui::Rect::from_center_size(orb_c, Vec2::new(72.0, 72.0));
+            let hit_rect = egui::Rect::from_center_size(orb_c, Vec2::new(82.0, 82.0));
             let resp = ui
                 .interact(hit_rect, ui.make_persistent_id(("radar_orb", idx, &p.name, p.is_ble)), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -976,7 +976,7 @@ fn paint_radar_orbit_stage(
             } else {
                 1.0
             };
-            let orb_r = 22.0 * scale;
+            let orb_r = 25.0 * scale;
             let ring_color = if selected {
                 cyan
             } else if p.is_ble {
@@ -996,7 +996,7 @@ fn paint_radar_orbit_stage(
                 let halo_c = if selected { cyan } else { ble_blue };
                 painter.circle_filled(
                     orb_c,
-                    orb_r + 7.0,
+                    orb_r + 8.0,
                     Color32::from_rgba_unmultiplied(halo_c.r(), halo_c.g(), halo_c.b(), halo_a),
                 );
             }
@@ -1004,14 +1004,14 @@ fn paint_radar_orbit_stage(
             painter.circle_stroke(
                 orb_c,
                 orb_r,
-                Stroke::new(if selected || p.is_ble { 2.2_f32 } else { 1.4_f32 }, ring_color),
+                Stroke::new(if selected || p.is_ble { 2.4_f32 } else { 1.5_f32 }, ring_color),
             );
             paint_device_glyph_vector(
                 painter,
                 orb_c,
                 &p.platform,
                 if selected { cyan } else if p.is_ble { ble_blue } else { accent },
-                scale,
+                scale * 1.1,
             );
 
             let short_name: String = if p.name.chars().count() > 14 {
@@ -1025,10 +1025,10 @@ fn paint_radar_orbit_stage(
                 short_name
             };
             let label_fg = if selected { Color32::WHITE } else { ui.visuals().text_color() };
-            let galley = painter.layout_no_wrap(pill_text, egui::FontId::proportional(11.0), label_fg);
+            let galley = painter.layout_no_wrap(pill_text, egui::FontId::proportional(11.5), label_fg);
             let pill_size = Vec2::new(galley.size().x + 14.0, galley.size().y + 5.0);
             let pill_rect = egui::Rect::from_center_size(
-                egui::pos2(orb_c.x, orb_c.y + orb_r + 13.0),
+                egui::pos2(orb_c.x, orb_c.y + orb_r + 14.0),
                 pill_size,
             );
             painter.rect_filled(
@@ -3210,6 +3210,7 @@ impl XShareApp {
         ui.heading(RichText::new("Stream Remote Device").size(24.0).strong());
         ui.add_space(12.0);
 
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         modern_card(dark, None).show(ui, |ui| {
                 let radar_peers = build_radar_peers(&phones, &self.ble_peers);
                 if self.busy {
@@ -3331,6 +3332,7 @@ impl XShareApp {
                     });
                 }
             });
+        });
     }
 
     fn render_explorer(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -3891,6 +3893,7 @@ impl XShareApp {
 
         let client_connected = self.share_running && android_server::is_client_connected();
 
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if client_connected {
             modern_card(dark, Some(emerald)).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -3914,20 +3917,7 @@ impl XShareApp {
                                 .color(emerald),
                         );
                     });
-                    ui.add_space(16.0);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
-                                .fill(Color32::from_rgb(225, 29, 72))
-                                .stroke(Stroke::NONE)
-                                .corner_radius(egui::CornerRadius::same(99))
-                                .min_size(Vec2::new(156.0, 38.0)),
-                        )
-                        .clicked()
-                    {
-                        self.stop_share_server();
-                    }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                 });
             });
             return;
@@ -4098,19 +4088,6 @@ impl XShareApp {
                             .color(Color32::from_rgb(217, 119, 6)),
                     );
                 }
-                ui.add_space(12.0);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Stop Server").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(225, 29, 72))
-                            .stroke(Stroke::NONE)
-                            .corner_radius(egui::CornerRadius::same(99))
-                            .min_size(Vec2::new(136.0, 36.0)),
-                    )
-                    .clicked()
-                {
-                    self.stop_share_server();
-                }
             } else if ui
                 .add(
                     egui::Button::new(RichText::new("Start Server").color(Color32::WHITE).strong())
@@ -4123,6 +4100,7 @@ impl XShareApp {
             {
                 self.start_share_server();
             }
+        });
         });
     }
 
@@ -4765,6 +4743,26 @@ impl eframe::App for XShareApp {
                             .clicked()
                         {
                             self.show_tips = !self.show_tips;
+                        }
+                        if self.view == ActiveView::Share && self.share_running {
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Stop Server")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(225, 29, 72))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(99))
+                                    .min_size(Vec2::new(108.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.stop_share_server();
+                            }
                         }
                     });
                 });
