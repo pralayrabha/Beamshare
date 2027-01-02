@@ -1637,14 +1637,16 @@ private fun SharePhoneScreen(
     // Pre-connection BLE advertising: nearby Windows / Android X-Share apps see this phone
     // before joining any Wi-Fi. When a peer taps it, X-Share spins up 5 GHz Wi-Fi Direct
     // on demand and returns the encrypted credentials over BLE GATT (zero passwords broadcast!).
-    DisposableEffect(bleGranted, running, shareRootPath) {
-        if (bleGranted) {
+    DisposableEffect(bleGranted, running, clientConnected, shareRootPath) {
+        if (bleGranted && !clientConnected) {
             BleTransport.startHostAdvertising(
                 context = context,
                 hosting = true,
                 hotspotCapable = HotspotController.hasHotspotPermission(context),
                 provider = bleCredentialProvider
             )
+        } else if (clientConnected) {
+            BleTransport.stopHostAdvertising()
         }
         onDispose {
             if (!FileServerService.status.value.running) {
@@ -3011,7 +3013,7 @@ private fun BrowseAndStreamScreen(
                                                         targetName = bp.name,
                                                         targetPlatform = plat,
                                                         expectedTlsFp = fp,
-                                                        maxAttempts = 1,
+                                                        maxAttempts = 3,
                                                         onConnectError = { err ->
                                                             if (allowApRetry) {
                                                                 startBleHandshake(preferAp = true, allowApRetry = false)

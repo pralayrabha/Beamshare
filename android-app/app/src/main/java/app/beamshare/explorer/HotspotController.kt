@@ -104,11 +104,26 @@ class HotspotController(private val context: Context) {
         }
 
         fun isWifiConnected(context: Context): Boolean {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return false
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null) {
+                    val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+                    if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                        return true
+                    }
+                    // On Android 10+, an offline Wi-Fi/hotspot with mobile data ON is not activeNetwork,
+                    // yet it still appears in allNetworks with TRANSPORT_WIFI.
+                    @Suppress("DEPRECATION")
+                    for (net in cm.allNetworks) {
+                        if (cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                            return true
+                        }
+                    }
+                }
+                detectWifiIpv4() != null
+            } catch (_: Throwable) {
+                detectWifiIpv4() != null
+            }
         }
 
         /**

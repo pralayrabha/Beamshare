@@ -87,6 +87,7 @@ class FileServerService : Service() {
     @Volatile private var hotspotIp: String = ""
     @Volatile private var isWifiDirectFlag: Boolean = false
     @Volatile private var wifiDirectBandStr: String = ""
+    @Volatile private var lastCredProvider: (() -> BleTransport.CredentialProvider?)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -151,11 +152,7 @@ class FileServerService : Service() {
                 if (ok) {
                     val nm = getSystemService(NotificationManager::class.java)
                     nm?.notify(NOTIFICATION_ID, buildNotification(bindIp, port, pin, false))
-                    BleTransport.startHostAdvertising(
-                        applicationContext,
-                        hosting = true,
-                        hotspotCapable = HotspotController.hasHotspotPermission(applicationContext)
-                    ) {
+                    val credProvider: () -> BleTransport.CredentialProvider? = {
                         val liveIp = hotspotIp.ifBlank { NetworkUtils.getLocalIpv4() }
                         BleTransport.CredentialProvider(
                             ssid = hotspotSsid,
@@ -169,6 +166,13 @@ class FileServerService : Service() {
                             }
                         )
                     }
+                    lastCredProvider = credProvider
+                    BleTransport.startHostAdvertising(
+                        applicationContext,
+                        hosting = true,
+                        hotspotCapable = HotspotController.hasHotspotPermission(applicationContext),
+                        provider = credProvider
+                    )
                     startConnectionPolling(bindIp, port)
                 } else {
                     wifiDirectController?.stopGroup()
@@ -267,6 +271,20 @@ class FileServerService : Service() {
                 cur.pin
             }
             if (connected != cur.clientConnected || livePin != cur.pin) {
+                if (connected != cur.clientConnected) {
+                    if (connected) {
+                        BleTransport.stopHostAdvertising()
+                    } else if (cur.running) {
+                        lastCredProvider?.let { prov ->
+                            BleTransport.startHostAdvertising(
+                                applicationContext,
+                                hosting = true,
+                                hotspotCapable = HotspotController.hasHotspotPermission(applicationContext),
+                                provider = prov
+                            )
+                        }
+                    }
+                }
                 _status.value = cur.copy(clientConnected = connected, pin = livePin)
                 val nm = getSystemService(NotificationManager::class.java)
                 nm?.notify(NOTIFICATION_ID, buildNotification(ip, port, livePin, connected))
@@ -298,6 +316,7 @@ class FileServerService : Service() {
         pollTask?.cancel(false)
         pollTask = null
         val current = _status.value
+        lastCredProvider = null
         BleTransport.stopHostAdvertising()
         try {
             RustServerBridge.stopServer()
