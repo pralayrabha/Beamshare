@@ -239,6 +239,18 @@ private fun deviceIcon(platform: String): ImageVector {
     }
 }
 
+private fun inferPlatformFromName(name: String, platform: String): String {
+    val p = platform.lowercase()
+    if (p.contains("windows") || p.contains("linux") || p.contains("mac") || p.contains("android")) {
+        return p
+    }
+    val n = name.lowercase()
+    return when {
+        n.contains("desktop") || n.contains("win") || n.contains("laptop") || n.contains("-pc") || n.contains("ubuntu") || n.contains("linux") || n.contains("macbook") -> "windows"
+        else -> "android"
+    }
+}
+
 private fun actionMeta(action: String): Triple<String, String, Color> = when (action) {
     "live", "stream" -> Triple("Live", "from", Color(0xFFDC2626))
     "download" -> Triple("Downloaded", "from", Color(0xFF059669))
@@ -373,11 +385,9 @@ private fun PhoneStreamRoot(
     val pageHistory = remember { mutableStateListOf<AppPage>() }
     var pcDirectBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
     var browseBackAction by remember { mutableStateOf<(() -> Boolean)?>(null) }
-    var pcDirectShowTips by remember { mutableStateOf(false) }
+    var sectionShowTips by remember { mutableStateOf(false) }
     LaunchedEffect(currentPage) {
-        if (currentPage != AppPage.PC_DIRECT) {
-            pcDirectShowTips = false
-        }
+        sectionShowTips = false
     }
     val navigateTo: (AppPage) -> Unit = { target ->
         if (target != currentPage) {
@@ -386,8 +396,8 @@ private fun PhoneStreamRoot(
         }
     }
     val navigateBack: () -> Unit = {
-        if (currentPage == AppPage.PC_DIRECT && pcDirectShowTips) {
-            pcDirectShowTips = false
+        if (sectionShowTips) {
+            sectionShowTips = false
         } else if (currentPage == AppPage.PC_DIRECT && pcDirectBackAction?.invoke() == true) {
             // Handled internally by PC Direct Transfer (step back instead of jumping to Home).
         } else if (currentPage == AppPage.BROWSE && browseBackAction?.invoke() == true) {
@@ -626,6 +636,27 @@ private fun PhoneStreamRoot(
                             fontWeight = FontWeight.Bold
                         )
                     },
+                    actions = {
+                        if (currentPage == AppPage.HOME) {
+                            TextButton(
+                                onClick = { sectionShowTips = !sectionShowTips },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.textButtonColors(
+                                    containerColor = if (sectionShowTips) {
+                                        Color(0xFF0284C7).copy(alpha = 0.16f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                    contentColor = if (sectionShowTips) Color(0xFF0284C7) else MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Icon(Icons.Rounded.Info, contentDescription = "Tips", modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Tips", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background,
                         titleContentColor = MaterialTheme.colorScheme.onBackground,
@@ -652,27 +683,31 @@ private fun PhoneStreamRoot(
                             Spacer(Modifier.width(6.dp))
                             Text("Back", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         }
-                        if (currentPage == AppPage.PC_DIRECT) {
-                            TextButton(
-                                onClick = { pcDirectShowTips = !pcDirectShowTips },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                colors = ButtonDefaults.textButtonColors(
-                                    containerColor = if (pcDirectShowTips) {
-                                        Color(0xFF0284C7).copy(alpha = 0.16f)
-                                    } else {
-                                        Color.Transparent
-                                    },
-                                    contentColor = if (pcDirectShowTips) Color(0xFF0284C7) else MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                shape = RoundedCornerShape(999.dp)
-                            ) {
-                                Icon(Icons.Rounded.Info, contentDescription = "Tips", modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("Tips", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            }
+                        TextButton(
+                            onClick = { sectionShowTips = !sectionShowTips },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.textButtonColors(
+                                containerColor = if (sectionShowTips) {
+                                    Color(0xFF0284C7).copy(alpha = 0.16f)
+                                } else {
+                                    Color.Transparent
+                                },
+                                contentColor = if (sectionShowTips) Color(0xFF0284C7) else MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Icon(Icons.Rounded.Info, contentDescription = "Tips", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Tips", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                }
+                if (currentPage != AppPage.PC_DIRECT) {
+                    AnimatedVisibility(visible = sectionShowTips) {
+                        val (tipsTitle, tipsBullets) = sectionTipsFor(currentPage)
+                        SectionTipsCard(title = tipsTitle, bullets = tipsBullets)
+                    }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (currentPage) {
@@ -704,7 +739,7 @@ private fun PhoneStreamRoot(
                     AppPage.PC_DIRECT -> PcDirectTransferScreen(
                         hasAllFilesAccess = hasAllFilesAccess,
                         onRequestAllFilesAccess = onRequestAllFilesAccess,
-                        showTips = pcDirectShowTips,
+                        showTips = sectionShowTips,
                         onRegisterBackHandler = { pcDirectBackAction = it }
                     )
                     AppPage.HISTORY -> HistoryScreen(
@@ -894,6 +929,168 @@ internal fun RadarField(
     }
 }
 
+private fun sectionTipsFor(page: AppPage): Pair<String, List<String>> = when (page) {
+    AppPage.HOME -> "Home Tips" to listOf(
+        "Stream Device: browse, live stream, download, move, or upload files from a nearby PC or Android device.",
+        "Share Device: expose your selected folder or storage offline so nearby devices can discover it on the radar.",
+        "PC Direct Transfer (menu): share files, folders, or storage to Windows File Explorer with no PC app installed."
+    )
+    AppPage.BROWSE -> "Stream Device Tips" to listOf(
+        "Tap any device orb inside the radar to connect automatically — no PIN required.",
+        "For BLE discovery without Wi-Fi, turn on Bluetooth & Location on both devices; a PC host must click Start Server in Share Device and be on Wi-Fi/hotspot.",
+        "Use the 3-dot menu on any file to stream Live (red), Download (green), Move (yellow), or Delete."
+    )
+    AppPage.SHARE -> "Share Device Tips" to listOf(
+        "Keep Bluetooth & Location ON so nearby devices detect this phone over BLE before joining Wi-Fi.",
+        "Your connection address stays hidden automatically once a device connects; press Back when idle to release Wi-Fi Direct/hotspot.",
+        "To share a single folder instead of all storage, pick one before starting or in Settings."
+    )
+    AppPage.HISTORY -> "History Tips" to listOf(
+        "Shows Live streams, Downloads (with destination folder), Moves, Uploads, and PC Direct transfers.",
+        "Use the filter chips to narrow entries by action, or tap Clear to remove saved history."
+    )
+    AppPage.SETTINGS -> "Settings Tips" to listOf(
+        "Download Folder sets where downloaded files are saved instead of Android/data.",
+        "Live Shared Folder controls what Share Device exposes (default: whole storage). Stop the server before changing it."
+    )
+    AppPage.PRIVACY -> "Privacy & Policy Tips" to listOf(
+        "X-Share collects zero personal data, analytics, or telemetry — all transfers stay directly on your local Wi-Fi or hotspot."
+    )
+    AppPage.PC_DIRECT -> "PC Direct Tips" to emptyList()
+}
+
+@Composable
+private fun SectionTipsCard(title: String, bullets: List<String>) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .border(1.dp, Color(0xFF0284C7).copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.Info, contentDescription = null, tint = Color(0xFF0284C7), modifier = Modifier.size(18.dp))
+                Text(title, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+            bullets.forEach { b ->
+                Text("• $b", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+private data class RadarOrbitPeer(
+    val id: String,
+    val name: String,
+    val platform: String,
+    val isBle: Boolean,
+    val selected: Boolean = false,
+    val onClick: (() -> Unit)? = null
+)
+
+@Composable
+private fun RadarOrbitStage(
+    accent: Color,
+    peers: List<RadarOrbitPeer>,
+    centerIcon: ImageVector,
+    interactive: Boolean
+) {
+    val reduce = rememberReduceMotion()
+    val stageSize = if (peers.isEmpty()) 152.dp else 276.dp
+    val floatTrans = rememberInfiniteTransition(label = "orbit_bob")
+    val bobClock by floatTrans.animateFloat(
+        initialValue = -3.5f,
+        targetValue = 3.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "bob_y"
+    )
+    // Up to 6 orbiting slots arranged nicely around the beacon ring
+    val slots = listOf(
+        0.dp to (-86).dp,
+        102.dp to (-34).dp,
+        (-102).dp to (-34).dp,
+        82.dp to 66.dp,
+        (-82).dp to 66.dp,
+        0.dp to 88.dp
+    )
+
+    Box(modifier = Modifier.fillMaxWidth().height(stageSize), contentAlignment = Alignment.Center) {
+        RadarField(accent = accent, size = if (peers.isEmpty()) 148.dp else 236.dp, active = true) {
+            Box(
+                modifier = Modifier.size(54.dp).background(accent, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(centerIcon, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
+            }
+        }
+        peers.take(6).forEachIndexed { idx, p ->
+            val (ox, oy) = slots[idx]
+            val bobY = if (reduce) 0f else if (idx % 2 == 0) bobClock else -bobClock
+            val orbColor = if (p.selected) Color(0xFF06B6D4) else if (p.isBle) Color(0xFF0284C7) else accent
+            val shortName = if (p.name.length > 13) "${p.name.take(12)}…" else p.name
+            val pillLabel = if (p.isBle) "$shortName · BLE" else shortName
+            val pillBg = if (p.selected) {
+                accent
+            } else if (p.isBle) {
+                Color(0xFF0284C7).copy(alpha = 0.16f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            }
+            val pillFg = if (p.selected) Color.White else MaterialTheme.colorScheme.onSurface
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .offset(x = ox, y = oy + bobY.dp)
+                    .let { mod ->
+                        if (interactive && p.onClick != null) mod.clickable { p.onClick.invoke() } else mod
+                    }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .background(orbColor.copy(alpha = if (p.selected) 0.24f else 0.14f), CircleShape)
+                        .padding(3.dp)
+                        .background(MaterialTheme.colorScheme.surface, CircleShape)
+                        .border(if (p.selected || p.isBle) 2.dp else 1.5.dp, orbColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = deviceIcon(p.platform),
+                        contentDescription = p.name,
+                        tint = orbColor,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Spacer(Modifier.height(3.dp))
+                Box(
+                    modifier = Modifier
+                        .background(pillBg, RoundedCornerShape(999.dp))
+                        .border(0.8.dp, orbColor.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = pillLabel,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = pillFg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ConnectionWaveBridge(
     receiverLabel: String,
@@ -1052,11 +1249,6 @@ private fun HomeScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Stream Device", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    Text(
-                        "Browse, preview, live stream, download, move & upload from PC or phone",
-                        fontSize = 12.sp,
-                        color = Color.White.copy(alpha = 0.88f)
-                    )
                 }
                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = Color.White)
             }
@@ -1081,19 +1273,15 @@ private fun HomeScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Share Device", fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (serviceStatus.running) {
+                    if (serviceStatus.running) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                            Text(
+                                if (serviceStatus.clientConnected) "Connected" else "Running",
+                                fontSize = 12.sp,
+                                color = Color(0xFF059669)
+                            )
                         }
-                        Text(
-                            when {
-                                serviceStatus.running && serviceStatus.clientConnected -> "Active — device connected"
-                                serviceStatus.running -> "Server running — waiting for connection"
-                                else -> "Share this phone's storage offline (no PIN needed)"
-                            },
-                            fontSize = 12.sp,
-                            color = if (serviceStatus.running) Color(0xFF059669) else Color(0xFF64748B)
-                        )
                     }
                 }
                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = Color(0xFF94A3B8))
@@ -1117,7 +1305,7 @@ private fun HomeScreen(
                 }
                 if (recentHistory.isEmpty()) {
                     Text(
-                        "Streamed, downloaded, uploaded, moved, and copied files appear here.",
+                        "No history yet.",
                         fontSize = 12.sp,
                         color = Color(0xFF64748B)
                     )
@@ -1170,18 +1358,17 @@ private fun HistoryScreen(items: List<HistoryEntry>, onClear: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Live, downloaded (with folder), moved & uploaded files", fontSize = 12.sp, color = Color(0xFF64748B), modifier = Modifier.weight(1f))
+            Row(modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("all" to "All", "live" to "Live", "download" to "Downloaded", "move" to "Moved", "upload" to "Uploaded").forEach { (id, lbl) ->
+                    FilterChip(
+                        selected = filter == id,
+                        onClick = { filter = id },
+                        label = { Text(lbl, fontSize = 12.sp) }
+                    )
+                }
+            }
             if (items.isNotEmpty()) {
                 TextButton(onClick = onClear) { Text("Clear", color = Color(0xFFE11D48)) }
-            }
-        }
-        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("all" to "All", "live" to "Live", "download" to "Downloaded", "move" to "Moved", "upload" to "Uploaded").forEach { (id, lbl) ->
-                FilterChip(
-                    selected = filter == id,
-                    onClick = { filter = id },
-                    label = { Text(lbl, fontSize = 12.sp) }
-                )
             }
         }
         if (filtered.isEmpty()) {
@@ -1265,11 +1452,6 @@ private fun SettingsScreen(
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Download Folder", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text(
-                    "Downloaded files save here instead of Android/data.",
-                    fontSize = 12.sp,
-                    color = Color(0xFF64748B)
-                )
-                Text(
                     text = PhoneStreamClient.folderDisplayLabel(downloadDirOrUri),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
@@ -1300,11 +1482,6 @@ private fun SettingsScreen(
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Live Shared Folder", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text(
-                    "Choose which folder other devices can browse when Share Device is running (default: whole storage).",
-                    fontSize = 12.sp,
-                    color = Color(0xFF64748B)
-                )
                 Text(
                     text = if (shareRootPath.isBlank()) "Whole Device Storage (/storage/emulated/0)" else shareRootPath,
                     fontFamily = FontFamily.Monospace,
@@ -1664,7 +1841,6 @@ private fun SharePhoneScreen(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     if (running) {
-                        val totalNearby = nearbyLanPeers.size + nearbyBlePeers.size
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             shape = RoundedCornerShape(24.dp),
@@ -1676,69 +1852,48 @@ private fun SharePhoneScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Nearby Device", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                RadarField(accent = Color(0xFF10B981), size = 132.dp, active = true) {
-                                    Box(
-                                        modifier = Modifier.size(56.dp).background(Color(0xFF10B981), CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Rounded.SettingsInputAntenna, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+                                val shareOrbitPeers = buildList {
+                                    val seenNames = mutableSetOf<String>()
+                                    nearbyLanPeers.forEach { peer ->
+                                        seenNames.add(peer.name.trim().lowercase(Locale.ROOT))
+                                        add(
+                                            RadarOrbitPeer(
+                                                id = "lan:${peer.host}:${peer.port}",
+                                                name = peer.name,
+                                                platform = inferPlatformFromName(peer.name, peer.platform),
+                                                isBle = false
+                                            )
+                                        )
+                                    }
+                                    nearbyBlePeers.forEach { bp ->
+                                        if (!seenNames.contains(bp.name.trim().lowercase(Locale.ROOT))) {
+                                            add(
+                                                RadarOrbitPeer(
+                                                    id = "ble:${bp.address}",
+                                                    name = bp.name,
+                                                    platform = inferPlatformFromName(bp.name, bp.platform),
+                                                    isBle = true
+                                                )
+                                            )
+                                        }
                                     }
                                 }
+                                Text("Nearby Device", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                RadarOrbitStage(
+                                    accent = Color(0xFF10B981),
+                                    peers = shareOrbitPeers,
+                                    centerIcon = Icons.Rounded.SettingsInputAntenna,
+                                    interactive = false
+                                )
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 11.dp)
                                     Text(
-                                        if (totalNearby == 0) "Scanning nearby devices…"
-                                        else "$totalNearby nearby device${if (totalNearby == 1) "" else "s"} detected",
+                                        if (shareOrbitPeers.isEmpty()) "Scanning…"
+                                        else "${shareOrbitPeers.size} nearby",
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = Color(0xFF059669)
                                     )
-                                }
-                                if (totalNearby > 0) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        nearbyLanPeers.forEach { peer ->
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = Color(0xFF10B981).copy(alpha = 0.12f),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                                ) {
-                                                    Icon(deviceIcon(peer.platform), contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(20.dp))
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(peer.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        Text("Detected on local network", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        nearbyBlePeers.forEach { bp ->
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = Color(0xFF0284C7).copy(alpha = 0.12f),
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                                ) {
-                                                    Icon(Icons.Rounded.Bluetooth, contentDescription = null, tint = Color(0xFF0284C7), modifier = Modifier.size(20.dp))
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(bp.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        Text("Detected via BLE (${bp.rssi} dBm)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                                 val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
                                 if (blePermMissing) {
@@ -1748,7 +1903,7 @@ private fun SharePhoneScreen(
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         Text(
-                                            "BLE discovery needs Bluetooth permission to advertise without Wi-Fi.",
+                                            "Bluetooth permission needed",
                                             fontSize = 11.sp,
                                             color = Color(0xFFB45309)
                                         )
@@ -1771,7 +1926,7 @@ private fun SharePhoneScreen(
                                     }
                                 } else if (bleAdvertiseError != null) {
                                     Text(
-                                        "BLE discovery: $bleAdvertiseError",
+                                        "BLE: $bleAdvertiseError",
                                         fontSize = 11.sp,
                                         color = Color(0xFFB45309)
                                     )
@@ -1782,7 +1937,7 @@ private fun SharePhoneScreen(
                                     ) {
                                         PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
                                         Text(
-                                            "BLE pre-discovery active (auto-connect ready)",
+                                            "BLE active",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = Color(0xFF0284C7)
@@ -1828,13 +1983,11 @@ private fun SharePhoneScreen(
                                     }
                                 }
 
-                                // Wi-Fi name and password stay hidden in Share Device; X-Share peers exchange
-                                // encrypted credentials automatically over BLE GATT when connecting.
                                 val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
                                 if (blePermMissing) {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
-                                            "BLE discovery needs Bluetooth permission to advertise without Wi-Fi.",
+                                            "Bluetooth permission needed",
                                             fontSize = 11.sp,
                                             color = Color(0xFFB45309)
                                         )
@@ -1857,7 +2010,7 @@ private fun SharePhoneScreen(
                                     }
                                 } else if (bleAdvertiseError != null) {
                                     Text(
-                                        "BLE discovery: $bleAdvertiseError",
+                                        "BLE: $bleAdvertiseError",
                                         fontSize = 11.sp,
                                         color = Color(0xFFB45309)
                                     )
@@ -1868,7 +2021,7 @@ private fun SharePhoneScreen(
                                     ) {
                                         PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
                                         Text(
-                                            "BLE pre-discovery active (auto-connect ready)",
+                                            "BLE active",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = Color(0xFF0284C7)
@@ -1898,11 +2051,6 @@ private fun SharePhoneScreen(
                                         }
                                     }
                                 }
-                                Text(
-                                    "Tap this device in the other device's radar to connect automatically — no PIN needed.",
-                                    fontSize = 12.sp,
-                                    color = Color(0xFF64748B)
-                                )
                             }
                         }
                     }
@@ -2761,12 +2909,93 @@ private fun BrowseAndStreamScreen(
             0f
         }
 
+        val orbitPeers = buildList {
+            val seenNames = mutableSetOf<String>()
+            discovered.forEach { d ->
+                val plat = inferPlatformFromName(d.name, d.platform)
+                seenNames.add(d.name.trim().lowercase(Locale.ROOT))
+                add(
+                    RadarOrbitPeer(
+                        id = "lan:${d.host}:${d.port}",
+                        name = d.name,
+                        platform = plat,
+                        isBle = false,
+                        selected = host == d.host && portNum == d.port,
+                        onClick = { connectSecureAndLoad(d.host, d.port, d.name, plat, d.tlsFp) }
+                    )
+                )
+            }
+            blePeers.forEach { bp ->
+                if (!seenNames.contains(bp.name.trim().lowercase(Locale.ROOT))) {
+                    val plat = inferPlatformFromName(bp.name, bp.platform)
+                    add(
+                        RadarOrbitPeer(
+                            id = "ble:${bp.address}",
+                            name = bp.name,
+                            platform = plat,
+                            isBle = true,
+                            onClick = {
+                                val myGen = ++connectGen
+                                connectedLabel = bp.name
+                                connectedPlatform = plat
+                                busy = true
+                                errorMsg = null
+                                BleTransport.requestEncryptedWifiCredentials(
+                                    context = context,
+                                    deviceAddress = bp.address,
+                                    clientName = ownDeviceName(),
+                                    onCredentials = { creds ->
+                                        if (myGen != connectGen) return@requestEncryptedWifiCredentials
+                                        val ssid = creds.optString("ssid", "")
+                                        val pass = creds.optString("password", "")
+                                        val rawIp = creds.optString("host_ip", "").trim()
+                                        val ip = if (rawIp == "0.0.0.0" || rawIp == "127.0.0.1") "" else rawIp
+                                        val p = creds.optInt("port", 8080)
+                                        val fp = creds.optString("tls_fp", "")
+                                        if (ssid.isNotBlank()) {
+                                            wifiConnector.connectToHotspot(
+                                                ssid = ssid,
+                                                password = pass,
+                                                onConnected = {
+                                                    if (myGen != connectGen) return@connectToHotspot
+                                                    if (ip.isNotBlank()) {
+                                                        connectSecureAndLoad(ip, p, bp.name, plat, fp)
+                                                    } else {
+                                                        busy = false
+                                                        errorMsg = "Joined '$ssid', but host IP was missing."
+                                                    }
+                                                },
+                                                onError = { err ->
+                                                    if (myGen != connectGen) return@connectToHotspot
+                                                    busy = false
+                                                    errorMsg = err
+                                                }
+                                            )
+                                        } else if (ip.isNotBlank()) {
+                                            connectSecureAndLoad(ip, p, bp.name, plat, fp)
+                                        } else {
+                                            busy = false
+                                            errorMsg = "${bp.name} is not connected to a Wi-Fi or hotspot network yet. Connect both devices to the same Wi-Fi/hotspot and tap again."
+                                        }
+                                    },
+                                    onError = { err ->
+                                        if (myGen != connectGen) return@requestEncryptedWifiCredentials
+                                        busy = false
+                                        errorMsg = err
+                                    }
+                                )
+                            }
+                        )
+                    )
+                }
+            }
+        }
+
         Column(
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text("Connect to PC or Android", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-            Text("Browse, preview, move, download, upload, and stream live media over Wi-Fi or hotspot.", fontSize = 13.sp, color = Color(0xFF64748B))
 
             Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -2801,168 +3030,43 @@ private fun BrowseAndStreamScreen(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    RadarField(accent = Color(0xFF2563EB), size = 148.dp, active = true) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(56.dp)
-                                                .background(Color(0xFF2563EB), CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(Icons.Rounded.Radar, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
-                                        }
-                                    }
-                                    val totalFound = discovered.size + blePeers.size
+                                    RadarOrbitStage(
+                                        accent = Color(0xFF2563EB),
+                                        peers = orbitPeers,
+                                        centerIcon = Icons.Rounded.Radar,
+                                        interactive = true
+                                    )
                                     Text(
-                                        if (totalFound == 0) "Scanning nearby devices…"
-                                        else "$totalFound nearby device${if (totalFound == 1) "" else "s"} ready",
+                                        if (orbitPeers.isEmpty()) "Scanning…"
+                                        else "${orbitPeers.size} nearby",
                                         fontSize = 12.sp,
-                                        fontWeight = if (totalFound == 0) FontWeight.Normal else FontWeight.Bold,
-                                        color = if (totalFound == 0) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
+                                        fontWeight = if (orbitPeers.isEmpty()) FontWeight.Normal else FontWeight.Bold,
+                                        color = if (orbitPeers.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF059669)
                                     )
                                 }
                             }
                         }
 
-                        AnimatedVisibility(
-                            visible = discovered.isNotEmpty() && !busy,
-                            enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.94f),
-                            exit = fadeOut(tween(160))
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("NEARBY DEVICES (TAP TO CONNECT)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                discovered.forEachIndexed { idx, d ->
-                                    val selected = host == d.host && portNum == d.port
-                                    val cardScale by animateFloatAsState(
-                                        targetValue = if (selected) 1.03f else 1f,
-                                        animationSpec = spring(stiffness = 320f, dampingRatio = 0.72f),
-                                        label = "dev_scale"
-                                    )
-                                    val bobY = if (reduceMotion) 0f else (if (idx % 2 == 0) floatClock else -floatClock)
-                                    Card(
-                                        colors = CardDefaults.cardColors(
-                                            containerColor = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                        ),
-                                        shape = RoundedCornerShape(16.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .scale(cardScale)
-                                            .border(
-                                                width = if (selected) 2.dp else 1.dp,
-                                                color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
-                                                shape = RoundedCornerShape(16.dp)
-                                            )
-                                            .clickable {
-                                                connectSecureAndLoad(d.host, d.port, d.name, d.platform, d.tlsFp)
-                                            }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .graphicsLayer { translationY = bobY }
-                                                    .size(44.dp)
-                                                    .background(
-                                                        if (selected) Color(0xFF06B6D4).copy(alpha = 0.22f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                                                        CircleShape
-                                                    )
-                                                    .border(
-                                                        width = if (selected) 2.dp else 0.dp,
-                                                        color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
-                                                        shape = CircleShape
-                                                    ),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(deviceIcon(d.platform), contentDescription = null, tint = Color(0xFF2563EB))
-                                            }
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                val secTag = if (d.tls) " · TLS" else ""
-                                                Text("${d.host}:${d.port}$secTag • Tap to connect", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            }
-                                            if (selected) {
-                                                PulsingStatusDot(color = Color(0xFF06B6D4), active = true, size = 12.dp)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        AnimatedVisibility(
-                            visible = blePeers.isNotEmpty() && !busy,
-                            enter = fadeIn(tween(240)),
-                            exit = fadeOut(tween(160))
-                        ) {
-                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("NEARBY BLE PEERS (ENCRYPTED HANDSHAKE)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                blePeers.forEach { bp ->
+                        if (orbitPeers.size > 6 && !busy) {
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                orbitPeers.drop(6).forEach { op ->
                                     Card(
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
-                                        shape = RoundedCornerShape(16.dp),
-                                        modifier = Modifier.fillMaxWidth().clickable {
-                                            val myGen = ++connectGen
-                                            connectedLabel = bp.name
-                                            connectedPlatform = bp.platform
-                                            busy = true
-                                            errorMsg = null
-                                            BleTransport.requestEncryptedWifiCredentials(
-                                                context = context,
-                                                deviceAddress = bp.address,
-                                                clientName = ownDeviceName(),
-                                                onCredentials = { creds ->
-                                                    if (myGen != connectGen) return@requestEncryptedWifiCredentials
-                                                    val ssid = creds.optString("ssid", "")
-                                                    val pass = creds.optString("password", "")
-                                                    val ip = creds.optString("host_ip", "")
-                                                    val p = creds.optInt("port", 8080)
-                                                    val fp = creds.optString("tls_fp", "")
-                                                    if (ssid.isNotBlank()) {
-                                                        wifiConnector.connectToHotspot(
-                                                            ssid = ssid,
-                                                            password = pass,
-                                                            onConnected = {
-                                                                if (myGen != connectGen) return@connectToHotspot
-                                                                if (ip.isNotBlank()) {
-                                                                    connectSecureAndLoad(ip, p, bp.name, bp.platform, fp)
-                                                                } else {
-                                                                    busy = false
-                                                                    errorMsg = "Joined '$ssid', but host IP was missing."
-                                                                }
-                                                            },
-                                                            onError = { err ->
-                                                                if (myGen != connectGen) return@connectToHotspot
-                                                                busy = false
-                                                                errorMsg = err
-                                                            }
-                                                        )
-                                                    } else if (ip.isNotBlank()) {
-                                                        connectSecureAndLoad(ip, p, bp.name, bp.platform, fp)
-                                                    } else {
-                                                        busy = false
-                                                        errorMsg = "No reachable network info returned over BLE."
-                                                    }
-                                                },
-                                                onError = { err ->
-                                                    if (myGen != connectGen) return@requestEncryptedWifiCredentials
-                                                    busy = false
-                                                    errorMsg = err
-                                                }
-                                            )
-                                        }
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth().clickable { op.onClick?.invoke() }
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(14.dp),
+                                            modifier = Modifier.padding(12.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Bluetooth, contentDescription = null, tint = Color(0xFF0284C7))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(bp.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Text("BLE (${bp.rssi} dBm) · No passwords broadcast", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            }
+                                            Icon(deviceIcon(op.platform), contentDescription = null, tint = if (op.isBle) Color(0xFF0284C7) else Color(0xFF2563EB))
+                                            Text(
+                                                if (op.isBle) "${op.name} · BLE" else op.name,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                     }
                                 }

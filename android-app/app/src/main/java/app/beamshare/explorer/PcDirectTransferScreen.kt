@@ -377,7 +377,7 @@ internal fun PcDirectTransferScreen(
                         Text("Windows 10 / 11 Tips & Browser Fallback", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
                     Text(
-                        "• File Explorer (recommended): Click the File Explorer address bar, paste $tipsFtpUrl, and press Enter. Opens natively with no username, password, or file-size limit.",
+                        "• File Explorer (recommended): Click the File Explorer address bar, paste $tipsFtpUrl, and press Enter. Opens read-only with no username, password, or file-size limit.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -387,7 +387,17 @@ internal fun PcDirectTransferScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        "• If Windows cannot connect on shared Wi-Fi, the router may isolate devices — switch to Android Hotspot mode.",
+                        "• Wi-Fi Direct uses 8 digits (0–9) because WPA2/Android blocks passwords shorter than 8 characters.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "• A 30-minute auto-stop countdown begins once File Explorer connects to the FTP server; Back or Stop Sharing closes it anytime.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "• If Windows cannot connect on shared Wi-Fi, switch to Wi-Fi Direct / Hotspot mode to avoid router AP isolation.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -398,7 +408,7 @@ internal fun PcDirectTransferScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3. PC Direct Transfer serves anonymous read-only FTP for native File Explorer folders plus an HTTP browser fallback.",
+                        "Unrooted Android apps cannot bind privileged TCP port 445 required by Windows SMB2/SMB3.",
                         fontSize = 11.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -468,8 +478,7 @@ internal fun PcDirectTransferScreen(
 
                 PcDirectView.WAITING -> WaitingForWindowsScreen(
                     state = st,
-                    onStop = { stopSharing(false, false) },
-                    onChangeSource = { stopSharing(true, false) }
+                    onStop = { stopSharing(false, false) }
                 )
 
                 PcDirectView.ACTIVE_TRANSFER -> ActiveTransferScreen(
@@ -523,33 +532,20 @@ private fun SendToPcScreen(
             shape = RoundedCornerShape(22.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+            Row(
+                modifier = Modifier.padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .background(Color(0xFF059669).copy(alpha = 0.14f), RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(46.dp)
-                            .background(Color(0xFF059669).copy(alpha = 0.14f), RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Computer, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(26.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Send to Windows PC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            "Simple, read-only local link for Windows File Explorer or browser",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Icon(Icons.Rounded.Computer, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(26.dp))
                 }
-                Text(
-                    "Share specific files, a folder tree, or your entire internal storage over Mobile Hotspot or Wi-Fi — no username or password needed.",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Send to Windows PC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
         }
 
@@ -622,13 +618,7 @@ private fun SendToPcScreen(
                             }
                         }
 
-                        if (selectedFiles.isEmpty()) {
-                            Text(
-                                "Uses Android Storage Access Framework — no All Files Access needed. Only selected files are shared.",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
+                        if (selectedFiles.isNotEmpty()) {
                             selectedFiles.forEach { file ->
                                 Row(
                                     modifier = Modifier
@@ -684,32 +674,23 @@ private fun SendToPcScreen(
                     )
                 }
 
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Shared Folder", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            if (selectedFolderUri.isNotBlank() || selectedFolderPath.isNotBlank()) {
+                if (selectedFolderUri.isNotBlank() || selectedFolderPath.isNotBlank()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Shared Folder", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                 TextButton(onClick = onClearFolder) {
                                     Text("Clear", color = Color(0xFFE11D48), fontSize = 12.sp)
                                 }
                             }
-                        }
-
-                        if (selectedFolderUri.isBlank() && selectedFolderPath.isBlank()) {
-                            Text(
-                                "Pick any folder (e.g. DCIM, Movies, Documents, or SD card). Windows Explorer and browsers can browse subfolders lazily — no All Files Access needed.",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -722,8 +703,7 @@ private fun SendToPcScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(selectedFolderLabel.ifBlank { "Selected Folder" }, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     Text(
-                                        if (selectedFolderPath.isNotBlank()) "Direct fast path: $selectedFolderPath"
-                                        else "SAF DocumentTree mode (read-only)",
+                                        if (selectedFolderPath.isNotBlank()) selectedFolderPath else "SAF DocumentTree",
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -732,11 +712,6 @@ private fun SendToPcScreen(
                                     )
                                 }
                             }
-                            Text(
-                                "The folder stays mounted and browsable until you tap Stop Sharing or the 30-minute session expires.",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
                     }
                 }
@@ -754,11 +729,6 @@ private fun SendToPcScreen(
                                 Icon(Icons.Rounded.Storage, contentDescription = null, tint = Color(0xFF92400E))
                                 Text("All Files Access Required", fontWeight = FontWeight.Bold, color = Color(0xFF92400E))
                             }
-                            Text(
-                                "To browse your entire internal storage ($storageRootPath) from Windows File Explorer, grant All Files Access. Or switch to Files/Folder mode above without this permission.",
-                                fontSize = 12.sp,
-                                color = Color(0xFF78350F)
-                            )
                             Button(onClick = onRequestAllFilesAccess, shape = RoundedCornerShape(999.dp)) {
                                 Text("Open Settings", fontWeight = FontWeight.Bold)
                             }
@@ -770,32 +740,29 @@ private fun SendToPcScreen(
                         shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .background(Color(0xFF059669).copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Rounded.Storage, contentDescription = null, tint = Color(0xFF059669))
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Entire Internal Storage", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                    Text(
-                                        storageRootPath,
-                                        fontSize = 12.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = Color(0xFF059669)
-                                    )
-                                }
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = "Ready", tint = Color(0xFF059669))
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .background(Color(0xFF059669).copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.Storage, contentDescription = null, tint = Color(0xFF059669))
                             }
-                            Text(
-                                "Strictly read-only with symlink-escape & path-traversal protection and local-network IP filtering.",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Entire Internal Storage", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text(
+                                    storageRootPath,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color(0xFF059669)
+                                )
+                            }
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = "Ready", tint = Color(0xFF059669))
                         }
                     }
                 }
@@ -809,11 +776,6 @@ private fun SendToPcScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Streaming Buffer Size", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Text(
-                    "Reusable Rust I/O buffer pool per stream (no artificial speed cap; up to 500 MB/s engine target).",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     listOf(1, 2, 4).forEach { mb ->
                         FilterChip(
@@ -1004,8 +966,7 @@ private fun ConnectionModeScreen(
             icon = Icons.Rounded.WifiTethering,
             accent = Color(0xFF059669),
             title = "Wi-Fi Direct / Hotspot (Offline)",
-            subtitle = "Creates a 5 GHz Wi-Fi Direct group with a short 8-digit password (falls back to Local-Only / Mobile Hotspot if blocked).",
-            status = if (hotspotOn) "Mobile Hotspot is ON — ready!" else "Ready to create 5 GHz Wi-Fi Direct automatically",
+            status = if (hotspotOn) "Mobile Hotspot is ON — ready" else "5 GHz Wi-Fi Direct",
             onClick = {
                 if (!starting) {
                     onSelectMode("hotspot")
@@ -1018,33 +979,9 @@ private fun ConnectionModeScreen(
             icon = Icons.Rounded.Wifi,
             accent = Color(0xFF2563EB),
             title = "Existing Wi-Fi Network",
-            subtitle = "Share directly over the Wi-Fi network both Android and Windows are connected to. Avoid guest networks with AP isolation.",
-            status = if (!wifiIp.isNullOrBlank()) "Detected local IP: $wifiIp" else "Not connected to local Wi-Fi yet",
+            status = if (!wifiIp.isNullOrBlank()) "IP: $wifiIp" else "Not connected to Wi-Fi",
             onClick = { if (!starting) onSelectMode("wifi") }
         )
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(Icons.Rounded.Shield, contentDescription = null, tint = Color(0xFF059669), modifier = Modifier.size(20.dp))
-                Text(
-                    when (shareKind) {
-                        "storage" -> "Sharing your full internal storage (read-only, no password) starts only after you approve below and stops automatically after 30 minutes or when you tap Stop Sharing."
-                        "folder" -> "Sharing your selected folder (read-only, no password) starts only after you approve below and stops automatically after 30 minutes or when you tap Stop Sharing."
-                        else -> "Sharing starts only after you approve below, stays strictly read-only on your local network, and stops when you tap Stop Sharing."
-                    },
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
 
         if (starting) {
             Card(
@@ -1059,7 +996,7 @@ private fun ConnectionModeScreen(
                 ) {
                     CircularProgressIndicator()
                     Text(
-                        if (chosenMode == "hotspot") "Preparing hotspot & starting server…" else "Starting server…",
+                        if (chosenMode == "hotspot") "Preparing hotspot…" else "Starting server…",
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
                         textAlign = TextAlign.Center
@@ -1092,7 +1029,6 @@ private fun ModeOptionCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     accent: Color,
     title: String,
-    subtitle: String,
     status: String,
     onClick: () -> Unit
 ) {
@@ -1109,7 +1045,7 @@ private fun ModeOptionCard(
     ) {
         Row(
             modifier = Modifier.padding(18.dp),
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Box(
@@ -1120,10 +1056,9 @@ private fun ModeOptionCard(
             ) {
                 Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(26.dp))
             }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(status, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = accent)
+                Text(status, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = accent)
             }
             if (selected) {
                 Icon(Icons.Rounded.CheckCircle, contentDescription = "Selected", tint = accent)
@@ -1135,8 +1070,7 @@ private fun ModeOptionCard(
 @Composable
 private fun WaitingForWindowsScreen(
     state: PcDirectState,
-    onStop: () -> Unit,
-    onChangeSource: () -> Unit
+    onStop: () -> Unit
 ) {
     val context = LocalContext.current
     var forceShowFtp by remember(state.hotspotSsid, state.bindIp) { mutableStateOf(false) }
@@ -1148,17 +1082,14 @@ private fun WaitingForWindowsScreen(
     val clientConnected = state.activeClientIp.isNotBlank() || state.ftpConnected
     val showFtpCard = state.mode != "hotspot" || state.hotspotSsid.isBlank() || state.wifiClientConnected || forceShowFtp
 
-    val countdownSecs = if (state.ftpConnected && state.ftpRemainingSecs > 0L) {
-        state.ftpRemainingSecs
-    } else {
-        state.remainingTtlSecs
-    }
+    val showCountdown = state.ftpConnected && state.ftpRemainingSecs > 0L
+    val countdownSecs = if (showCountdown) state.ftpRemainingSecs else 0L
     val ttlMin = (countdownSecs / 60L).coerceAtLeast(0L)
     val ttlSec = (countdownSecs % 60L).coerceAtLeast(0L)
     val countdownText = String.format(Locale.US, "%02d:%02d", ttlMin, ttlSec)
 
     val headline = when {
-        state.ftpConnected -> "FTP Connected — Auto-Stops in $countdownText"
+        showCountdown -> "FTP Connected — Auto-Stops in $countdownText"
         clientConnected -> "Connected — File Sharing Active"
         state.mode == "hotspot" && state.hotspotSsid.isNotBlank() && !showFtpCard -> "1. Connect Windows to Hotspot Wi-Fi"
         state.shareKind == "storage" -> "Storage Ready for Windows"
@@ -1169,17 +1100,9 @@ private fun WaitingForWindowsScreen(
         "storage", "folder" -> {
             val lbl = state.rootLabel.ifBlank { if (state.shareKind == "storage") "Internal Storage" else "Shared Folder" }
             val served = if (state.bytesTransferred > 0L) " • ${formatSize(state.bytesTransferred)} sent" else ""
-            if (state.ftpConnected) {
-                "$lbl$served • 30-min FTP timer active"
-            } else {
-                "$lbl$served • Session expires in $countdownText"
-            }
+            "$lbl$served"
         }
-        else -> if (state.ftpConnected) {
-            "${state.totalFiles} file(s) • ${formatSize(state.totalBytes)} • 30-min FTP timer active"
-        } else {
-            "${state.totalFiles} file(s) • ${formatSize(state.totalBytes)} • Expires in $countdownText"
-        }
+        else -> "${state.totalFiles} file(s) • ${formatSize(state.totalBytes)}"
     }
 
     Column(
@@ -1189,7 +1112,6 @@ private fun WaitingForWindowsScreen(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Clean status card (no radar animation)
         Card(
             colors = CardDefaults.cardColors(
                 containerColor = if (clientConnected) Color(0xFFECFDF5) else MaterialTheme.colorScheme.surface
@@ -1231,20 +1153,12 @@ private fun WaitingForWindowsScreen(
                         fontSize = 12.sp,
                         color = if (clientConnected) Color(0xFF047857) else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (clientConnected) {
-                        Text(
-                            "Connection address is hidden while a device is connected.",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF047857)
-                        )
-                    }
                 }
             }
         }
 
-        // Dedicated 30-minute FTP countdown badge once File Explorer connects
-        if (state.ftpConnected && state.ftpRemainingSecs > 0L) {
+        // Countdown appears strictly AFTER File Explorer connects via FTP
+        if (showCountdown) {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(20.dp),
@@ -1257,14 +1171,7 @@ private fun WaitingForWindowsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("FTP Auto-Stop Countdown", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Text(
-                            "FTP server and hotspot stop automatically at 00:00.",
-                            fontSize = 11.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text("FTP Auto-Stop Countdown", fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     Text(
                         countdownText,
                         fontSize = 26.sp,
@@ -1287,7 +1194,6 @@ private fun WaitingForWindowsScreen(
         }
 
         if (!clientConnected) {
-            // STEP 1: Wi-Fi Name (SSID) shown FIRST for Local-Only Hotspot
             if (state.mode == "hotspot" && state.hotspotSsid.isNotBlank()) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1330,22 +1236,8 @@ private fun WaitingForWindowsScreen(
                             ) {
                                 copyText(context, "Wi-Fi password", state.hotspotPassword)
                             }
-                            Text(
-                                if (state.isWifiDirect) {
-                                    "Wi-Fi Direct uses 8 numbers (0–9) — WPA2/Android blocks passwords shorter than 8 digits."
-                                } else {
-                                    "Note: unrooted Android Local-Only Hotspot generates its own temporary key (apps cannot force numbers-only on fallback hotspot)."
-                                },
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
                         if (!showFtpCard) {
-                            Text(
-                                "Waiting for your PC to join this Wi-Fi — the FTP server address will appear here automatically.",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                             OutlinedButton(
                                 onClick = { forceShowFtp = true },
                                 shape = RoundedCornerShape(999.dp),
@@ -1358,7 +1250,6 @@ private fun WaitingForWindowsScreen(
                 }
             }
 
-            // STEP 2: FTP address revealed AFTER PC joins Wi-Fi (or immediately in Existing Wi-Fi / System Hotspot mode)
             if (showFtpCard) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1379,15 +1270,6 @@ private fun WaitingForWindowsScreen(
                         DirectCopyRow("FILE EXPLORER ADDRESS (FTP)", ftpUrl) {
                             copyText(context, "FTP Address", ftpUrl)
                         }
-                        Text(
-                            if (state.ftpPort > 0) {
-                                "No app username or password needed. Once File Explorer connects, a 30-minute auto-stop countdown starts."
-                            } else {
-                                "No username or password required. Paste this address in Edge/Chrome or File Explorer → Add a network location."
-                            },
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                         Button(
                             onClick = { copyText(context, "Address", ftpUrl) },
                             modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -1402,18 +1284,12 @@ private fun WaitingForWindowsScreen(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = onChangeSource,
-                modifier = Modifier.weight(1f).height(50.dp),
-                shape = RoundedCornerShape(999.dp)
-            ) {
-                Text(if (state.shareKind == "files") "Change Files" else "Change Source")
-            }
+        // Stop Sharing appears only after clicking "I've connected to Wi-Fi — Show FTP Address" (or once connected)
+        if (showFtpCard || clientConnected) {
             Button(
                 onClick = onStop,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
-                modifier = Modifier.weight(1f).height(50.dp),
+                modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(999.dp)
             ) {
                 Icon(Icons.Rounded.Stop, contentDescription = null)
@@ -1686,13 +1562,6 @@ private fun CompletedTransferScreen(
                     StatBlock("AVG SPEED", String.format(Locale.US, "%.1f MB/s", avgMbps))
                     StatBlock("DURATION", durationText)
                 }
-
-                Text(
-                    "Tap Done or Send More Files to stop sharing and close the server.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
             }
         }
 

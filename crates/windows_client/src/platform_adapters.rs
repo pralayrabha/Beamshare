@@ -671,13 +671,22 @@ mod windows_impl {
                                                             android_server::security::DEFAULT_SESSION_TTL_SECS,
                                                         );
                                                         let tls_fp = android_server::current_tls_fingerprint();
+                                                        let live_ip = android_server::mdns::detect_local_ipv4()
+                                                            .map(|ip| ip.to_string())
+                                                            .unwrap_or_else(|| {
+                                                                if ip_for_w != "0.0.0.0" && ip_for_w != "127.0.0.1" {
+                                                                    ip_for_w.clone()
+                                                                } else {
+                                                                    String::new()
+                                                                }
+                                                            });
                                                         let creds = shared::WifiCredentialsPayload {
                                                             session_id: init.session_id.clone(),
                                                             pairing_token: pairing_token.to_string(),
                                                             stream_token: String::new(),
                                                             ssid: String::new(),
                                                             password: String::new(),
-                                                            host_ip: ip_for_w.clone(),
+                                                            host_ip: live_ip,
                                                             port,
                                                             tls_fp: tls_fp.clone(),
                                                             expires_unix,

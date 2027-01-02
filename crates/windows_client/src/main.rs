@@ -10,7 +10,7 @@ use android_server::mdns::detect_local_ipv4;
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
-use shared::{FileEntry, DEFAULT_PORT, SERVICE_TYPE};
+use shared::{FileEntry, DEFAULT_PORT};
 use tokio::runtime::Runtime;
 
 mod api;
@@ -1258,6 +1258,7 @@ struct XShareApp {
     connect_gen: u64,
     connect_status: String,
     share_ble_gen: Arc<AtomicU64>,
+    show_tips: bool,
     error_banner: Option<String>,
     status_note: Option<String>,
 
@@ -1351,6 +1352,7 @@ impl XShareApp {
             connect_gen: 0,
             connect_status: String::new(),
             share_ble_gen: Arc::new(AtomicU64::new(0)),
+            show_tips: false,
             error_banner: None,
             status_note: None,
             action_entry: None,
@@ -1424,6 +1426,7 @@ impl XShareApp {
     }
 
     fn navigate_to(&mut self, next: ActiveView) {
+        self.show_tips = false;
         if self.view != next {
             self.view_history.push(self.view);
             if self.view_history.len() > 24 {
@@ -1436,6 +1439,10 @@ impl XShareApp {
     fn navigate_back(&mut self) {
         if self.menu_open {
             self.menu_open = false;
+            return;
+        }
+        if self.show_tips {
+            self.show_tips = false;
             return;
         }
         if self.view == ActiveView::Browse {
@@ -1596,7 +1603,10 @@ impl XShareApp {
                     }
                 }
                 AppMsg::CapabilitiesReady(caps) => {
-                    let should_scan = caps.ble_available && !self.ble_scanning && self.view == ActiveView::Browse && self.client.is_none() && !self.manual_mode;
+                    let should_scan = caps.ble_available
+                        && !self.ble_scanning
+                        && ((self.view == ActiveView::Browse && self.client.is_none() && !self.manual_mode)
+                            || (self.view == ActiveView::Share && !(self.share_running && android_server::is_client_connected())));
                     self.platform_caps = caps;
                     if should_scan {
                         self.start_ble_scan(false);
@@ -2478,7 +2488,7 @@ impl XShareApp {
                 self.share_port = port.to_string();
                 self.share_ip = detect_local_ipv4()
                     .map(|i| i.to_string())
-                    .unwrap_or_else(|| "0.0.0.0".to_string());
+                    .unwrap_or_default();
                 let ble_gen = self.share_ble_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 let gen_ref = Arc::clone(&self.share_ble_gen);
                 let host_ip = self.share_ip.clone();
@@ -2530,6 +2540,27 @@ impl XShareApp {
                 self.navigate_to(ActiveView::Home);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.view == ActiveView::Home {
+                    let tips_fg = if self.show_tips { Color32::from_rgb(2, 132, 199) } else { muted_text(dark) };
+                    let tips_bg = if self.show_tips {
+                        Color32::from_rgba_unmultiplied(2, 132, 199, if dark { 52 } else { 28 })
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("ⓘ Tips").size(12.5).strong().color(tips_fg))
+                                .fill(tips_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(99))
+                                .min_size(Vec2::new(68.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.show_tips = !self.show_tips;
+                    }
+                    ui.add_space(6.0);
+                }
                 if self.share_running {
                     let connected = android_server::is_client_connected();
                     let emerald = Color32::from_rgb(16, 185, 129);
@@ -2562,6 +2593,71 @@ impl XShareApp {
                 }
             });
         });
+    }
+
+    fn render_section_tips(&self, ui: &mut egui::Ui) {
+        if !self.show_tips {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let (title, bullets): (&str, &[&str]) = match self.view {
+            ActiveView::Home => (
+                "Home Tips",
+                &[
+                    "Stream Device: browse, live stream, download, move, or upload files from a nearby phone or PC.",
+                    "Share Device: share a local folder offline so nearby devices discover this PC on the radar.",
+                ],
+            ),
+            ActiveView::Browse => (
+                "Stream Device Tips",
+                &[
+                    "Click any device orb inside the radar to connect automatically — no PIN needed.",
+                    "Zero Wi-Fi passwords are ever broadcast over BLE; credentials exchange inside an encrypted X25519 handshake.",
+                    "Android hosts must open Share Device with Bluetooth & Location ON to appear before joining Wi-Fi.",
+                ],
+            ),
+            ActiveView::Share => (
+                "Share Device Tips",
+                &[
+                    "Nearby devices appear inside the radar as soon as you open Share Device.",
+                    "Click Start Server to let Android or another PC browse your chosen folder; connect both devices to Wi-Fi or hotspot for transfers.",
+                    "Connection address hides automatically once a peer connects. Windows BLE advertising requires a Bluetooth adapter supporting peripheral mode.",
+                ],
+            ),
+            ActiveView::History => (
+                "History Tips",
+                &[
+                    "Logs Live streams, Downloads (with destination folder), Moves, and Uploads across both devices.",
+                    "Use the filter chips to narrow results or click Clear History to reset.",
+                ],
+            ),
+            ActiveView::Settings => (
+                "Settings Tips",
+                &[
+                    "Downloaded files from Stream Device are saved automatically inside the selected Download Folder.",
+                ],
+            ),
+            ActiveView::Privacy => (
+                "Privacy & Policy Tips",
+                &[
+                    "X-Share collects zero personal data, analytics, or telemetry — all transfers stay directly on your local network.",
+                ],
+            ),
+        };
+        let cyan = Color32::from_rgb(2, 132, 199);
+        egui::Frame::new()
+            .fill(surface_bg(dark))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(2, 132, 199, 95)))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.label(RichText::new(format!("ⓘ  {title}")).size(13.0).strong().color(cyan));
+                ui.add_space(4.0);
+                for b in bullets {
+                    ui.label(RichText::new(format!("• {b}")).size(12.0).color(muted_text(dark)));
+                }
+            });
+        ui.add_space(6.0);
     }
 
     fn render_menu_drawer(&mut self, ctx: &egui::Context) {
@@ -2746,9 +2842,9 @@ impl XShareApp {
         ui.columns(2, |cols| {
             // Stream Device Card
             let stream_status = if self.client.is_some() {
-                format!("Connected to {}", self.connected_name)
+                Some(format!("Connected to {}", self.connected_name))
             } else {
-                "Browse, preview, live stream, download, move & upload".to_string()
+                None
             };
             modern_card(dark, Some(Color32::from_rgba_unmultiplied(37, 99, 235, 130)))
                 .show(&mut cols[0], |ui| {
@@ -2760,7 +2856,9 @@ impl XShareApp {
                         p.circle_filled(r.center(), 3.2, blue);
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Stream Device").size(19.0).strong());
-                            ui.label(RichText::new(stream_status).size(12.5).color(muted));
+                            if let Some(status) = stream_status {
+                                ui.label(RichText::new(status).size(12.5).color(muted));
+                            }
                         });
                     });
                     ui.add_space(16.0);
@@ -2806,22 +2904,16 @@ impl XShareApp {
                     p.circle_filled(r.center(), 2.2, emerald);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Share Device").size(19.0).strong());
-                        ui.horizontal(|ui| {
-                            if self.share_running {
+                        if self.share_running {
+                            ui.horizontal(|ui| {
                                 paint_status_dot(ui, emerald, true);
-                            }
-                            ui.label(
-                                RichText::new(if share_connected {
-                                    "Active — device connected"
-                                } else if self.share_running {
-                                    "Server running — waiting for connection"
-                                } else {
-                                    "Share any folder from this PC offline"
-                                })
-                                .size(12.5)
-                                .color(if self.share_running { emerald } else { muted }),
-                            );
-                        });
+                                ui.label(
+                                    RichText::new(if share_connected { "Connected" } else { "Running" })
+                                        .size(12.5)
+                                        .color(emerald),
+                                );
+                            });
+                        }
                     });
                 });
                 ui.add_space(16.0);
@@ -2868,10 +2960,7 @@ impl XShareApp {
             ui.separator();
             ui.add_space(6.0);
             if self.history.is_empty() {
-                ui.label(
-                    RichText::new("Live streams, downloads (with folder), moves, and uploads appear here.")
-                        .color(muted),
-                );
+                ui.label(RichText::new("No history yet.").color(muted));
             } else {
                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                     for item in self.history.iter().take(20) {
@@ -2945,10 +3034,6 @@ impl XShareApp {
                 }
             });
         });
-        ui.label(
-            RichText::new("Shows Live streams, Downloads (with folder), Moves, and Uploads for both devices.")
-                .color(muted),
-        );
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
@@ -3081,10 +3166,6 @@ impl XShareApp {
         let phones: Vec<DiscoveredPhone> = self.discovery.list();
         ui.add_space(8.0);
         ui.heading(RichText::new("Stream Remote Device").size(24.0).strong());
-        ui.label(
-            RichText::new(format!("Offline local network • {SERVICE_TYPE}"))
-                .color(muted),
-        );
         ui.add_space(12.0);
 
         modern_card(dark, None).show(ui, |ui| {
@@ -3103,13 +3184,9 @@ impl XShareApp {
                         ui.label(RichText::new("Nearby Device").size(16.0).strong());
                         ui.label(
                             RichText::new(if !radar_peers.is_empty() {
-                                format!(
-                                    "{} device{} found — click a device inside the radar to connect.",
-                                    radar_peers.len(),
-                                    if radar_peers.len() == 1 { "" } else { "s" }
-                                )
+                                format!("{} nearby", radar_peers.len())
                             } else {
-                                "Scanning for devices running X-Share or Beamshare File Access…".to_string()
+                                "Scanning…".to_string()
                             })
                             .color(if radar_peers.is_empty() {
                                 muted
@@ -3209,11 +3286,6 @@ impl XShareApp {
                         {
                             self.start_ble_scan(true);
                         }
-                        ui.label(
-                            RichText::new("Zero Wi-Fi passwords are ever broadcast over BLE.")
-                                .small()
-                                .color(muted),
-                        );
                     });
                 }
             });
@@ -3768,10 +3840,6 @@ impl XShareApp {
 
         ui.add_space(8.0);
         ui.heading(RichText::new("Share Any Folder from This PC").size(24.0).strong());
-        ui.label(
-            RichText::new("Let Android phones or other PCs browse, live stream, download, move, upload, and remove files.")
-                .color(muted),
-        );
         ui.add_space(12.0);
 
         if let Some(ref err) = self.share_error {
@@ -3804,11 +3872,6 @@ impl XShareApp {
                                 .color(emerald),
                         );
                     });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Connection address is hidden while a device is connected.")
-                            .color(muted),
-                    );
                     ui.add_space(16.0);
                     if ui
                         .add(
@@ -3857,112 +3920,122 @@ impl XShareApp {
                     egui::TextEdit::singleline(&mut self.share_port).desired_width(84.0),
                 );
             });
-            ui.add_space(14.0);
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(10.0);
 
-            if self.share_running {
-                ui.separator();
-                ui.add_space(10.0);
-                let share_port_num: u16 = self.share_port.trim().parse().unwrap_or(DEFAULT_PORT);
-                let nearby_lan: Vec<DiscoveredPhone> = self
-                    .discovery
-                    .list()
-                    .into_iter()
-                    .filter(|p| {
-                        !(p.host == self.share_ip && p.port == share_port_num)
-                            && !p.name.eq_ignore_ascii_case(&self.own_name)
-                    })
-                    .collect();
-                if self.platform_caps.ble_available {
-                    let due = match self.ble_last_scan_finished {
-                        None => true,
-                        Some(t) => t.elapsed() >= std::time::Duration::from_secs(2),
-                    };
-                    if !self.ble_scanning && due {
-                        self.start_ble_scan(false);
-                    }
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
+            // Always show Nearby Device radar & scan immediately when entering Share Device
+            let share_port_num: u16 = self.share_port.trim().parse().unwrap_or(DEFAULT_PORT);
+            let nearby_lan: Vec<DiscoveredPhone> = self
+                .discovery
+                .list()
+                .into_iter()
+                .filter(|p| {
+                    !(p.host == self.share_ip && p.port == share_port_num)
+                        && !p.name.eq_ignore_ascii_case(&self.own_name)
+                })
+                .collect();
+            if self.platform_caps.ble_available {
+                let due = match self.ble_last_scan_finished {
+                    None => true,
+                    Some(t) => t.elapsed() >= std::time::Duration::from_secs(2),
+                };
+                if !self.ble_scanning && due {
+                    self.start_ble_scan(false);
                 }
-                let share_radar_peers = build_radar_peers(&nearby_lan, &self.ble_peers);
-                let total_nearby = share_radar_peers.len();
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Nearby Device").size(16.0).strong());
-                    ui.horizontal(|ui| {
-                        let caption = if total_nearby == 0 {
-                            "Scanning nearby devices…".to_string()
-                        } else {
-                            format!(
-                                "{total_nearby} nearby device{} detected",
-                                if total_nearby == 1 { "" } else { "s" }
-                            )
-                        };
-                        let spacer = ((ui.available_width() - 210.0) * 0.5).max(0.0);
-                        ui.add_space(spacer);
-                        paint_status_dot(ui, emerald, true);
-                        ui.label(RichText::new(caption).color(emerald).strong());
-                    });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
+            }
+            let share_radar_peers = build_radar_peers(&nearby_lan, &self.ble_peers);
+            let total_nearby = share_radar_peers.len();
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Nearby Device").size(16.0).strong());
+                ui.horizontal(|ui| {
+                    let caption = if total_nearby == 0 {
+                        "Scanning…".to_string()
+                    } else {
+                        format!("{total_nearby} nearby")
+                    };
+                    let spacer = ((ui.available_width() - 108.0) * 0.5).max(0.0);
+                    ui.add_space(spacer);
+                    paint_status_dot(ui, emerald, true);
+                    ui.label(RichText::new(caption).color(emerald).strong());
                 });
-                ui.add_space(4.0);
-                if let Some(idx) = paint_radar_orbit_stage(ui, &share_radar_peers, "", dark) {
-                    if let Some(rp) = share_radar_peers.get(idx) {
+            });
+            ui.add_space(4.0);
+            if let Some(idx) = paint_radar_orbit_stage(ui, &share_radar_peers, "", dark) {
+                if let Some(rp) = share_radar_peers.get(idx) {
+                    if let Some(li) = rp.lan_idx {
+                        if let Some(p) = nearby_lan.get(li) {
+                            let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                            let fp = p.tls_fp.clone();
+                            self.navigate_to(ActiveView::Browse);
+                            self.connect_with_fp(Some(target), fp);
+                        }
+                    } else if let Some(bi) = rp.ble_idx {
+                        if let Some(bp) = self.ble_peers.get(bi).cloned() {
+                            self.navigate_to(ActiveView::Browse);
+                            self.connect_via_ble(bp);
+                        }
+                    }
+                }
+            }
+            if share_radar_peers.len() > 6 {
+                ui.add_space(6.0);
+                let mut lan_target: Option<((String, u16, String, String), String)> = None;
+                let mut ble_target: Option<BleDiscoveredPeer> = None;
+                for rp in share_radar_peers.iter().skip(6) {
+                    let tag = if rp.is_ble { " · BLE" } else { "" };
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{}{tag}  •  Click to connect", rp.name)).strong(),
+                    )
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .min_size(Vec2::new(ui.available_width(), 34.0));
+                    if ui.add(btn).clicked() {
                         if let Some(li) = rp.lan_idx {
                             if let Some(p) = nearby_lan.get(li) {
-                                let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
-                                let fp = p.tls_fp.clone();
-                                self.navigate_to(ActiveView::Browse);
-                                self.connect_with_fp(Some(target), fp);
+                                lan_target = Some((
+                                    (p.host.clone(), p.port, p.name.clone(), p.platform.clone()),
+                                    p.tls_fp.clone(),
+                                ));
                             }
                         } else if let Some(bi) = rp.ble_idx {
-                            if let Some(bp) = self.ble_peers.get(bi).cloned() {
-                                self.navigate_to(ActiveView::Browse);
-                                self.connect_via_ble(bp);
-                            }
+                            ble_target = self.ble_peers.get(bi).cloned();
                         }
                     }
+                    ui.add_space(4.0);
                 }
-                if share_radar_peers.len() > 6 {
-                    ui.add_space(6.0);
-                    let mut lan_target: Option<((String, u16, String, String), String)> = None;
-                    let mut ble_target: Option<BleDiscoveredPeer> = None;
-                    for rp in share_radar_peers.iter().skip(6) {
-                        let tag = if rp.is_ble { " · BLE" } else { "" };
-                        let btn = egui::Button::new(
-                            RichText::new(format!("{}{tag}  •  Click to connect", rp.name)).strong(),
-                        )
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .min_size(Vec2::new(ui.available_width(), 34.0));
-                        if ui.add(btn).clicked() {
-                            if let Some(li) = rp.lan_idx {
-                                if let Some(p) = nearby_lan.get(li) {
-                                    lan_target = Some((
-                                        (p.host.clone(), p.port, p.name.clone(), p.platform.clone()),
-                                        p.tls_fp.clone(),
-                                    ));
-                                }
-                            } else if let Some(bi) = rp.ble_idx {
-                                ble_target = self.ble_peers.get(bi).cloned();
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
-                    if let Some((target, fp)) = lan_target {
-                        self.navigate_to(ActiveView::Browse);
-                        self.connect_with_fp(Some(target), fp);
-                    } else if let Some(peer) = ble_target {
-                        self.navigate_to(ActiveView::Browse);
-                        self.connect_via_ble(peer);
-                    }
+                if let Some((target, fp)) = lan_target {
+                    self.navigate_to(ActiveView::Browse);
+                    self.connect_with_fp(Some(target), fp);
+                } else if let Some(peer) = ble_target {
+                    self.navigate_to(ActiveView::Browse);
+                    self.connect_via_ble(peer);
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Address:").color(muted));
+            }
+            ui.add_space(10.0);
+
+            if self.share_running {
+                let live_ip = detect_local_ipv4()
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| self.share_ip.clone());
+                if !live_ip.is_empty() && live_ip != "0.0.0.0" {
+                    self.share_ip = live_ip.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Address:").color(muted));
+                        ui.label(
+                            RichText::new(format!("http://{live_ip}:{}/", self.share_port))
+                                .monospace()
+                                .size(14.0)
+                                .strong()
+                                .color(blue),
+                        );
+                    });
+                } else {
                     ui.label(
-                        RichText::new(format!("http://{}:{}/", self.share_ip, self.share_port))
-                            .monospace()
-                            .size(14.0)
-                            .strong()
-                            .color(blue),
+                        RichText::new("Not connected to Wi-Fi / hotspot yet")
+                            .color(Color32::from_rgb(217, 119, 6)),
                     );
-                });
+                }
                 ui.add_space(12.0);
                 if ui
                     .add(
@@ -4001,11 +4074,6 @@ impl XShareApp {
 
         modern_card(dark, None).show(ui, |ui| {
             ui.label(RichText::new("Download Folder").size(16.5).strong());
-            ui.label(
-                RichText::new("Downloaded files are saved here automatically.")
-                    .small()
-                    .color(muted),
-            );
             ui.add_space(8.0);
             ui.add(
                 egui::Label::new(
@@ -4613,9 +4681,34 @@ impl eframe::App for XShareApp {
                     if ui.add(back_btn).on_hover_text("Go back").clicked() {
                         self.navigate_back();
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tips_fg = if self.show_tips {
+                            Color32::from_rgb(2, 132, 199)
+                        } else {
+                            muted_text(dark)
+                        };
+                        let tips_bg = if self.show_tips {
+                            Color32::from_rgba_unmultiplied(2, 132, 199, if dark { 52 } else { 28 })
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("ⓘ Tips").size(12.5).strong().color(tips_fg))
+                                    .fill(tips_bg)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(99))
+                                    .min_size(Vec2::new(72.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            self.show_tips = !self.show_tips;
+                        }
+                    });
                 });
             }
             ui.add_space(4.0);
+            self.render_section_tips(ui);
 
             let is_dark = ui.visuals().dark_mode;
             if let Some(err) = self.error_banner.clone() {
