@@ -591,7 +591,7 @@ private fun BuiltInVideoPlayerContent(
                 }
 
                 // Overlay controls
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = controlsVisible && streamError == null,
                     enter = fadeIn(tween(180)),
                     exit = fadeOut(tween(220)),
