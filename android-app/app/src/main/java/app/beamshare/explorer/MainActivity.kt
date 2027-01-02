@@ -391,11 +391,19 @@ private fun PhoneStreamRoot(
         } else if (currentPage == AppPage.PC_DIRECT && pcDirectBackAction?.invoke() == true) {
             // Handled internally by PC Direct Transfer (step back instead of jumping to Home).
         } else if (currentPage == AppPage.BROWSE && browseBackAction?.invoke() == true) {
-            // Handled internally by Stream Device (dismiss overlay, folder up, disconnect, or exit manual mode).
-        } else if (pageHistory.isNotEmpty()) {
-            currentPage = pageHistory.removeAt(pageHistory.lastIndex)
-        } else if (currentPage != AppPage.HOME) {
-            currentPage = AppPage.HOME
+            // Handled internally by Stream Device (dismiss overlay, folder up, disconnect).
+        } else {
+            if (currentPage == AppPage.SHARE && !serviceStatus.clientConnected) {
+                if (serviceStatus.running || serviceStatus.isWifiDirect || serviceStatus.isLocalOnlyHotspot) {
+                    onStopServer()
+                }
+                BleTransport.stopHostAdvertising()
+            }
+            if (pageHistory.isNotEmpty()) {
+                currentPage = pageHistory.removeAt(pageHistory.lastIndex)
+            } else if (currentPage != AppPage.HOME) {
+                currentPage = AppPage.HOME
+            }
         }
     }
     BackHandler(enabled = drawerState.isOpen || currentPage != AppPage.HOME) {
@@ -891,7 +899,8 @@ private fun ConnectionWaveBridge(
     receiverLabel: String,
     receiverPlatform: String,
     statusLabel: String = "Connecting…",
-    accent: Color = Color(0xFF06B6D4)
+    accent: Color = Color(0xFF06B6D4),
+    onCancel: (() -> Unit)? = null
 ) {
     val reduce = rememberReduceMotion()
     val transition = rememberInfiniteTransition(label = "conn_wave")
@@ -995,6 +1004,17 @@ private fun ConnectionWaveBridge(
         ) {
             PulsingStatusDot(color = accent, active = true, size = 10.dp)
             Text(statusLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0284C7))
+        }
+        if (onCancel != null) {
+            OutlinedButton(
+                onClick = onCancel,
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Rounded.Close, contentDescription = "Cancel", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Cancel", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
@@ -1720,129 +1740,172 @@ private fun SharePhoneScreen(
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(24.dp),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    if (running) {
-                                        PulsingStatusDot(color = Color(0xFF10B981), active = true, size = 10.dp)
+                                val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
+                                if (blePermMissing) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            "BLE discovery needs Bluetooth permission to advertise without Wi-Fi.",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFFB45309)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(
+                                                onClick = { blePermLauncher.launch(BleTransport.requiredPermissions()) },
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Allow Bluetooth", fontSize = 12.sp)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { HotspotController.openAppSettings(context) },
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Text("App Permissions", fontSize = 12.sp)
+                                            }
+                                        }
                                     }
+                                } else if (bleAdvertiseError != null) {
                                     Text(
-                                        text = if (running) "Waiting for Device…" else "Server Stopped",
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (running) Color(0xFF059669) else Color(0xFF64748B)
+                                        "BLE discovery: $bleAdvertiseError",
+                                        fontSize = 11.sp,
+                                        color = Color(0xFFB45309)
                                     )
-                                }
-                                IconButton(onClick = {
-                                    localIp = NetworkUtils.getLocalIpv4()
-                                    hotspotOn = HotspotController.isHotspotEnabled(context)
-                                    bleGranted = BleTransport.hasPermissions(context)
-                                    if (bleGranted) {
-                                        BleTransport.startHostAdvertising(
-                                            context = context,
-                                            hosting = true,
-                                            hotspotCapable = HotspotController.hasHotspotPermission(context),
-                                            provider = bleCredentialProvider
+                                } else if (bleAdvertising) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
+                                        Text(
+                                            "BLE pre-discovery active (auto-connect ready)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFF0284C7)
                                         )
                                     }
-                                }) {
-                                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh IP")
                                 }
                             }
-
-                    // Wi-Fi name and password stay hidden in Share Device; X-Share peers exchange
-                    // encrypted credentials automatically over BLE GATT when connecting.
-                    val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
-                    if (blePermMissing) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                "BLE discovery needs Bluetooth permission to advertise without Wi-Fi.",
-                                fontSize = 11.sp,
-                                color = Color(0xFFB45309)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = { blePermLauncher.launch(BleTransport.requiredPermissions()) },
-                                    shape = RoundedCornerShape(999.dp)
-                                ) {
-                                    Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Allow Bluetooth", fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { HotspotController.openAppSettings(context) },
-                                    shape = RoundedCornerShape(999.dp)
-                                ) {
-                                    Text("App Permissions", fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    } else if (bleAdvertiseError != null) {
-                        Text(
-                            "BLE discovery: $bleAdvertiseError",
-                            fontSize = 11.sp,
-                            color = Color(0xFFB45309)
-                        )
-                    } else if (bleAdvertising) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
-                            Text(
-                                "BLE pre-discovery active (auto-connect ready)",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = Color(0xFF0284C7)
-                            )
                         }
                     }
-                    InfoRow("LOCAL ADDRESS", "http://$displayIp:$port/") { copyText(context, "Address", "http://$displayIp:$port/") }
-                    HorizontalDivider(color = Color(0xFFE2E8F0))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("SHARED FOLDER", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
-                        Text(
-                            text = if (shareRootPath.isBlank()) "Whole Device Storage (/storage/emulated/0)" else shareRootPath,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (!running) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = { shareFolderPicker.launch(null) },
-                                    shape = RoundedCornerShape(999.dp)
+
+                    if (!running) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(24.dp),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("Choose Folder", fontSize = 12.sp)
-                                }
-                                if (shareRootPath.isNotBlank()) {
-                                    TextButton(onClick = { onUpdateShareRoot("") }) {
-                                        Text("Whole Storage", fontSize = 12.sp)
+                                    Text(
+                                        text = "Server Stopped",
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF64748B)
+                                    )
+                                    IconButton(onClick = {
+                                        localIp = NetworkUtils.getLocalIpv4()
+                                        hotspotOn = HotspotController.isHotspotEnabled(context)
+                                        bleGranted = BleTransport.hasPermissions(context)
+                                        if (bleGranted) {
+                                            BleTransport.startHostAdvertising(
+                                                context = context,
+                                                hosting = true,
+                                                hotspotCapable = HotspotController.hasHotspotPermission(context),
+                                                provider = bleCredentialProvider
+                                            )
+                                        }
+                                    }) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh status")
                                     }
                                 }
+
+                                // Wi-Fi name and password stay hidden in Share Device; X-Share peers exchange
+                                // encrypted credentials automatically over BLE GATT when connecting.
+                                val blePermMissing = !bleGranted || bleAdvertiseError == "Bluetooth permissions not granted."
+                                if (blePermMissing) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            "BLE discovery needs Bluetooth permission to advertise without Wi-Fi.",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFFB45309)
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(
+                                                onClick = { blePermLauncher.launch(BleTransport.requiredPermissions()) },
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Bluetooth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Allow Bluetooth", fontSize = 12.sp)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { HotspotController.openAppSettings(context) },
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Text("App Permissions", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                } else if (bleAdvertiseError != null) {
+                                    Text(
+                                        "BLE discovery: $bleAdvertiseError",
+                                        fontSize = 11.sp,
+                                        color = Color(0xFFB45309)
+                                    )
+                                } else if (bleAdvertising) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
+                                        Text(
+                                            "BLE pre-discovery active (auto-connect ready)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFF0284C7)
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = Color(0xFFE2E8F0))
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("SHARED FOLDER", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+                                    Text(
+                                        text = if (shareRootPath.isBlank()) "Whole Device Storage (/storage/emulated/0)" else shareRootPath,
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = { shareFolderPicker.launch(null) },
+                                            shape = RoundedCornerShape(999.dp)
+                                        ) {
+                                            Text("Choose Folder", fontSize = 12.sp)
+                                        }
+                                        if (shareRootPath.isNotBlank()) {
+                                            TextButton(onClick = { onUpdateShareRoot("") }) {
+                                                Text("Whole Storage", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                                Text(
+                                    "Tap this device in the other device's radar to connect automatically — no PIN needed.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF64748B)
+                                )
                             }
                         }
                     }
-                    Text(
-                        "Tap this device in the other device's radar to connect automatically — no PIN needed.",
-                        fontSize = 12.sp,
-                        color = Color(0xFF64748B)
-                    )
-                }
-            }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (!running) {
@@ -2705,16 +2768,7 @@ private fun BrowseAndStreamScreen(
             Text("Connect to PC or Android", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text("Browse, preview, move, download, upload, and stream live media over Wi-Fi or hotspot.", fontSize = 13.sp, color = Color(0xFF64748B))
 
-            var showHotspotReminder by remember { mutableStateOf(false) }
-            if (showHotspotReminder) {
-                HotspotReminderDialog(
-                    onDismiss = { showHotspotReminder = false },
-                    onOpenSettings = { HotspotController.openHotspotSettings(context) },
-                    onContinue = { showHotspotReminder = false }
-                )
-            }
-
-                Card(
+            Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(24.dp),
                     elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
@@ -2735,7 +2789,12 @@ private fun BrowseAndStreamScreen(
                                 ConnectionWaveBridge(
                                     receiverLabel = connectedLabel.ifBlank { host.ifBlank { "Host" } },
                                     receiverPlatform = connectedPlatform,
-                                    statusLabel = "Connecting…"
+                                    statusLabel = "Connecting…",
+                                    onCancel = {
+                                        connectGen += 1L
+                                        busy = false
+                                        errorMsg = null
+                                    }
                                 )
                             } else {
                                 Column(
@@ -2844,6 +2903,9 @@ private fun BrowseAndStreamScreen(
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
                                         shape = RoundedCornerShape(16.dp),
                                         modifier = Modifier.fillMaxWidth().clickable {
+                                            val myGen = ++connectGen
+                                            connectedLabel = bp.name
+                                            connectedPlatform = bp.platform
                                             busy = true
                                             errorMsg = null
                                             BleTransport.requestEncryptedWifiCredentials(
@@ -2851,6 +2913,7 @@ private fun BrowseAndStreamScreen(
                                                 deviceAddress = bp.address,
                                                 clientName = ownDeviceName(),
                                                 onCredentials = { creds ->
+                                                    if (myGen != connectGen) return@requestEncryptedWifiCredentials
                                                     val ssid = creds.optString("ssid", "")
                                                     val pass = creds.optString("password", "")
                                                     val ip = creds.optString("host_ip", "")
@@ -2861,6 +2924,7 @@ private fun BrowseAndStreamScreen(
                                                             ssid = ssid,
                                                             password = pass,
                                                             onConnected = {
+                                                                if (myGen != connectGen) return@connectToHotspot
                                                                 if (ip.isNotBlank()) {
                                                                     connectSecureAndLoad(ip, p, bp.name, bp.platform, fp)
                                                                 } else {
@@ -2869,6 +2933,7 @@ private fun BrowseAndStreamScreen(
                                                                 }
                                                             },
                                                             onError = { err ->
+                                                                if (myGen != connectGen) return@connectToHotspot
                                                                 busy = false
                                                                 errorMsg = err
                                                             }
@@ -2881,6 +2946,7 @@ private fun BrowseAndStreamScreen(
                                                     }
                                                 },
                                                 onError = { err ->
+                                                    if (myGen != connectGen) return@requestEncryptedWifiCredentials
                                                     busy = false
                                                     errorMsg = err
                                                 }
@@ -2912,21 +2978,6 @@ private fun BrowseAndStreamScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("Enable Bluetooth Discovery", fontSize = 12.sp)
                             }
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                if (!HotspotController.isHotspotEnabled(context)) {
-                                    showHotspotReminder = true
-                                } else {
-                                    Toast.makeText(context, "Mobile Hotspot is ON", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Use Hotspot", fontSize = 12.sp)
                         }
                     }
                 }

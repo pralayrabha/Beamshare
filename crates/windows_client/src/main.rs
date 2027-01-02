@@ -22,7 +22,8 @@ use api::{ApiClient, TransferProgress};
 use discovery::{DiscoveredPhone, DiscoveryHandle};
 use platform_adapters::{
     ble_exchange_encrypted_credentials, connect_to_hotspot_wifi, probe_capabilities,
-    remove_temp_hotspot_profile, scan_ble_peers, BleDiscoveredPeer, PlatformWirelessCaps,
+    remove_temp_hotspot_profile, scan_ble_peers, start_ble_host_advertising,
+    stop_ble_host_advertising, BleDiscoveredPeer, PlatformWirelessCaps,
 };
 use shared::{HandshakeAck, HandshakeInit, PROTOCOL_VERSION};
 
@@ -830,26 +831,74 @@ fn paint_device_glyph_vector(painter: &egui::Painter, center: egui::Pos2, platfo
     }
 }
 
-/// Full AirDrop-inspired radar stage with floating, pulsing device orbs orbiting the beacon.
-/// Returns the index of a clicked device orb, if any.
+struct RadarPeer {
+    name: String,
+    platform: String,
+    is_ble: bool,
+    lan_idx: Option<usize>,
+    ble_idx: Option<usize>,
+    hover: String,
+}
+
+fn build_radar_peers(lan: &[DiscoveredPhone], ble: &[BleDiscoveredPeer]) -> Vec<RadarPeer> {
+    let mut out: Vec<RadarPeer> = Vec::with_capacity(lan.len() + ble.len());
+    let mut seen_names: Vec<String> = Vec::with_capacity(lan.len());
+    for (i, p) in lan.iter().enumerate() {
+        seen_names.push(p.name.trim().to_ascii_lowercase());
+        out.push(RadarPeer {
+            name: p.name.clone(),
+            platform: p.platform.clone(),
+            is_ble: false,
+            lan_idx: Some(i),
+            ble_idx: None,
+            hover: format!("{} ({}:{})", p.name, p.host, p.port),
+        });
+    }
+    for (i, bp) in ble.iter().enumerate() {
+        let key = bp.name.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen_names.contains(&key) {
+            continue;
+        }
+        let platform = if bp.name.to_ascii_lowercase().contains("desktop")
+            || bp.name.to_ascii_lowercase().contains("win")
+            || bp.name.to_ascii_lowercase().contains("-pc")
+        {
+            "windows".to_string()
+        } else {
+            "android".to_string()
+        };
+        out.push(RadarPeer {
+            name: bp.name.clone(),
+            platform,
+            is_ble: true,
+            lan_idx: None,
+            ble_idx: Some(i),
+            hover: format!("{} · BLE ({} dBm) — click to auto-connect", bp.name, bp.rssi),
+        });
+    }
+    out
+}
+
+/// Full AirDrop-inspired radar stage with floating, pulsing device orbs (LAN + BLE) orbiting the beacon.
+/// Returns the index of a clicked RadarPeer orb, if any.
 fn paint_radar_orbit_stage(
     ui: &mut egui::Ui,
-    phones: &[DiscoveredPhone],
-    selected_host: &str,
-    selected_port: &str,
+    peers: &[RadarPeer],
+    selected_name: &str,
     dark: bool,
 ) -> Option<usize> {
     let stage_w = ui.available_width().clamp(280.0, 520.0);
-    let stage_h = if phones.is_empty() { 156.0 } else { 256.0 };
+    let stage_h = if peers.is_empty() { 156.0 } else { 268.0 };
     let mut clicked_idx = None;
     let t = ui.input(|i| i.time) as f32;
     let accent = Color32::from_rgb(37, 99, 235);
     let cyan = Color32::from_rgb(6, 182, 212);
+    let ble_blue = Color32::from_rgb(2, 132, 199);
 
     ui.vertical_centered(|ui| {
         let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(stage_w, stage_h), egui::Sense::hover());
         let center = stage_rect.center();
-        let max_r = if phones.is_empty() { 68.0 } else { 112.0 };
+        let max_r = if peers.is_empty() { 68.0 } else { 112.0 };
         let painter = ui.painter();
 
         // Concentric guide rings
@@ -902,23 +951,23 @@ fn paint_radar_orbit_stage(
 
         // Orbiting discovered devices (up to 6 evenly spaced around the radar ring)
         let slots: [(f32, f32); 6] = [
-            (0.0, -88.0),
-            (118.0, -34.0),
-            (-118.0, -34.0),
+            (0.0, -86.0),
+            (118.0, -32.0),
+            (-118.0, -32.0),
             (94.0, 68.0),
             (-94.0, 68.0),
-            (0.0, 90.0),
+            (0.0, 88.0),
         ];
-        for (idx, p) in phones.iter().take(6).enumerate() {
+        for (idx, p) in peers.iter().take(6).enumerate() {
             let (ox, oy) = slots[idx];
             let bob = ((t * 1.9) + idx as f32 * 1.1).sin() * 3.5;
             let orb_c = egui::pos2(center.x + ox, center.y + oy + bob);
-            let selected = selected_host == p.host && selected_port == p.port.to_string();
-            let hit_rect = egui::Rect::from_center_size(orb_c, Vec2::new(62.0, 62.0));
+            let selected = !selected_name.is_empty() && selected_name == p.name;
+            let hit_rect = egui::Rect::from_center_size(orb_c, Vec2::new(72.0, 72.0));
             let resp = ui
-                .interact(hit_rect, ui.make_persistent_id(("radar_orb", idx, &p.host, p.port)), egui::Sense::click())
+                .interact(hit_rect, ui.make_persistent_id(("radar_orb", idx, &p.name, p.is_ble)), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{} ({}:{})", p.name, p.host, p.port));
+                .on_hover_text(&p.hover);
 
             let scale = if selected {
                 1.14
@@ -928,29 +977,40 @@ fn paint_radar_orbit_stage(
                 1.0
             };
             let orb_r = 22.0 * scale;
+            let ring_color = if selected {
+                cyan
+            } else if p.is_ble {
+                ble_blue
+            } else {
+                card_border(dark)
+            };
 
-            if selected || resp.hovered() {
-                let halo_a = if selected { 95 } else { 52 };
+            if selected || resp.hovered() || p.is_ble {
+                let halo_a = if selected {
+                    95
+                } else if resp.hovered() {
+                    60
+                } else {
+                    28
+                };
+                let halo_c = if selected { cyan } else { ble_blue };
                 painter.circle_filled(
                     orb_c,
                     orb_r + 7.0,
-                    Color32::from_rgba_unmultiplied(cyan.r(), cyan.g(), cyan.b(), halo_a),
+                    Color32::from_rgba_unmultiplied(halo_c.r(), halo_c.g(), halo_c.b(), halo_a),
                 );
             }
             painter.circle_filled(orb_c, orb_r, surface_bg(dark));
             painter.circle_stroke(
                 orb_c,
                 orb_r,
-                Stroke::new(
-                    if selected { 2.6_f32 } else { 1.4_f32 },
-                    if selected { cyan } else { card_border(dark) },
-                ),
+                Stroke::new(if selected || p.is_ble { 2.2_f32 } else { 1.4_f32 }, ring_color),
             );
             paint_device_glyph_vector(
                 painter,
                 orb_c,
                 &p.platform,
-                if selected { cyan } else { accent },
+                if selected { cyan } else if p.is_ble { ble_blue } else { accent },
                 scale,
             );
 
@@ -959,8 +1019,13 @@ fn paint_radar_orbit_stage(
             } else {
                 p.name.clone()
             };
+            let pill_text = if p.is_ble {
+                format!("{short_name} · BLE")
+            } else {
+                short_name
+            };
             let label_fg = if selected { Color32::WHITE } else { ui.visuals().text_color() };
-            let galley = painter.layout_no_wrap(short_name, egui::FontId::proportional(11.0), label_fg);
+            let galley = painter.layout_no_wrap(pill_text, egui::FontId::proportional(11.0), label_fg);
             let pill_size = Vec2::new(galley.size().x + 14.0, galley.size().y + 5.0);
             let pill_rect = egui::Rect::from_center_size(
                 egui::pos2(orb_c.x, orb_c.y + orb_r + 13.0),
@@ -971,6 +1036,12 @@ fn paint_radar_orbit_stage(
                 egui::CornerRadius::same(99),
                 if selected {
                     accent
+                } else if p.is_ble {
+                    if dark {
+                        Color32::from_rgb(12, 74, 110)
+                    } else {
+                        Color32::from_rgb(224, 242, 254)
+                    }
                 } else if dark {
                     Color32::from_rgb(30, 41, 59)
                 } else {
@@ -993,11 +1064,19 @@ fn paint_radar_orbit_stage(
 }
 
 /// Paints an animated glowing connection wave between This PC and the selected Host device.
-fn paint_connection_wave(ui: &mut egui::Ui, receiver_name: &str, receiver_platform: &str, dark: bool) {
+/// Returns true if the user clicked Cancel.
+fn paint_connection_wave(
+    ui: &mut egui::Ui,
+    receiver_name: &str,
+    receiver_platform: &str,
+    status_label: &str,
+    dark: bool,
+) -> bool {
     let w = ui.available_width().clamp(260.0, 460.0);
     let t = ui.input(|i| i.time) as f32;
     let blue = Color32::from_rgb(37, 99, 235);
     let cyan = Color32::from_rgb(6, 182, 212);
+    let mut cancelled = false;
 
     ui.vertical_centered(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 96.0), egui::Sense::hover());
@@ -1054,14 +1133,32 @@ fn paint_connection_wave(ui: &mut egui::Ui, receiver_name: &str, receiver_platfo
         painter.galley(egui::pos2(right_c.x - g_right.size().x * 0.5, rect.bottom() - 16.0), g_right, fg);
 
         ui.add_space(6.0);
+        let text = if status_label.is_empty() {
+            "Connecting…"
+        } else {
+            status_label
+        };
         ui.horizontal(|ui| {
-            let spacer = ((ui.available_width() - 130.0) * 0.5).max(0.0);
+            let est_w = (text.len() as f32 * 7.2 + 28.0).clamp(110.0, 360.0);
+            let spacer = ((ui.available_width() - est_w) * 0.5).max(0.0);
             ui.add_space(spacer);
             paint_status_dot(ui, cyan, true);
-            ui.label(RichText::new("Connecting…").color(cyan).strong());
+            ui.label(RichText::new(text).color(cyan).strong());
         });
+        ui.add_space(8.0);
+        if ui
+            .add(
+                egui::Button::new(RichText::new("×  Cancel").strong())
+                    .corner_radius(egui::CornerRadius::same(99))
+                    .min_size(Vec2::new(108.0, 30.0)),
+            )
+            .clicked()
+        {
+            cancelled = true;
+        }
         ui.ctx().request_repaint();
     });
+    cancelled
 }
 
 fn format_speed_mbps(bytes_per_sec: f64) -> String {
@@ -1096,12 +1193,17 @@ struct LocalMovePickerState {
 
 enum AppMsg {
     ConnectedSecure {
+        gen: u64,
         client: ApiClient,
         entries: Vec<FileEntry>,
         session_id: String,
         stream_token: String,
         peer_name: Option<String>,
         peer_platform: Option<String>,
+    },
+    ConnectStatus {
+        gen: u64,
+        note: String,
     },
     CapabilitiesReady(PlatformWirelessCaps),
     BlePeersReady(Vec<BleDiscoveredPeer>),
@@ -1111,7 +1213,7 @@ enum AppMsg {
     StreamUrlReady { name: String, size: u64, rel_path: String, url: String },
     PingOk(String),
     PingFailed(bool), // true = unauthorized/rotated PIN, false = unreachable
-    ConnectFailed(String),
+    ConnectFailed { gen: u64, err: String },
     OpError(String),
     DownloadFinished { name: String, size: u64, path: PathBuf, dest_label: String },
     LocalMoveFinished { name: String, size: u64, dest_path: PathBuf, dest_label: String, remote_del_err: Option<String> },
@@ -1153,6 +1255,9 @@ struct XShareApp {
     entries: Vec<FileEntry>,
     filter_query: String,
     busy: bool,
+    connect_gen: u64,
+    connect_status: String,
+    share_ble_gen: Arc<AtomicU64>,
     error_banner: Option<String>,
     status_note: Option<String>,
 
@@ -1243,6 +1348,9 @@ impl XShareApp {
             entries: Vec::new(),
             filter_query: String::new(),
             busy: false,
+            connect_gen: 0,
+            connect_status: String::new(),
+            share_ble_gen: Arc::new(AtomicU64::new(0)),
             error_banner: None,
             status_note: None,
             action_entry: None,
@@ -1449,6 +1557,7 @@ impl XShareApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 AppMsg::ConnectedSecure {
+                    gen,
                     client,
                     entries,
                     session_id,
@@ -1456,7 +1565,11 @@ impl XShareApp {
                     peer_name,
                     peer_platform,
                 } => {
+                    if gen != self.connect_gen {
+                        continue;
+                    }
                     self.busy = false;
+                    self.connect_status.clear();
                     self.error_banner = None;
                     let badge = client.security_badge();
                     self.status_note = Some(format!("Connected ({badge})"));
@@ -1474,6 +1587,12 @@ impl XShareApp {
                     }
                     if let Some(p) = peer_platform {
                         self.connected_platform = p;
+                    }
+                }
+                AppMsg::ConnectStatus { gen, note } => {
+                    if gen == self.connect_gen && self.busy {
+                        self.connect_status = note.clone();
+                        self.status_note = Some(note);
                     }
                 }
                 AppMsg::CapabilitiesReady(caps) => {
@@ -1566,8 +1685,12 @@ impl XShareApp {
                         }
                     }
                 }
-                AppMsg::ConnectFailed(err) => {
+                AppMsg::ConnectFailed { gen, err } => {
+                    if gen != self.connect_gen {
+                        continue;
+                    }
                     self.busy = false;
+                    self.connect_status.clear();
                     self.client = None;
                     self.stream_token.clear();
                     self.session_id = None;
@@ -1671,6 +1794,13 @@ impl XShareApp {
         self.connect_with_fp(host_override, String::new());
     }
 
+    fn cancel_connecting(&mut self) {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        self.busy = false;
+        self.connect_status.clear();
+        self.status_note = Some("Connection cancelled.".to_string());
+    }
+
     fn connect_with_fp(
         &mut self,
         host_override: Option<(String, u16, String, String)>,
@@ -1695,7 +1825,10 @@ impl XShareApp {
             return;
         }
 
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        let my_gen = self.connect_gen;
         self.error_banner = None;
+        self.connect_status = "Connecting securely…".to_string();
         self.status_note = Some("Negotiating secure X25519 + TLS 1.3 session…".to_string());
         self.busy = true;
         self.client = None;
@@ -1716,6 +1849,7 @@ impl XShareApp {
                         let sid = client.ping().await.unwrap_or_default();
                         let tok = client.get_stream_token().await.unwrap_or_default();
                         let _ = tx.send(AppMsg::ConnectedSecure {
+                            gen: my_gen,
                             client,
                             entries,
                             session_id: sid,
@@ -1725,11 +1859,11 @@ impl XShareApp {
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                     }
                 },
                 Err(e) => {
-                    let _ = tx.send(AppMsg::ConnectFailed(e));
+                    let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                 }
             }
         });
@@ -1754,7 +1888,10 @@ impl XShareApp {
     }
 
     fn connect_via_ble(&mut self, peer: BleDiscoveredPeer) {
+        self.connect_gen = self.connect_gen.wrapping_add(1);
+        let my_gen = self.connect_gen;
         self.error_banner = None;
+        self.connect_status = "Handshaking over BLE…".to_string();
         self.status_note = Some(format!(
             "Negotiating encrypted BLE handshake with '{}'…",
             peer.name
@@ -1776,7 +1913,7 @@ impl XShareApp {
                 let kx = match EphemeralKeyExchange::generate() {
                     Ok(k) => k,
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                         return;
                     }
                 };
@@ -1790,53 +1927,71 @@ impl XShareApp {
                 let init_json = match serde_json::to_string(&init) {
                     Ok(j) => j,
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(format!("Handshake encode failed: {e}")));
+                        let _ = tx.send(AppMsg::ConnectFailed {
+                            gen: my_gen,
+                            err: format!("Handshake encode failed: {e}"),
+                        });
                         return;
                     }
                 };
                 let ack_json = match ble_exchange_encrypted_credentials(&peer.address, &init_json) {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                         return;
                     }
                 };
                 let ack: HandshakeAck = match serde_json::from_str(&ack_json) {
                     Ok(a) => a,
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(format!("Invalid BLE handshake reply: {e}")));
+                        let _ = tx.send(AppMsg::ConnectFailed {
+                            gen: my_gen,
+                            err: format!("Invalid BLE handshake reply: {e}"),
+                        });
                         return;
                     }
                 };
                 let (aead_key, _) = match kx.derive_keys(&ack.server_pub_x25519_hex, &session_id) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                         return;
                     }
                 };
                 let creds = match open_credentials(&aead_key, &session_id, &ack.encrypted_session) {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = tx.send(AppMsg::ConnectFailed(e));
+                        let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                         return;
                     }
                 };
                 if !creds.ssid.trim().is_empty() {
+                    let _ = tx.send(AppMsg::ConnectStatus {
+                        gen: my_gen,
+                        note: "Joining Wi-Fi Direct…".to_string(),
+                    });
                     if let Err(e) = connect_to_hotspot_wifi(&creds.ssid, &creds.password) {
-                        let _ = tx.send(AppMsg::ConnectFailed(format!(
-                            "Received Wi-Fi Direct credentials, but Windows Wi-Fi join failed: {e}"
-                        )));
+                        let _ = tx.send(AppMsg::ConnectFailed {
+                            gen: my_gen,
+                            err: format!(
+                                "Received Wi-Fi Direct credentials, but Windows Wi-Fi join failed: {e}"
+                            ),
+                        });
                         return;
                     }
                     let _ = tx.send(AppMsg::TempHotspotSsid(creds.ssid.clone()));
                 }
                 if creds.host_ip.trim().is_empty() {
-                    let _ = tx.send(AppMsg::ConnectFailed(
-                        "Peer did not provide a reachable Wi-Fi Direct IP.".into(),
-                    ));
+                    let _ = tx.send(AppMsg::ConnectFailed {
+                        gen: my_gen,
+                        err: "Peer did not provide a reachable Wi-Fi Direct IP.".into(),
+                    });
                     return;
                 }
+                let _ = tx.send(AppMsg::ConnectStatus {
+                    gen: my_gen,
+                    note: "Connecting securely…".to_string(),
+                });
                 let host_ip = creds.host_ip;
                 let port = if creds.port == 0 { DEFAULT_PORT } else { creds.port };
                 let tls_fp = creds.tls_fp;
@@ -1851,6 +2006,7 @@ impl XShareApp {
                                 let sid = client.ping().await.unwrap_or_default();
                                 let tok = client.get_stream_token().await.unwrap_or_default();
                                 let _ = tx.send(AppMsg::ConnectedSecure {
+                                    gen: my_gen,
                                     client,
                                     entries,
                                     session_id: sid,
@@ -1860,11 +2016,11 @@ impl XShareApp {
                                 });
                             }
                             Err(e) => {
-                                let _ = tx.send(AppMsg::ConnectFailed(e));
+                                let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                             }
                         },
                         Err(e) => {
-                            let _ = tx.send(AppMsg::ConnectFailed(e));
+                            let _ = tx.send(AppMsg::ConnectFailed { gen: my_gen, err: e });
                         }
                     }
                 });
@@ -2323,6 +2479,19 @@ impl XShareApp {
                 self.share_ip = detect_local_ipv4()
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "0.0.0.0".to_string());
+                let ble_gen = self.share_ble_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let gen_ref = Arc::clone(&self.share_ble_gen);
+                let host_ip = self.share_ip.clone();
+                std::thread::Builder::new()
+                    .name("xshare-win-ble-host-start".into())
+                    .spawn(move || {
+                        if start_ble_host_advertising(host_ip, port).is_ok()
+                            && gen_ref.load(Ordering::Acquire) != ble_gen
+                        {
+                            stop_ble_host_advertising();
+                        }
+                    })
+                    .ok();
                 self.status_note = Some("X-Share server started.".to_string());
             }
             Err(e) => {
@@ -2332,6 +2501,8 @@ impl XShareApp {
     }
 
     fn stop_share_server(&mut self) {
+        self.share_ble_gen.fetch_add(1, Ordering::AcqRel);
+        stop_ble_host_advertising();
         android_server::stop_server();
         self.share_running = false;
         self.status_note = Some("Server stopped.".to_string());
@@ -2917,33 +3088,30 @@ impl XShareApp {
         ui.add_space(12.0);
 
         modern_card(dark, None).show(ui, |ui| {
+                let radar_peers = build_radar_peers(&phones, &self.ble_peers);
                 if self.busy {
                     let target_name = if self.connected_name.is_empty() {
                         if self.host_input.is_empty() { "Host" } else { self.host_input.as_str() }
                     } else {
                         self.connected_name.as_str()
                     };
-                    paint_connection_wave(ui, target_name, &self.connected_platform, dark);
+                    if paint_connection_wave(ui, target_name, &self.connected_platform, &self.connect_status, dark) {
+                        self.cancel_connecting();
+                    }
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("Nearby Device").size(16.0).strong());
                         ui.label(
-                            RichText::new(if !phones.is_empty() {
+                            RichText::new(if !radar_peers.is_empty() {
                                 format!(
-                                    "{} device{} found nearby — click a device on the radar or list.",
-                                    phones.len(),
-                                    if phones.len() == 1 { "" } else { "s" }
-                                )
-                            } else if !self.ble_peers.is_empty() {
-                                format!(
-                                    "{} nearby BLE device{} found — click below to auto-connect Wi-Fi Direct.",
-                                    self.ble_peers.len(),
-                                    if self.ble_peers.len() == 1 { "" } else { "s" }
+                                    "{} device{} found — click a device inside the radar to connect.",
+                                    radar_peers.len(),
+                                    if radar_peers.len() == 1 { "" } else { "s" }
                                 )
                             } else {
                                 "Scanning for devices running X-Share or Beamshare File Access…".to_string()
                             })
-                            .color(if phones.is_empty() && self.ble_peers.is_empty() {
+                            .color(if radar_peers.is_empty() {
                                 muted
                             } else {
                                 Color32::from_rgb(16, 185, 129)
@@ -2951,51 +3119,60 @@ impl XShareApp {
                         );
                     });
                     ui.add_space(4.0);
-                    if let Some(idx) = paint_radar_orbit_stage(ui, &phones, &self.host_input, &self.port_input, dark) {
-                        if let Some(p) = phones.get(idx) {
-                            let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
-                            self.connect_with_fp(Some(target), p.tls_fp.clone());
+                    let selected_name = if !self.host_input.is_empty() {
+                        phones
+                            .iter()
+                            .find(|p| self.host_input == p.host && self.port_input == p.port.to_string())
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    if let Some(idx) = paint_radar_orbit_stage(ui, &radar_peers, selected_name, dark) {
+                        if let Some(rp) = radar_peers.get(idx) {
+                            if let Some(li) = rp.lan_idx {
+                                if let Some(p) = phones.get(li) {
+                                    let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                                    self.connect_with_fp(Some(target), p.tls_fp.clone());
+                                }
+                            } else if let Some(bi) = rp.ble_idx {
+                                if let Some(bp) = self.ble_peers.get(bi).cloned() {
+                                    self.connect_via_ble(bp);
+                                }
+                            }
                         }
                     }
                 }
 
-                if !phones.is_empty() && !self.busy {
-                    ui.add_space(8.0);
-                    let mut connect_target: Option<((String, u16, String, String), String)> = None;
-                    for p in &phones {
-                        let selected =
-                            self.host_input == p.host && self.port_input == p.port.to_string();
-                        let icon = device_icon_emoji(&p.platform);
-                        let sec_tag = if p.tls { "  ·  TLS" } else { "" };
+                if radar_peers.len() > 6 && !self.busy {
+                    ui.add_space(6.0);
+                    let mut lan_target: Option<((String, u16, String, String), String)> = None;
+                    let mut ble_target: Option<BleDiscoveredPeer> = None;
+                    for rp in radar_peers.iter().skip(6) {
+                        let tag = if rp.is_ble { " · BLE" } else { "" };
                         let btn = egui::Button::new(
-                            RichText::new(format!("{icon}  {}   ({}:{}){sec_tag}  •  Click to connect", p.name, p.host, p.port))
-                                .strong()
-                                .color(if selected { Color32::WHITE } else { ui.visuals().text_color() }),
+                            RichText::new(format!("{}{tag}  •  Click to connect", rp.name)).strong(),
                         )
-                        .fill(if selected {
-                            Color32::from_rgb(37, 99, 235)
-                        } else if dark {
-                            Color32::from_rgb(30, 41, 59)
-                        } else {
-                            Color32::from_rgb(241, 245, 249)
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if selected {
-                                Color32::from_rgb(6, 182, 212)
-                            } else {
-                                card_border(dark)
-                            },
-                        ))
                         .corner_radius(egui::CornerRadius::same(12))
-                        .min_size(Vec2::new(ui.available_width(), 38.0));
+                        .min_size(Vec2::new(ui.available_width(), 34.0));
                         if ui.add(btn).clicked() {
-                            connect_target = Some(((p.host.clone(), p.port, p.name.clone(), p.platform.clone()), p.tls_fp.clone()));
+                            if let Some(li) = rp.lan_idx {
+                                if let Some(p) = phones.get(li) {
+                                    lan_target = Some((
+                                        (p.host.clone(), p.port, p.name.clone(), p.platform.clone()),
+                                        p.tls_fp.clone(),
+                                    ));
+                                }
+                            } else if let Some(bi) = rp.ble_idx {
+                                ble_target = self.ble_peers.get(bi).cloned();
+                            }
                         }
                         ui.add_space(4.0);
                     }
-                    if let Some((target, fp)) = connect_target {
+                    if let Some((target, fp)) = lan_target {
                         self.connect_with_fp(Some(target), fp);
+                    } else if let Some(peer) = ble_target {
+                        self.connect_via_ble(peer);
                     }
                 }
 
@@ -3038,42 +3215,6 @@ impl XShareApp {
                                 .color(muted),
                         );
                     });
-                    if !self.ble_peers.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("NEARBY BLE DEVICES (CLICK TO AUTO-CONNECT — NO PASSWORD)")
-                                .small()
-                                .strong()
-                                .color(Color32::from_rgb(2, 132, 199)),
-                        );
-                        ui.add_space(4.0);
-                        let mut ble_target: Option<BleDiscoveredPeer> = None;
-                        for bp in &self.ble_peers {
-                            let btn = egui::Button::new(
-                                RichText::new(format!(
-                                    "📱  {}  ·  BLE ({} dBm)  •  Click to auto-connect Wi-Fi Direct",
-                                    bp.name, bp.rssi
-                                ))
-                                .strong()
-                                .color(ui.visuals().text_color()),
-                            )
-                            .fill(if dark {
-                                Color32::from_rgb(23, 37, 84)
-                            } else {
-                                Color32::from_rgb(239, 246, 255)
-                            })
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(2, 132, 199)))
-                            .corner_radius(egui::CornerRadius::same(12))
-                            .min_size(Vec2::new(ui.available_width(), 38.0));
-                            if ui.add(btn).clicked() {
-                                ble_target = Some(bp.clone());
-                            }
-                            ui.add_space(4.0);
-                        }
-                        if let Some(peer) = ble_target {
-                            self.connect_via_ble(peer);
-                        }
-                    }
                 }
             });
     }
@@ -3741,7 +3882,8 @@ impl XShareApp {
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
                 }
-                let total_nearby = nearby_lan.len() + self.ble_peers.len();
+                let share_radar_peers = build_radar_peers(&nearby_lan, &self.ble_peers);
+                let total_nearby = share_radar_peers.len();
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Nearby Device").size(16.0).strong());
                     ui.horizontal(|ui| {
@@ -3760,71 +3902,52 @@ impl XShareApp {
                     });
                 });
                 ui.add_space(4.0);
-                if let Some(idx) = paint_radar_orbit_stage(ui, &nearby_lan, "", "", dark) {
-                    if let Some(p) = nearby_lan.get(idx) {
-                        let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
-                        let fp = p.tls_fp.clone();
-                        self.navigate_to(ActiveView::Browse);
-                        self.connect_with_fp(Some(target), fp);
+                if let Some(idx) = paint_radar_orbit_stage(ui, &share_radar_peers, "", dark) {
+                    if let Some(rp) = share_radar_peers.get(idx) {
+                        if let Some(li) = rp.lan_idx {
+                            if let Some(p) = nearby_lan.get(li) {
+                                let target = (p.host.clone(), p.port, p.name.clone(), p.platform.clone());
+                                let fp = p.tls_fp.clone();
+                                self.navigate_to(ActiveView::Browse);
+                                self.connect_with_fp(Some(target), fp);
+                            }
+                        } else if let Some(bi) = rp.ble_idx {
+                            if let Some(bp) = self.ble_peers.get(bi).cloned() {
+                                self.navigate_to(ActiveView::Browse);
+                                self.connect_via_ble(bp);
+                            }
+                        }
                     }
                 }
-                if !nearby_lan.is_empty() {
+                if share_radar_peers.len() > 6 {
                     ui.add_space(6.0);
                     let mut lan_target: Option<((String, u16, String, String), String)> = None;
-                    for p in &nearby_lan {
-                        let icon = device_icon_emoji(&p.platform);
+                    let mut ble_target: Option<BleDiscoveredPeer> = None;
+                    for rp in share_radar_peers.iter().skip(6) {
+                        let tag = if rp.is_ble { " · BLE" } else { "" };
                         let btn = egui::Button::new(
-                            RichText::new(format!("{icon}  {}  •  Click to connect", p.name))
-                                .strong()
-                                .color(ui.visuals().text_color()),
+                            RichText::new(format!("{}{tag}  •  Click to connect", rp.name)).strong(),
                         )
-                        .fill(if dark {
-                            Color32::from_rgb(6, 78, 59)
-                        } else {
-                            Color32::from_rgb(236, 253, 245)
-                        })
-                        .stroke(Stroke::new(1.0_f32, emerald))
                         .corner_radius(egui::CornerRadius::same(12))
-                        .min_size(Vec2::new(ui.available_width(), 36.0));
+                        .min_size(Vec2::new(ui.available_width(), 34.0));
                         if ui.add(btn).clicked() {
-                            lan_target = Some((
-                                (p.host.clone(), p.port, p.name.clone(), p.platform.clone()),
-                                p.tls_fp.clone(),
-                            ));
+                            if let Some(li) = rp.lan_idx {
+                                if let Some(p) = nearby_lan.get(li) {
+                                    lan_target = Some((
+                                        (p.host.clone(), p.port, p.name.clone(), p.platform.clone()),
+                                        p.tls_fp.clone(),
+                                    ));
+                                }
+                            } else if let Some(bi) = rp.ble_idx {
+                                ble_target = self.ble_peers.get(bi).cloned();
+                            }
                         }
                         ui.add_space(4.0);
                     }
                     if let Some((target, fp)) = lan_target {
                         self.navigate_to(ActiveView::Browse);
                         self.connect_with_fp(Some(target), fp);
-                    }
-                }
-                if !self.ble_peers.is_empty() {
-                    ui.add_space(4.0);
-                    let mut ble_target: Option<BleDiscoveredPeer> = None;
-                    for bp in &self.ble_peers {
-                        let btn = egui::Button::new(
-                            RichText::new(format!(
-                                "📱  {}  ·  BLE ({} dBm)  •  Click to auto-connect",
-                                bp.name, bp.rssi
-                            ))
-                            .strong()
-                            .color(ui.visuals().text_color()),
-                        )
-                        .fill(if dark {
-                            Color32::from_rgb(23, 37, 84)
-                        } else {
-                            Color32::from_rgb(239, 246, 255)
-                        })
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(2, 132, 199)))
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .min_size(Vec2::new(ui.available_width(), 36.0));
-                        if ui.add(btn).clicked() {
-                            ble_target = Some(bp.clone());
-                        }
-                        ui.add_space(4.0);
-                    }
-                    if let Some(peer) = ble_target {
+                    } else if let Some(peer) = ble_target {
                         self.navigate_to(ActiveView::Browse);
                         self.connect_via_ble(peer);
                     }
@@ -4555,6 +4678,8 @@ impl eframe::App for XShareApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.share_running {
+            self.share_ble_gen.fetch_add(1, Ordering::AcqRel);
+            stop_ble_host_advertising();
             android_server::stop_server();
         }
     }

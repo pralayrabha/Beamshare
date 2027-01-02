@@ -69,6 +69,7 @@ fn compute_speed_eta(bytes: u64, total: u64, started: Instant) -> (f64, Option<u
 struct CountingStream {
     inner: ReaderStream<tokio::fs::File>,
     sent: u64,
+    bytes_since_check: u64,
     total: u64,
     file_name: String,
     file_index: usize,
@@ -81,6 +82,8 @@ struct CountingStream {
     my_gen: u64,
     hasher: Arc<Mutex<Sha256>>,
 }
+
+const PROGRESS_CHECK_BYTES: u64 = 512 * 1024;
 
 impl futures_util::Stream for CountingStream {
     type Item = <ReaderStream<tokio::fs::File> as futures_util::Stream>::Item;
@@ -97,27 +100,32 @@ impl futures_util::Stream for CountingStream {
             if let Ok(mut h) = self.hasher.lock() {
                 h.update(chunk);
             }
-            self.sent = self.sent.saturating_add(chunk.len() as u64);
-            if self.last_update.elapsed().as_millis() >= 80 || self.sent >= self.total {
-                let (speed_bps, eta_secs) = compute_speed_eta(self.sent, self.total, self.started);
-                self.last_update = Instant::now();
-                update_progress(
-                    &self.progress,
-                    &self.gen_slot,
-                    self.my_gen,
-                    TransferProgress {
-                        is_upload: true,
-                        is_move: false,
-                        dest_label: String::new(),
-                        file_name: self.file_name.clone(),
-                        file_index: self.file_index,
-                        total_files: self.total_files,
-                        bytes: self.sent,
-                        total_bytes: self.total,
-                        speed_bps,
-                        eta_secs,
-                    },
-                );
+            let n = chunk.len() as u64;
+            self.sent = self.sent.saturating_add(n);
+            self.bytes_since_check = self.bytes_since_check.saturating_add(n);
+            if self.bytes_since_check >= PROGRESS_CHECK_BYTES || self.sent >= self.total {
+                self.bytes_since_check = 0;
+                if self.last_update.elapsed().as_millis() >= 80 || self.sent >= self.total {
+                    let (speed_bps, eta_secs) = compute_speed_eta(self.sent, self.total, self.started);
+                    self.last_update = Instant::now();
+                    update_progress(
+                        &self.progress,
+                        &self.gen_slot,
+                        self.my_gen,
+                        TransferProgress {
+                            is_upload: true,
+                            is_move: false,
+                            dest_label: String::new(),
+                            file_name: self.file_name.clone(),
+                            file_index: self.file_index,
+                            total_files: self.total_files,
+                            bytes: self.sent,
+                            total_bytes: self.total,
+                            speed_bps,
+                            eta_secs,
+                        },
+                    );
+                }
             }
         }
         res
@@ -503,6 +511,7 @@ impl ApiClient {
         let started = Instant::now();
         let mut last_update = Instant::now();
         let mut received = 0u64;
+        let mut bytes_since_check = 0u64;
 
         update_progress(
             &progress,
@@ -542,27 +551,32 @@ impl ApiClient {
                 let _ = tokio::fs::remove_file(&dest).await;
                 return Err(format!("Disk write error: {e}"));
             }
-            received = received.saturating_add(chunk.len() as u64);
-            if last_update.elapsed().as_millis() >= 80 || received >= total {
-                let (speed_bps, eta_secs) = compute_speed_eta(received, total, started);
-                last_update = Instant::now();
-                update_progress(
-                    &progress,
-                    &gen_slot,
-                    my_gen,
-                    TransferProgress {
-                        is_upload: false,
-                        is_move,
-                        dest_label: dest_label.to_string(),
-                        file_name: safe_name.clone(),
-                        file_index,
-                        total_files,
-                        bytes: received,
-                        total_bytes: total,
-                        speed_bps,
-                        eta_secs,
-                    },
-                );
+            let n = chunk.len() as u64;
+            received = received.saturating_add(n);
+            bytes_since_check = bytes_since_check.saturating_add(n);
+            if bytes_since_check >= PROGRESS_CHECK_BYTES || received >= total {
+                bytes_since_check = 0;
+                if last_update.elapsed().as_millis() >= 80 || received >= total {
+                    let (speed_bps, eta_secs) = compute_speed_eta(received, total, started);
+                    last_update = Instant::now();
+                    update_progress(
+                        &progress,
+                        &gen_slot,
+                        my_gen,
+                        TransferProgress {
+                            is_upload: false,
+                            is_move,
+                            dest_label: dest_label.to_string(),
+                            file_name: safe_name.clone(),
+                            file_index,
+                            total_files,
+                            bytes: received,
+                            total_bytes: total,
+                            speed_bps,
+                            eta_secs,
+                        },
+                    );
+                }
             }
         }
         if let Err(e) = writer.flush().await {
@@ -640,6 +654,7 @@ impl ApiClient {
         let stream = CountingStream {
             inner: ReaderStream::with_capacity(file, IO_BUF_SIZE),
             sent: 0,
+            bytes_since_check: 0,
             total,
             file_name: filename.clone(),
             file_index,

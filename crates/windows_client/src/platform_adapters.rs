@@ -132,6 +132,28 @@ pub fn ble_exchange_encrypted_credentials(ble_address: &str, init_json: &str) ->
     }
 }
 
+/// Starts advertising this Windows PC over BLE GATT (`XSHARE_SERVICE_GUID`, zero passwords in broadcasts)
+/// so nearby Android `Stream Device` radars discover it before Wi-Fi is connected.
+pub fn start_ble_host_advertising(host_ip: String, port: u16) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::start_ble_host(host_ip, port)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (host_ip, port);
+        Ok(())
+    }
+}
+
+/// Stops Windows BLE GATT host advertising when Share Device stops.
+pub fn stop_ble_host_advertising() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::stop_ble_host();
+    }
+}
+
 /// Minimal standard Base64 encoder used to safely pass JSON payloads to WinRT without shell escaping issues.
 pub fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -521,7 +543,293 @@ mod windows_impl {
             .collect()
     }
 
+    const BLE_PAGE_SIZE: usize = 180;
+
+    fn build_ble_page(full: &[u8], page_idx: usize) -> Vec<u8> {
+        if full.is_empty() {
+            return Vec::new();
+        }
+        let total = ((full.len() + BLE_PAGE_SIZE - 1) / BLE_PAGE_SIZE).max(1);
+        let idx = page_idx.min(total - 1);
+        let start = idx * BLE_PAGE_SIZE;
+        let end = (start + BLE_PAGE_SIZE).min(full.len());
+        let mut out = format!("{idx}/{total}|").into_bytes();
+        out.extend_from_slice(&full[start..end]);
+        out
+    }
+
+    fn ble_host_slot() -> &'static std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> {
+        static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>> =
+            std::sync::OnceLock::new();
+        SLOT.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    pub fn stop_ble_host() {
+        if let Ok(mut g) = ble_host_slot().lock() {
+            if let Some(tx) = g.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub fn start_ble_host(host_ip: String, port: u16) -> Result<(), String> {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use windows::Devices::Bluetooth::GenericAttributeProfile::{
+            GattCharacteristicProperties, GattLocalCharacteristicParameters,
+            GattProtectionLevel, GattReadRequestedEventArgs, GattServiceProvider,
+            GattServiceProviderAdvertisingParameters, GattWriteRequestedEventArgs,
+        };
+        use windows::Devices::Bluetooth::BluetoothError;
+        use windows::Foundation::TypedEventHandler;
+        use windows::Storage::Streams::{DataReader, DataWriter};
+
+        stop_ble_host();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+        std::thread::Builder::new()
+            .name("xshare-win-ble-host".into())
+            .spawn(move || {
+                init_winrt_mta();
+                let setup = (|| -> Result<(
+                    GattServiceProvider,
+                    windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalService,
+                    windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalCharacteristic,
+                    windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalCharacteristic,
+                ), String> {
+                    let prov_res = GattServiceProvider::CreateAsync(XSHARE_SERVICE_GUID)
+                        .map_err(|e| format!("BLE GATT provider create failed: {e}"))?
+                        .get()
+                        .map_err(|e| format!("BLE GATT provider failed: {e}"))?;
+                    if prov_res.Error().map_err(|e| e.to_string())? != BluetoothError::Success {
+                        return Err(format!(
+                            "Windows BLE advertising unavailable ({:?}).",
+                            prov_res.Error().ok()
+                        ));
+                    }
+                    let provider = prov_res.ServiceProvider().map_err(|e| e.to_string())?;
+                    let svc = provider.Service().map_err(|e| e.to_string())?;
+
+                    let ack_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+                    let page_idx: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+                    let hs_params = GattLocalCharacteristicParameters::new().map_err(|e| e.to_string())?;
+                    let _ = hs_params.SetCharacteristicProperties(GattCharacteristicProperties::Write);
+                    let _ = hs_params.SetWriteProtectionLevel(GattProtectionLevel::Plain);
+                    let hs_char = svc
+                        .CreateCharacteristicAsync(XSHARE_CHAR_HANDSHAKE_GUID, &hs_params)
+                        .map_err(|e| e.to_string())?
+                        .get()
+                        .map_err(|e| e.to_string())?
+                        .Characteristic()
+                        .map_err(|e| e.to_string())?;
+
+                    let cred_params = GattLocalCharacteristicParameters::new().map_err(|e| e.to_string())?;
+                    let _ = cred_params.SetCharacteristicProperties(GattCharacteristicProperties::Read);
+                    let _ = cred_params.SetReadProtectionLevel(GattProtectionLevel::Plain);
+                    let cred_char = svc
+                        .CreateCharacteristicAsync(XSHARE_CHAR_CREDENTIAL_GUID, &cred_params)
+                        .map_err(|e| e.to_string())?
+                        .get()
+                        .map_err(|e| e.to_string())?
+                        .Characteristic()
+                        .map_err(|e| e.to_string())?;
+
+                    let ack_w = Arc::clone(&ack_buf);
+                    let page_w = Arc::clone(&page_idx);
+                    let ip_for_w = host_ip.clone();
+                    let hs_handler = TypedEventHandler::<
+                        windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalCharacteristic,
+                        GattWriteRequestedEventArgs,
+                    >::new(move |_sender, args| {
+                        let Some(args) = args else { return Ok(()); };
+                        let deferral = args.GetDeferral().ok();
+                        if let Ok(op) = args.GetRequestAsync() {
+                            if let Ok(req) = op.get() {
+                                if let Ok(buf) = req.Value() {
+                                    if let Ok(reader) = DataReader::FromBuffer(&buf) {
+                                        let len = reader.UnconsumedBufferLength().unwrap_or(0) as usize;
+                                        let mut bytes = vec![0u8; len];
+                                        if reader.ReadBytes(&mut bytes).is_ok() {
+                                            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+                                            if let Some(rest) = text.strip_prefix("P:") {
+                                                if let Ok(mut p) = page_w.lock() {
+                                                    *p = rest.parse::<usize>().unwrap_or(0);
+                                                }
+                                            } else if let Ok(init) = serde_json::from_str::<shared::HandshakeInit>(&text) {
+                                                if let Ok(kx) = android_server::security::EphemeralKeyExchange::generate() {
+                                                    let server_pub = kx.public_hex.clone();
+                                                    if let Ok((aead_key, pairing_token)) =
+                                                        kx.derive_keys(&init.client_pub_x25519_hex, &init.session_id)
+                                                    {
+                                                        let now = std::time::SystemTime::now()
+                                                            .duration_since(std::time::UNIX_EPOCH)
+                                                            .map(|d| d.as_secs())
+                                                            .unwrap_or(0);
+                                                        let expires_unix = now.saturating_add(
+                                                            android_server::security::DEFAULT_SESSION_TTL_SECS,
+                                                        );
+                                                        let tls_fp = android_server::current_tls_fingerprint();
+                                                        let creds = shared::WifiCredentialsPayload {
+                                                            session_id: init.session_id.clone(),
+                                                            pairing_token: pairing_token.to_string(),
+                                                            stream_token: String::new(),
+                                                            ssid: String::new(),
+                                                            password: String::new(),
+                                                            host_ip: ip_for_w.clone(),
+                                                            port,
+                                                            tls_fp: tls_fp.clone(),
+                                                            expires_unix,
+                                                            network_choice: shared::NetworkChoice::ExistingWifi,
+                                                        };
+                                                        if let Ok(encrypted_session) =
+                                                            android_server::security::seal_credentials(
+                                                                &aead_key,
+                                                                &init.session_id,
+                                                                &creds,
+                                                            )
+                                                        {
+                                                            let ack = shared::HandshakeAck {
+                                                                session_id: init.session_id,
+                                                                server_name: android_server::detect_device_name(),
+                                                                platform: "windows".to_string(),
+                                                                server_pub_x25519_hex: server_pub,
+                                                                tls_fp: tls_fp.clone(),
+                                                                protocol: shared::PROTOCOL_VERSION,
+                                                                expires_unix,
+                                                                capabilities:
+                                                                    android_server::security::current_capabilities(
+                                                                        !tls_fp.is_empty(),
+                                                                    ),
+                                                                encrypted_session,
+                                                            };
+                                                            if let Ok(json) = serde_json::to_vec(&ack) {
+                                                                if let Ok(mut b) = ack_w.lock() {
+                                                                    *b = json;
+                                                                }
+                                                                if let Ok(mut p) = page_w.lock() {
+                                                                    *p = 0;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = req.Respond();
+                            }
+                        }
+                        if let Some(d) = deferral {
+                            let _ = d.Complete();
+                        }
+                        Ok(())
+                    });
+                    let _ = hs_char.WriteRequested(&hs_handler);
+
+                    let ack_r = Arc::clone(&ack_buf);
+                    let page_r = Arc::clone(&page_idx);
+                    let cred_handler = TypedEventHandler::<
+                        windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalCharacteristic,
+                        GattReadRequestedEventArgs,
+                    >::new(move |_sender, args| {
+                        let Some(args) = args else { return Ok(()); };
+                        let deferral = args.GetDeferral().ok();
+                        if let Ok(op) = args.GetRequestAsync() {
+                            if let Ok(req) = op.get() {
+                                let offset = req.Offset().unwrap_or(0) as usize;
+                                let page_bytes = {
+                                    let full = ack_r.lock().map(|g| g.clone()).unwrap_or_default();
+                                    let idx = page_r.lock().map(|g| *g).unwrap_or(0);
+                                    build_ble_page(&full, idx)
+                                };
+                                let slice = if offset >= page_bytes.len() {
+                                    &[][..]
+                                } else {
+                                    &page_bytes[offset..]
+                                };
+                                if let Ok(writer) = DataWriter::new() {
+                                    let _ = writer.WriteBytes(slice);
+                                    if let Ok(buf) = writer.DetachBuffer() {
+                                        let _ = req.RespondWithValue(&buf);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(d) = deferral {
+                            let _ = d.Complete();
+                        }
+                        Ok(())
+                    });
+                    let _ = cred_char.ReadRequested(&cred_handler);
+
+                    let adv_params =
+                        GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
+                    let _ = adv_params.SetIsConnectable(true);
+                    let _ = adv_params.SetIsDiscoverable(true);
+                    provider
+                        .StartAdvertisingWithParameters(&adv_params)
+                        .map_err(|e| format!("Windows BLE advertise start failed: {e}"))?;
+                    Ok((provider, svc, hs_char, cred_char))
+                })();
+
+                match setup {
+                    Ok((provider, _svc, _hs_char, _cred_char)) => {
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                        let _ = provider.StopAdvertising();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed starting Windows BLE host thread: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(6)) {
+            Ok(Ok(())) => {
+                if let Ok(mut g) = ble_host_slot().lock() {
+                    *g = Some(stop_tx);
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                let _ = stop_tx.send(());
+                Err("Windows BLE host startup timed out.".into())
+            }
+        }
+    }
+
     pub fn ble_exchange_credentials(ble_address: &str, init_json: &str) -> Result<String, String> {
+        let addr_clean: String = ble_address.trim().chars().filter(|c| c.is_ascii_digit()).collect();
+        let addr: u64 = addr_clean
+            .parse()
+            .map_err(|_| "Invalid BLE device address.".to_string())?;
+        let init_owned = init_json.to_string();
+
+        // Hard 25s timeout prevents WinRT .get() from ever leaving Windows stuck on "Connecting…".
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::Builder::new()
+            .name("xshare-ble-gatt-io".into())
+            .spawn(move || {
+                let res = ble_exchange_credentials_inner(addr, &init_owned);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("Failed spawning BLE handshake worker: {e}"))?;
+
+        match rx.recv_timeout(std::time::Duration::from_secs(25)) {
+            Ok(res) => res,
+            Err(_) => Err(
+                "BLE handshake timed out (25s). Keep both devices close with Bluetooth & Location ON and try again."
+                    .into(),
+            ),
+        }
+    }
+
+    fn ble_exchange_credentials_inner(addr: u64, init_json: &str) -> Result<String, String> {
         use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
         use windows::Devices::Bluetooth::GenericAttributeProfile::{
             GattCommunicationStatus, GattWriteOption,
@@ -529,11 +837,6 @@ mod windows_impl {
         use windows::Storage::Streams::{DataReader, DataWriter};
 
         init_winrt_mta();
-        let addr_clean: String = ble_address.trim().chars().filter(|c| c.is_ascii_digit()).collect();
-        let addr: u64 = addr_clean
-            .parse()
-            .map_err(|_| "Invalid BLE device address.".to_string())?;
-
         let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
             .map_err(|e| format!("BLE device lookup failed: {e}"))?
             .get()
@@ -575,19 +878,22 @@ mod windows_impl {
                 }
                 let hs_char = hs_chars.GetAt(0).map_err(|e| e.to_string())?;
 
-                let writer = DataWriter::new().map_err(|e| e.to_string())?;
-                writer
-                    .WriteBytes(init_json.as_bytes())
-                    .map_err(|e| e.to_string())?;
-                let buf = writer.DetachBuffer().map_err(|e| e.to_string())?;
-                let w_status = hs_char
-                    .WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithResponse)
-                    .map_err(|e| format!("BLE handshake write start failed: {e}"))?
-                    .get()
-                    .map_err(|e| format!("BLE handshake write failed: {e}"))?;
-                if w_status != GattCommunicationStatus::Success {
-                    return Err(format!("BLE handshake write rejected (status {:?}).", w_status));
-                }
+                let write_bytes = |data: &[u8]| -> Result<(), String> {
+                    let writer = DataWriter::new().map_err(|e| e.to_string())?;
+                    writer.WriteBytes(data).map_err(|e| e.to_string())?;
+                    let buf = writer.DetachBuffer().map_err(|e| e.to_string())?;
+                    let w_status = hs_char
+                        .WriteValueWithOptionAsync(&buf, GattWriteOption::WriteWithResponse)
+                        .map_err(|e| format!("BLE write start failed: {e}"))?
+                        .get()
+                        .map_err(|e| format!("BLE write failed: {e}"))?;
+                    if w_status != GattCommunicationStatus::Success {
+                        return Err(format!("BLE write rejected (status {:?}).", w_status));
+                    }
+                    Ok(())
+                };
+
+                write_bytes(init_json.as_bytes())?;
 
                 let cred_res = svc
                     .GetCharacteristicsForUuidWithCacheModeAsync(
@@ -603,29 +909,48 @@ mod windows_impl {
                 }
                 let cred_char = cred_chars.GetAt(0).map_err(|e| e.to_string())?;
 
-                let r_res = cred_char
-                    .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
-                    .map_err(|e| format!("BLE credential read start failed: {e}"))?
-                    .get()
-                    .map_err(|e| format!("BLE credential read failed: {e}"))?;
-                if r_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
-                    return Err(format!(
-                        "BLE credential read rejected (status {:?}).",
-                        r_res.Status().ok()
-                    ));
-                }
-                let r_buf = r_res.Value().map_err(|e| e.to_string())?;
-                let reader = DataReader::FromBuffer(&r_buf).map_err(|e| e.to_string())?;
-                let len = reader.UnconsumedBufferLength().map_err(|e| e.to_string())? as usize;
-                let mut out_bytes = vec![0u8; len];
-                reader
-                    .ReadBytes(&mut out_bytes)
-                    .map_err(|e| e.to_string())?;
-                let ack = String::from_utf8_lossy(&out_bytes).trim().to_string();
-                if ack.is_empty() {
+                let read_chunk = || -> Result<String, String> {
+                    let r_res = cred_char
+                        .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+                        .map_err(|e| format!("BLE credential read start failed: {e}"))?
+                        .get()
+                        .map_err(|e| format!("BLE credential read failed: {e}"))?;
+                    if r_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
+                        return Err(format!(
+                            "BLE credential read rejected (status {:?}).",
+                            r_res.Status().ok()
+                        ));
+                    }
+                    let r_buf = r_res.Value().map_err(|e| e.to_string())?;
+                    let reader = DataReader::FromBuffer(&r_buf).map_err(|e| e.to_string())?;
+                    let len = reader.UnconsumedBufferLength().map_err(|e| e.to_string())? as usize;
+                    let mut out_bytes = vec![0u8; len];
+                    reader.ReadBytes(&mut out_bytes).map_err(|e| e.to_string())?;
+                    Ok(String::from_utf8_lossy(&out_bytes).to_string())
+                };
+
+                let first = read_chunk()?;
+                if first.trim().is_empty() {
                     return Err("Peer returned empty BLE credential response.".into());
                 }
-                Ok(ack)
+                if let Some((hdr, body)) = first.split_once('|') {
+                    if let Some((idx_s, total_s)) = hdr.split_once('/') {
+                        if let (Ok(_idx0), Ok(total)) = (idx_s.parse::<usize>(), total_s.parse::<usize>()) {
+                            let mut assembled = String::from(body);
+                            for next_idx in 1..total.min(64) {
+                                write_bytes(format!("P:{next_idx}").as_bytes())?;
+                                let chunk = read_chunk()?;
+                                if let Some((_, chunk_body)) = chunk.split_once('|') {
+                                    assembled.push_str(chunk_body);
+                                } else {
+                                    assembled.push_str(&chunk);
+                                }
+                            }
+                            return Ok(assembled.trim().to_string());
+                        }
+                    }
+                }
+                Ok(first.trim().to_string())
             })();
 
             let _ = svc.Close();

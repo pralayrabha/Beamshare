@@ -118,6 +118,24 @@ object BleTransport {
         credentialProvider = provider
     }
 
+    private const val BLE_PAGE_SIZE = 180
+    @Volatile
+    private var ackPageIndex: Int = 0
+
+    private fun buildCurrentAckPage(): ByteArray {
+        val full = lastAckBytes
+        if (full.isEmpty()) return ByteArray(0)
+        val totalPages = ((full.size + BLE_PAGE_SIZE - 1) / BLE_PAGE_SIZE).coerceAtLeast(1)
+        val idx = ackPageIndex.coerceIn(0, totalPages - 1)
+        val start = idx * BLE_PAGE_SIZE
+        val end = (start + BLE_PAGE_SIZE).coerceAtMost(full.size)
+        val header = "$idx/$totalPages|".toByteArray(Charsets.UTF_8)
+        val out = ByteArray(header.size + (end - start))
+        System.arraycopy(header, 0, out, 0, header.size)
+        System.arraycopy(full, start, out, header.size, end - start)
+        return out
+    }
+
     @SuppressLint("MissingPermission")
     private fun processHandshakePayload(
         device: BluetoothDevice?,
@@ -125,10 +143,22 @@ object BleTransport {
         payload: ByteArray,
         responseNeeded: Boolean
     ) {
+        val text = String(payload, Charsets.UTF_8).trim()
+        // Fast path: client asking for the next <=180-byte page of the sealed HandshakeAck.
+        if (text.startsWith("P:")) {
+            val idx = text.removePrefix("P:").toIntOrNull() ?: 0
+            ackPageIndex = idx.coerceAtLeast(0)
+            if (responseNeeded) {
+                try {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
         // Dispatch off the Bluetooth Binder thread because starting Wi-Fi Direct on demand
         // can take several seconds; blocking the Binder thread stalls other GATT callbacks.
         bleExecutor.execute {
-            val initJson = String(payload, Charsets.UTF_8)
             val creds = try {
                 credentialProvider?.invoke()
             } catch (_: Throwable) {
@@ -137,7 +167,7 @@ object BleTransport {
             val ackJson = if (creds != null) {
                 try {
                     RustServerBridge.acceptHandshakeAndSealWifiJson(
-                        initJson,
+                        text,
                         creds.ssid,
                         creds.password,
                         creds.hostIp,
@@ -151,6 +181,7 @@ object BleTransport {
                 ""
             }
             lastAckBytes = ackJson.toByteArray(Charsets.UTF_8)
+            ackPageIndex = 0
             if (responseNeeded) {
                 try {
                     val status = if (ackJson.isNotBlank()) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE
@@ -302,8 +333,8 @@ object BleTransport {
                     characteristic: BluetoothGattCharacteristic?
                 ) {
                     if (characteristic?.uuid == CHAR_CREDENTIAL_UUID) {
-                        val data = lastAckBytes
-                        val slice = if (offset >= data.size) ByteArray(0) else data.copyOfRange(offset, data.size)
+                        val page = buildCurrentAckPage()
+                        val slice = if (offset >= page.size) ByteArray(0) else page.copyOfRange(offset, page.size)
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
                     } else {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
@@ -357,6 +388,7 @@ object BleTransport {
     fun stopHostAdvertising() {
         credentialProvider = null
         lastAckBytes = ByteArray(0)
+        ackPageIndex = 0
         preparedWrites.clear()
         _advertisingActive.value = false
         try {
@@ -461,19 +493,20 @@ object BleTransport {
             onError("Could not create ephemeral X25519 handshake.")
             return
         }
+        val assembledAck = StringBuilder()
+        var pendingPageWrite = false
         val gattCallback = object : BluetoothGattCallback() {
-            private fun handleCredentialRead(gatt: BluetoothGatt, rawBytes: ByteArray, status: Int) {
-                val raw = String(rawBytes, Charsets.UTF_8)
+            private fun finishWithAck(gatt: BluetoothGatt, fullAck: String) {
                 try {
                     gatt.close()
                 } catch (_: Throwable) {
                 }
-                if (status != BluetoothGatt.GATT_SUCCESS || raw.isBlank()) {
+                if (fullAck.isBlank()) {
                     onError("Could not read encrypted session credentials over BLE.")
                     return
                 }
                 val decrypted = try {
-                    RustServerBridge.openHandshakeAckAndCredentialsJson(raw)
+                    RustServerBridge.openHandshakeAckAndCredentialsJson(fullAck)
                 } catch (_: Throwable) {
                     ""
                 }
@@ -486,6 +519,54 @@ object BleTransport {
                 } catch (e: Throwable) {
                     onError("Invalid credentials payload: ${e.message}")
                 }
+            }
+
+            private fun handleCredentialRead(gatt: BluetoothGatt, rawBytes: ByteArray, status: Int) {
+                val raw = String(rawBytes, Charsets.UTF_8)
+                if (status != BluetoothGatt.GATT_SUCCESS || raw.isBlank()) {
+                    try {
+                        gatt.close()
+                    } catch (_: Throwable) {
+                    }
+                    onError("Could not read encrypted session credentials over BLE.")
+                    return
+                }
+                val pipe = raw.indexOf('|')
+                val slash = if (pipe > 0) raw.indexOf('/') else -1
+                if (pipe > 0 && slash in 1 until pipe) {
+                    val idx = raw.substring(0, slash).toIntOrNull()
+                    val total = raw.substring(slash + 1, pipe).toIntOrNull()
+                    val body = raw.substring(pipe + 1)
+                    if (idx != null && total != null && total in 1..64) {
+                        if (idx == 0) assembledAck.clear()
+                        assembledAck.append(body)
+                        if (idx + 1 < total) {
+                            val hs = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_HANDSHAKE_UUID)
+                            if (hs == null) {
+                                try {
+                                    gatt.close()
+                                } catch (_: Throwable) {
+                                }
+                                onError("BLE handshake characteristic lost during transfer.")
+                                return
+                            }
+                            pendingPageWrite = true
+                            val nextCmd = "P:${idx + 1}".toByteArray(Charsets.UTF_8)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                gatt.writeCharacteristic(hs, nextCmd, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                hs.value = nextCmd
+                                @Suppress("DEPRECATION")
+                                gatt.writeCharacteristic(hs)
+                            }
+                            return
+                        }
+                        finishWithAck(gatt, assembledAck.toString().trim())
+                        return
+                    }
+                }
+                finishWithAck(gatt, raw.trim())
             }
 
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -511,6 +592,7 @@ object BleTransport {
                     onError("Peer does not expose X-Share BLE handshake service.")
                     return
                 }
+                pendingPageWrite = false
                 val bytes = initJson.toByteArray(Charsets.UTF_8)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     gatt.writeCharacteristic(hs, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
@@ -530,7 +612,7 @@ object BleTransport {
                 val cred = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_CREDENTIAL_UUID)
                 if (status != BluetoothGatt.GATT_SUCCESS || cred == null) {
                     gatt.close()
-                    onError("Peer rejected BLE handshake.")
+                    onError(if (pendingPageWrite) "BLE page request failed." else "Peer rejected BLE handshake.")
                     return
                 }
                 gatt.readCharacteristic(cred)
