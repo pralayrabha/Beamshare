@@ -36,8 +36,10 @@ use crate::security::{
 };
 
 const FAST_COPY_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB local copy buffer
-const STREAM_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB pipelined read-ahead chunk
-const STREAM_POOL_SLOTS: usize = 8; // 8 MiB bounded ring per active download/stream
+const STREAM_FULL_CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB chunk halves Android FUSE read overhead
+const STREAM_FULL_POOL_SLOTS: usize = 4; // 8 MiB bounded ring per full download/stream
+const STREAM_RANGE_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunk for parallel Range downloads
+const STREAM_RANGE_POOL_SLOTS: usize = 4; // 4 MiB bounded ring per Range worker (16 MiB for 4 workers)
 const UPLOAD_WRITE_BUF_SIZE: usize = 8 * 1024 * 1024; // 8 MiB buffered flash write
 const CLIENT_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 const MAX_SERVER_HISTORY: usize = 500;
@@ -724,14 +726,20 @@ async fn download_file(
         }
     }
 
-    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_POOL_SLOTS);
-    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(STREAM_POOL_SLOTS);
-    for _ in 0..STREAM_POOL_SLOTS {
-        let _ = free_tx.send(vec![0u8; STREAM_CHUNK_SIZE]);
+    let (chunk_size, pool_slots) = if is_partial {
+        (STREAM_RANGE_CHUNK_SIZE, STREAM_RANGE_POOL_SLOTS)
+    } else {
+        (STREAM_FULL_CHUNK_SIZE, STREAM_FULL_POOL_SLOTS)
+    };
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(pool_slots);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(pool_slots);
+    for _ in 0..pool_slots {
+        let _ = free_tx.send(vec![0u8; chunk_size]);
     }
 
     tokio::task::spawn_blocking(move || {
         let mut remaining = len;
+        let mut first_chunk = true;
         while remaining > 0 {
             if chunk_tx.is_closed() {
                 return;
@@ -747,26 +755,38 @@ async fn download_file(
                 }
             };
             let to_read = (buf.len() as u64).min(remaining) as usize;
-            let n = match file.read(&mut buf[..to_read]) {
-                Ok(0) => {
+            let mut filled = 0usize;
+            while filled < to_read {
+                if chunk_tx.is_closed() {
                     let _ = free_tx.try_send(buf);
                     return;
                 }
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    let _ = free_tx.try_send(buf);
-                    continue;
+                match file.read(&mut buf[filled..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        filled += n;
+                        // Ship the first chunk promptly for low time-to-first-byte on video streams.
+                        if first_chunk {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = free_tx.try_send(buf);
+                        let _ = chunk_tx.blocking_send(Err(e));
+                        return;
+                    }
                 }
-                Err(e) => {
-                    let _ = free_tx.try_send(buf);
-                    let _ = chunk_tx.blocking_send(Err(e));
-                    return;
-                }
-            };
-            remaining -= n as u64;
+            }
+            first_chunk = false;
+            if filled == 0 {
+                let _ = free_tx.try_send(buf);
+                return;
+            }
+            remaining -= filled as u64;
             let owner = RecycledChunk {
                 buf: Some(buf),
-                len: n,
+                len: filled,
                 pool: free_tx.clone(),
             };
             if chunk_tx.blocking_send(Ok(Bytes::from_owner(owner))).is_err() {

@@ -21,8 +21,10 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -34,6 +36,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -99,7 +102,8 @@ data class DownloadTarget(
     val displayLabel: String,
     val fullPathLabel: String,
     val onAbort: () -> Unit,
-    val onFinalize: () -> Unit = {}
+    val onFinalize: () -> Unit = {},
+    val directFile: File? = null
 )
 
 object PhoneStreamClient {
@@ -543,7 +547,8 @@ object PhoneStreamClient {
                             outputStream = FileOutputStream(dest),
                             displayLabel = label,
                             fullPathLabel = dest.absolutePath,
-                            onAbort = { if (dest.exists()) dest.delete() }
+                            onAbort = { if (dest.exists()) dest.delete() },
+                            directFile = dest
                         )
                     }
                 }
@@ -571,7 +576,8 @@ object PhoneStreamClient {
                         outputStream = FileOutputStream(dest),
                         displayLabel = label,
                         fullPathLabel = dest.absolutePath,
-                        onAbort = { if (dest.exists()) dest.delete() }
+                        onAbort = { if (dest.exists()) dest.delete() },
+                        directFile = dest
                     )
                 }
             }
@@ -586,7 +592,8 @@ object PhoneStreamClient {
                     outputStream = FileOutputStream(dest),
                     displayLabel = "Downloads/X-Share",
                     fullPathLabel = dest.absolutePath,
-                    onAbort = { if (dest.exists()) dest.delete() }
+                    onAbort = { if (dest.exists()) dest.delete() },
+                    directFile = dest
                 )
             }
         } catch (_: Exception) {
@@ -670,6 +677,28 @@ object PhoneStreamClient {
         return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file_${UUID.randomUUID()}" else cleaned
     }
 
+    private fun parseContentRangeTotal(headerVal: String?): Long? {
+        if (headerVal.isNullOrBlank()) return null
+        val slash = headerVal.indexOf('/')
+        if (slash < 0) return null
+        val totalStr = headerVal.substring(slash + 1).trim()
+        if (totalStr == "*" || totalStr.isEmpty()) return null
+        return totalStr.toLongOrNull()
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(4 * 1024 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return bytesToHex(md.digest())
+    }
+
     fun downloadToTarget(
         host: String,
         port: Int,
@@ -682,65 +711,358 @@ object PhoneStreamClient {
         cancel: AtomicBoolean,
         onProgress: (TransferProgressState) -> Unit
     ): String {
-        val conn = openApiConnection(host, port, "/api/download?path=${encode(entry.path)}", "GET", pin, 6000, 30000).apply {
-            setRequestProperty("Accept-Encoding", "identity")
-        }
-        val md = MessageDigest.getInstance("SHA-256")
+        val parallelMinBytes = 8L * 1024L * 1024L
+        val parallelWorkers = 4
         val checkHash = isTlsActive(host, port)
-        try {
-            if (conn.responseCode !in 200..299) {
-                throw RuntimeException(readError(conn))
+        val directFile = target.directFile
+
+        val probeEnd: Long? = if (directFile != null && entry.size >= parallelMinBytes) {
+            val slice = (entry.size + parallelWorkers - 1L) / parallelWorkers
+            (slice - 1L).coerceAtMost(entry.size - 1L)
+        } else {
+            null
+        }
+
+        val conn0 = openApiConnection(host, port, "/api/download?path=${encode(entry.path)}", "GET", pin, 6000, 30000).apply {
+            setRequestProperty("Accept-Encoding", "identity")
+            if (probeEnd != null) {
+                setRequestProperty("Range", "bytes=0-$probeEnd")
             }
-            val total = conn.contentLengthLong.takeIf { it > 0L } ?: entry.size
-            val started = System.nanoTime()
-            var lastEmit = 0L
-            var received = 0L
-
-            onProgress(
-                TransferProgressState(
-                    isUpload = false,
-                    fileName = entry.name,
-                    fileIndex = fileIndex,
-                    totalFiles = totalFiles,
-                    bytes = 0L,
-                    totalBytes = total,
-                    speedBps = 0.0,
-                    etaSecs = null,
-                    isMove = isMove,
-                    destLabel = target.displayLabel
-                )
+        }
+        try {
+            val code = conn0.responseCode
+            if (code !in 200..299) {
+                throw RuntimeException(readError(conn0))
+            }
+            if (directFile != null && probeEnd != null && code == HttpURLConnection.HTTP_PARTIAL) {
+                val actualTotal = parseContentRangeTotal(conn0.getHeaderField("Content-Range")) ?: entry.size
+                if (actualTotal >= parallelMinBytes && probeEnd + 1L < actualTotal) {
+                    try { target.outputStream.close() } catch (_: Throwable) {}
+                    downloadParallelRanges(
+                        host = host,
+                        port = port,
+                        pin = pin,
+                        entry = entry,
+                        dest = directFile,
+                        conn0 = conn0,
+                        end0 = probeEnd,
+                        total = actualTotal,
+                        workers = parallelWorkers,
+                        destLabel = target.displayLabel,
+                        fileIndex = fileIndex,
+                        totalFiles = totalFiles,
+                        isMove = isMove,
+                        checkHash = checkHash,
+                        cancel = cancel,
+                        onProgress = onProgress
+                    )
+                    target.onFinalize()
+                    return target.fullPathLabel
+                }
+            }
+            return downloadSingleConnection(
+                host = host,
+                port = port,
+                pin = pin,
+                entry = entry,
+                target = target,
+                conn = conn0,
+                fileIndex = fileIndex,
+                totalFiles = totalFiles,
+                isMove = isMove,
+                checkHash = checkHash,
+                cancel = cancel,
+                onProgress = onProgress
             )
+        } catch (e: Throwable) {
+            try { target.outputStream.close() } catch (_: Throwable) {}
+            target.onAbort()
+            throw e
+        } finally {
+            try { conn0.disconnect() } catch (_: Throwable) {}
+        }
+    }
 
-            // Bounded 8x1 MiB recycled buffer ring so network reads never pause during flash/SAF writes or SHA-256.
-            val chunkSize = 1024 * 1024
-            val slots = 8
-            val freeQueue = ArrayBlockingQueue<ByteArray>(slots)
-            val filledQueue = ArrayBlockingQueue<Pair<ByteArray, Int>>(slots + 1)
-            repeat(slots) { freeQueue.offer(ByteArray(chunkSize)) }
-            val readerErr = AtomicReference<Throwable?>(null)
-            val stopReader = AtomicBoolean(false)
-            val eofBuf = ByteArray(0)
+    private fun downloadSingleConnection(
+        host: String,
+        port: Int,
+        pin: String,
+        entry: RemoteEntry,
+        target: DownloadTarget,
+        conn: HttpURLConnection,
+        fileIndex: Int,
+        totalFiles: Int,
+        isMove: Boolean,
+        checkHash: Boolean,
+        cancel: AtomicBoolean,
+        onProgress: (TransferProgressState) -> Unit
+    ): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val total = conn.contentLengthLong.takeIf { it > 0L } ?: entry.size
+        val started = System.nanoTime()
+        var lastEmit = 0L
+        var received = 0L
 
-            val readerThread = Thread({
-                try {
-                    BufferedInputStream(conn.inputStream, 2 * 1024 * 1024).use { input ->
+        onProgress(
+            TransferProgressState(
+                isUpload = false,
+                fileName = entry.name,
+                fileIndex = fileIndex,
+                totalFiles = totalFiles,
+                bytes = 0L,
+                totalBytes = total,
+                speedBps = 0.0,
+                etaSecs = null,
+                isMove = isMove,
+                destLabel = target.displayLabel
+            )
+        )
+
+        // Full 8x1 MiB recycled buffer ring so network reads run nonstop alongside flash/SAF writes and SHA-256.
+        val chunkSize = 1024 * 1024
+        val slots = 8
+        val freeQueue = ArrayBlockingQueue<ByteArray>(slots)
+        val filledQueue = ArrayBlockingQueue<Pair<ByteArray, Int>>(slots + 1)
+        repeat(slots) { freeQueue.offer(ByteArray(chunkSize)) }
+        val readerErr = AtomicReference<Throwable?>(null)
+        val stopReader = AtomicBoolean(false)
+        val eofBuf = ByteArray(0)
+
+        val readerThread = Thread({
+            var firstChunk = true
+            try {
+                BufferedInputStream(conn.inputStream, 2 * 1024 * 1024).use { input ->
+                    while (!stopReader.get() && !cancel.get()) {
+                        val buf = freeQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                        var filled = 0
+                        while (filled < buf.size && !stopReader.get() && !cancel.get()) {
+                            val n = input.read(buf, filled, buf.size - filled)
+                            if (n <= 0) break
+                            filled += n
+                            // Flush early only on the very first chunk for instant progress feedback;
+                            // fill the full 1 MiB slot thereafter to cut queue handoffs 4x.
+                            if (firstChunk && filled >= 64 * 1024) break
+                        }
+                        firstChunk = false
+                        if (filled <= 0) {
+                            freeQueue.offer(buf)
+                            break
+                        }
+                        var pushed = false
                         while (!stopReader.get() && !cancel.get()) {
+                            if (filledQueue.offer(buf to filled, 150, TimeUnit.MILLISECONDS)) {
+                                pushed = true
+                                break
+                            }
+                        }
+                        if (!pushed) {
+                            freeQueue.offer(buf)
+                            break
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!stopReader.get() && !cancel.get()) {
+                    readerErr.compareAndSet(null, t)
+                }
+            } finally {
+                while (!filledQueue.offer(eofBuf to -1, 150, TimeUnit.MILLISECONDS)) {
+                    if (stopReader.get()) break
+                }
+            }
+        }, "xshare-dl-reader").apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            BufferedOutputStream(target.outputStream, 4 * 1024 * 1024).use { out ->
+                while (true) {
+                    if (cancel.get()) {
+                        throw InterruptedException("Cancelled")
+                    }
+                    val item = filledQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                    val (buf, n) = item
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                    out.write(buf, 0, n)
+                    freeQueue.offer(buf)
+                    received += n
+                    val now = System.nanoTime()
+                    if (now - lastEmit >= 90_000_000L || (total > 0 && received >= total)) {
+                        lastEmit = now
+                        val secs = ((now - started) / 1_000_000_000.0).coerceAtLeast(0.05)
+                        val speed = received / secs
+                        val eta = if (total > received && speed > 1.0) ((total - received) / speed).toLong() else 0L
+                        onProgress(
+                            TransferProgressState(
+                                isUpload = false,
+                                fileName = entry.name,
+                                fileIndex = fileIndex,
+                                totalFiles = totalFiles,
+                                bytes = received,
+                                totalBytes = total,
+                                speedBps = speed,
+                                etaSecs = eta,
+                                isMove = isMove,
+                                destLabel = target.displayLabel
+                            )
+                        )
+                    }
+                }
+                readerErr.get()?.let { throw it }
+                out.flush()
+            }
+        } finally {
+            stopReader.set(true)
+            try { conn.disconnect() } catch (_: Throwable) {}
+            try { readerThread.join(1000) } catch (_: InterruptedException) {}
+        }
+
+        if (checkHash && !cancel.get()) {
+            val localSha = bytesToHex(md.digest())
+            val remoteSha = getFileSha256(host, port, pin, entry.path)
+            if (remoteSha.isNotBlank() && !ctEqHex(localSha, remoteSha)) {
+                throw RuntimeException("SHA-256 integrity mismatch for '${entry.name}' — file removed.")
+            }
+        }
+        target.onFinalize()
+        return target.fullPathLabel
+    }
+
+    private data class WriteBlock(val offset: Long, val buf: ByteArray, val len: Int)
+
+    private fun downloadParallelRanges(
+        host: String,
+        port: Int,
+        pin: String,
+        entry: RemoteEntry,
+        dest: File,
+        conn0: HttpURLConnection,
+        end0: Long,
+        total: Long,
+        workers: Int,
+        destLabel: String,
+        fileIndex: Int,
+        totalFiles: Int,
+        isMove: Boolean,
+        checkHash: Boolean,
+        cancel: AtomicBoolean,
+        onProgress: (TransferProgressState) -> Unit
+    ) {
+        val chunkSize = 1024 * 1024
+        val poolSlots = 16
+        val freeQueue = ArrayBlockingQueue<ByteArray>(poolSlots)
+        val writeQueue = ArrayBlockingQueue<WriteBlock>(poolSlots + 2)
+        repeat(poolSlots) { freeQueue.offer(ByteArray(chunkSize)) }
+
+        RandomAccessFile(dest, "rw").use { it.setLength(total) }
+
+        val stopAll = AtomicBoolean(false)
+        val firstErr = AtomicReference<Throwable?>(null)
+        val received = AtomicLong(0L)
+        val lastEmitNs = AtomicLong(0L)
+        val started = System.nanoTime()
+
+        onProgress(
+            TransferProgressState(
+                isUpload = false,
+                fileName = entry.name,
+                fileIndex = fileIndex,
+                totalFiles = totalFiles,
+                bytes = 0L,
+                totalBytes = total,
+                speedBps = 0.0,
+                etaSecs = null,
+                isMove = isMove,
+                destLabel = destLabel
+            )
+        )
+
+        val writerThread = Thread({
+            try {
+                RandomAccessFile(dest, "rw").use { raf ->
+                    var curPos = -1L
+                    while (true) {
+                        if (cancel.get() || stopAll.get()) {
+                            break
+                        }
+                        val blk = writeQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                        if (blk.len < 0) break
+                        if (curPos != blk.offset) {
+                            raf.seek(blk.offset)
+                        }
+                        raf.write(blk.buf, 0, blk.len)
+                        curPos = blk.offset + blk.len
+                        freeQueue.offer(blk.buf)
+                    }
+                }
+            } catch (t: Throwable) {
+                firstErr.compareAndSet(null, t)
+                stopAll.set(true)
+            }
+        }, "xshare-dl-writer").apply {
+            isDaemon = true
+            start()
+        }
+
+        val ranges = ArrayList<Pair<Long, Long>>(workers)
+        ranges.add(0L to end0)
+        val remStart = end0 + 1L
+        val remBytes = total - remStart
+        val extra = (workers - 1).coerceAtLeast(1).toLong()
+        val slice = (remBytes + extra - 1L) / extra
+        var cursor = remStart
+        while (cursor < total) {
+            val end = (cursor + slice - 1L).coerceAtMost(total - 1L)
+            ranges.add(cursor to end)
+            cursor = end + 1L
+        }
+
+        val activeConns = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+        activeConns.add(conn0)
+
+        val workerThreads = ranges.mapIndexed { idx, (start, end) ->
+            Thread({
+                var conn: HttpURLConnection? = if (idx == 0) conn0 else null
+                try {
+                    val activeConn: HttpURLConnection = if (conn != null) {
+                        conn
+                    } else {
+                        if (cancel.get() || stopAll.get()) return@Thread
+                        val c = openApiConnection(
+                            host, port, "/api/download?path=${encode(entry.path)}", "GET", pin, 6000, 30000
+                        ).apply {
+                            setRequestProperty("Accept-Encoding", "identity")
+                            setRequestProperty("Range", "bytes=$start-$end")
+                        }
+                        activeConns.add(c)
+                        conn = c
+                        if (c.responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                            throw RuntimeException("Expected HTTP 206 for range $start-$end, got ${c.responseCode}")
+                        }
+                        c
+                    }
+
+                    var writeOff = start
+                    val expectedEnd = end + 1L
+                    BufferedInputStream(activeConn.inputStream, 1024 * 1024).use { input ->
+                        while (!stopAll.get() && !cancel.get() && writeOff < expectedEnd) {
                             val buf = freeQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                            val maxRead = (expectedEnd - writeOff).coerceAtMost(buf.size.toLong()).toInt()
                             var filled = 0
-                            while (filled < buf.size && !stopReader.get() && !cancel.get()) {
-                                val n = input.read(buf, filled, buf.size - filled)
+                            while (filled < maxRead && !stopAll.get() && !cancel.get()) {
+                                val n = input.read(buf, filled, maxRead - filled)
                                 if (n <= 0) break
                                 filled += n
-                                // Flush partial chunk promptly on first read or once >= 256 KiB is buffered
-                                if (filled >= 256 * 1024) break
                             }
                             if (filled <= 0) {
                                 freeQueue.offer(buf)
                                 break
                             }
                             var pushed = false
-                            while (!stopReader.get() && !cancel.get()) {
-                                if (filledQueue.offer(buf to filled, 150, TimeUnit.MILLISECONDS)) {
+                            while (!stopAll.get() && !cancel.get()) {
+                                if (writeQueue.offer(WriteBlock(writeOff, buf, filled), 150, TimeUnit.MILLISECONDS)) {
                                     pushed = true
                                     break
                                 }
@@ -749,86 +1071,86 @@ object PhoneStreamClient {
                                 freeQueue.offer(buf)
                                 break
                             }
+                            writeOff += filled
+                            val totalRx = received.addAndGet(filled.toLong())
+                            val now = System.nanoTime()
+                            val prev = lastEmitNs.get()
+                            if ((now - prev >= 90_000_000L || totalRx >= total) && lastEmitNs.compareAndSet(prev, now)) {
+                                val secs = ((now - started) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val speed = totalRx / secs
+                                val eta = if (total > totalRx && speed > 1.0) ((total - totalRx) / speed).toLong() else 0L
+                                onProgress(
+                                    TransferProgressState(
+                                        isUpload = false,
+                                        fileName = entry.name,
+                                        fileIndex = fileIndex,
+                                        totalFiles = totalFiles,
+                                        bytes = totalRx.coerceAtMost(total),
+                                        totalBytes = total,
+                                        speedBps = speed,
+                                        etaSecs = eta,
+                                        isMove = isMove,
+                                        destLabel = destLabel
+                                    )
+                                )
+                            }
                         }
                     }
+                    if (!stopAll.get() && !cancel.get() && writeOff != expectedEnd) {
+                        throw RuntimeException("Short range transfer (got $writeOff, expected $expectedEnd)")
+                    }
                 } catch (t: Throwable) {
-                    if (!stopReader.get() && !cancel.get()) {
-                        readerErr.compareAndSet(null, t)
+                    if (!stopAll.get() && !cancel.get()) {
+                        firstErr.compareAndSet(null, t)
+                        stopAll.set(true)
+                        activeConns.forEach { c -> try { c.disconnect() } catch (_: Throwable) {} }
                     }
                 } finally {
-                    while (!filledQueue.offer(eofBuf to -1, 150, TimeUnit.MILLISECONDS)) {
-                        if (stopReader.get()) break
+                    conn?.let { c ->
+                        activeConns.remove(c)
+                        try { c.disconnect() } catch (_: Throwable) {}
                     }
                 }
-            }, "xshare-dl-reader").apply {
+            }, "xshare-dl-r$idx").apply {
                 isDaemon = true
                 start()
             }
+        }
 
-            try {
-                BufferedOutputStream(target.outputStream, 4 * 1024 * 1024).use { out ->
-                    while (true) {
-                        if (cancel.get()) {
-                            throw InterruptedException("Cancelled")
-                        }
-                        val item = filledQueue.poll(150, TimeUnit.MILLISECONDS) ?: continue
-                        val (buf, n) = item
-                        if (n < 0) break
-                        md.update(buf, 0, n)
-                        out.write(buf, 0, n)
-                        freeQueue.offer(buf)
-                        received += n
-                        val now = System.nanoTime()
-                        if (now - lastEmit >= 90_000_000L || (total > 0 && received >= total)) {
-                            lastEmit = now
-                            val secs = ((now - started) / 1_000_000_000.0).coerceAtLeast(0.05)
-                            val speed = received / secs
-                            val eta = if (total > received && speed > 1.0) ((total - received) / speed).toLong() else 0L
-                            onProgress(
-                                TransferProgressState(
-                                    isUpload = false,
-                                    fileName = entry.name,
-                                    fileIndex = fileIndex,
-                                    totalFiles = totalFiles,
-                                    bytes = received,
-                                    totalBytes = total,
-                                    speedBps = speed,
-                                    etaSecs = eta,
-                                    isMove = isMove,
-                                    destLabel = target.displayLabel
-                                )
-                            )
-                        }
-                    }
-                    readerErr.get()?.let { throw it }
-                    out.flush()
-                }
-            } finally {
-                stopReader.set(true)
-                try {
-                    conn.disconnect()
-                } catch (_: Throwable) {
-                }
-                try {
-                    readerThread.join(1000)
-                } catch (_: InterruptedException) {
-                }
+        while (true) {
+            if (cancel.get() || stopAll.get()) {
+                stopAll.set(true)
+                activeConns.forEach { c -> try { c.disconnect() } catch (_: Throwable) {} }
+                break
             }
+            if (workerThreads.all { !it.isAlive }) break
+            Thread.sleep(25)
+        }
+        workerThreads.forEach { try { it.join(1500) } catch (_: InterruptedException) {} }
 
-            if (checkHash && !cancel.get()) {
-                val localSha = bytesToHex(md.digest())
-                val remoteSha = getFileSha256(host, port, pin, entry.path)
-                if (remoteSha.isNotBlank() && !ctEqHex(localSha, remoteSha)) {
-                    throw RuntimeException("SHA-256 integrity mismatch for '${entry.name}' — file removed.")
-                }
+        val eofBlock = WriteBlock(0L, ByteArray(0), -1)
+        while (!writeQueue.offer(eofBlock, 150, TimeUnit.MILLISECONDS)) {
+            if (stopAll.get() || cancel.get() || !writerThread.isAlive) break
+        }
+        try { writerThread.join(5000) } catch (_: InterruptedException) {}
+
+        if (cancel.get()) throw InterruptedException("Cancelled")
+        firstErr.get()?.let { throw it }
+
+        if (checkHash && !cancel.get()) {
+            val remoteRef = AtomicReference<String>("")
+            val remoteThread = Thread({
+                try { remoteRef.set(getFileSha256(host, port, pin, entry.path)) } catch (_: Throwable) {}
+            }, "xshare-dl-hash").apply {
+                isDaemon = true
+                start()
             }
-            target.onFinalize()
-            return target.fullPathLabel
-        } catch (e: Throwable) {
-            target.onAbort()
-            throw e
-        } finally {
-            conn.disconnect()
+            val localSha = computeFileSha256(dest)
+            try { remoteThread.join(30000) } catch (_: InterruptedException) {}
+            val remoteSha = remoteRef.get()
+            if (remoteSha.isNotBlank() && !ctEqHex(localSha, remoteSha)) {
+                throw RuntimeException("SHA-256 integrity mismatch for '${entry.name}' — file removed.")
+            }
         }
     }
 

@@ -123,9 +123,11 @@ impl MaybeTlsListener {
                         match res {
                             Ok((stream, addr)) => {
                                 let _ = stream.set_nodelay(true);
-                                let sock = socket2::SockRef::from(&stream);
-                                let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
-                                let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+                                // Do not force SO_SNDBUF/SO_RCVBUF: on Linux/Android that sets
+                                // SOCK_SNDBUF_LOCK/SOCK_RCVBUF_LOCK and clamps to 2 * wmem_max
+                                // (often 256-512 KiB), capping download speed at ~13-17 MB/s while
+                                // leaving client uploads (auto-tuned) at 45+ MB/s. On Windows it
+                                // disables Winsock dynamic send buffering.
                                 let acc = acceptor.clone();
                                 let tx_c = tx.clone();
                                 tokio::spawn(async move {
@@ -141,8 +143,8 @@ impl MaybeTlsListener {
                                     );
                                     let wrapped = if is_tls {
                                         let Some(tls_acc) = acc else { return; };
-                                        // Coalesce 16 KiB TLS records into 512 KiB kernel writes for Wi-Fi throughput.
-                                        let buffered = BufWriter::with_capacity(512 * 1024, stream);
+                                        // Coalesce 16 KiB TLS records into 1 MiB kernel writes for Wi-Fi throughput.
+                                        let buffered = BufWriter::with_capacity(1024 * 1024, stream);
                                         match tokio::time::timeout(
                                             Duration::from_secs(6),
                                             tls_acc.accept(buffered),
