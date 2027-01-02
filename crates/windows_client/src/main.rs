@@ -1349,7 +1349,9 @@ struct XShareApp {
     connect_gen: u64,
     connect_status: String,
     share_ble_gen: Arc<AtomicU64>,
+    #[allow(dead_code)]
     ble_host_active: bool,
+    #[allow(dead_code)]
     ble_host_error: Option<String>,
     ble_connecting_addr: Option<String>,
     show_tips: bool,
@@ -3505,31 +3507,6 @@ impl XShareApp {
                         self.start_ble_scan(false);
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let dot_color = if self.ble_scanning {
-                            Color32::from_rgb(2, 132, 199)
-                        } else {
-                            Color32::from_rgb(16, 185, 129)
-                        };
-                        let status_text = if self.ble_scanning {
-                            "● BLE auto-scanning nearby…"
-                        } else {
-                            "● BLE auto-scan active"
-                        };
-                        ui.label(RichText::new(status_text).small().strong().color(dot_color));
-                        if ui
-                            .add_enabled(
-                                !self.ble_scanning,
-                                egui::Button::new("Rescan")
-                                    .small()
-                                    .corner_radius(egui::CornerRadius::same(99)),
-                            )
-                            .clicked()
-                        {
-                            self.start_ble_scan(true);
-                        }
-                    });
                 }
             });
         });
@@ -4191,26 +4168,6 @@ impl XShareApp {
                     paint_status_dot(ui, emerald, true);
                     ui.label(RichText::new(caption).color(emerald).strong());
                 });
-                if self.share_running {
-                    if let Some(ref ble_err) = self.ble_host_error {
-                        ui.label(
-                            RichText::new(format!("BLE: {ble_err}"))
-                                .small()
-                                .color(Color32::from_rgb(180, 83, 9)),
-                        );
-                    } else if self.ble_host_active {
-                        ui.horizontal(|ui| {
-                            let spacer = ((ui.available_width() - 88.0) * 0.5).max(0.0);
-                            ui.add_space(spacer);
-                            paint_status_dot(ui, Color32::from_rgb(2, 132, 199), true);
-                            ui.label(
-                                RichText::new("BLE active")
-                                    .small()
-                                    .color(Color32::from_rgb(2, 132, 199)),
-                            );
-                        });
-                    }
-                }
             });
             ui.add_space(4.0);
             if let Some(idx) = paint_radar_orbit_stage(ui, &share_radar_peers, "", dark) {

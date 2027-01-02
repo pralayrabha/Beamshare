@@ -1928,32 +1928,6 @@ private fun SharePhoneScreen(
                                             }
                                         }
                                     }
-                                } else if (bleAdvertiseError != null) {
-                                    Text(
-                                        "BLE: $bleAdvertiseError",
-                                        fontSize = 11.sp,
-                                        color = Color(0xFFB45309)
-                                    )
-                                } else if (bleAdvertising) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
-                                        Text(
-                                            "BLE active",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = Color(0xFF0284C7)
-                                        )
-                                    }
-                                }
-                                if (bleGranted && bleScanError != null) {
-                                    Text(
-                                        "BLE scan: $bleScanError",
-                                        fontSize = 11.sp,
-                                        color = Color(0xFFB45309)
-                                    )
                                 }
                             }
                         }
@@ -2018,25 +1992,6 @@ private fun SharePhoneScreen(
                                                 Text("App Permissions", fontSize = 12.sp)
                                             }
                                         }
-                                    }
-                                } else if (bleAdvertiseError != null) {
-                                    Text(
-                                        "BLE: $bleAdvertiseError",
-                                        fontSize = 11.sp,
-                                        color = Color(0xFFB45309)
-                                    )
-                                } else if (bleAdvertising) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        PulsingStatusDot(color = Color(0xFF0284C7), active = true, size = 8.dp)
-                                        Text(
-                                            "BLE active",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = Color(0xFF0284C7)
-                                        )
                                     }
                                 }
                                 HorizontalDivider(color = Color(0xFFE2E8F0))
@@ -3142,12 +3097,6 @@ private fun BrowseAndStreamScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("Enable Bluetooth Discovery", fontSize = 12.sp)
                             }
-                        } else if (browseBleScanError != null) {
-                            Text(
-                                "BLE scan: $browseBleScanError",
-                                fontSize = 11.sp,
-                                color = Color(0xFFB45309)
-                            )
                         }
                     }
                 }
